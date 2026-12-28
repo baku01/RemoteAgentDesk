@@ -142,9 +142,17 @@ pub fn screenshot(point: Option<(i32, i32)>) -> Result<Shot> {
     } else {
         String::new()
     };
+    // Without the permission macOS may still answer, with a picture that lacks the other apps'
+    // windows. The controller's app recognizes these words to tell the person.
+    let missing = if crate::permissions::screen_recording_allowed() {
+        ""
+    } else {
+        " This Mac has not given RemoteAgentDesk the Screen Recording permission (System Settings → Privacy & \
+         Security), so windows of other apps may be missing from the picture."
+    };
     let text = format!(
         "Screenshot{which}, {}x{} pixels. x/y in screen_act refer to this image until the next screenshot. \
-         For small text, zoom with region [x1, y1, x2, y2] instead of guessing.",
+         For small text, zoom with region [x1, y1, x2, y2] instead of guessing.{missing}",
         shown.width(),
         shown.height()
     );

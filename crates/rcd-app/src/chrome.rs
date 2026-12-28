@@ -32,7 +32,7 @@ impl Workspace {
                 ConnectState::Idle { .. } => ("RemoteAgentDesk".into(), None, None, false, false, String::new()),
             };
         let connected = self.remote().is_some();
-        let access_badge = live.then_some(self.access).filter(|a| *a != Access::WorkspaceWrite);
+        let access_badge = live.then_some(self.access).filter(|a| *a != Access::default());
 
         div()
             .id("title-bar")
@@ -115,7 +115,7 @@ impl Workspace {
                     .when_some(access_badge, |d, mode| {
                         let (fg, bg) = match mode {
                             Access::ReadOnly => (access_color(mode), theme::ADDED_BG),
-                            _ => (access_color(mode), theme::WARNING_BG),
+                            _ => (access_color(mode), theme::HOVER),
                         };
                         d.child(
                             badge(Some(access_icon(mode)), mode.label(), fg, bg, Some(fg))

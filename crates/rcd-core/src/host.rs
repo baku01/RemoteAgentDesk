@@ -85,8 +85,8 @@ pub struct ConnectionRequest {
     pub client_os: String,
     pub peer: SocketAddr,
     pub path: PathKind,
-    /// Must match the code on the controller's screen; a different one means someone is in
-    /// the middle.
+    /// The same as on the controller's screen; a different one means someone is in the middle.
+    /// Shown for whoever wants to compare: accepting does not depend on it.
     pub code: String,
     decision: oneshot::Sender<Decision>,
 }
@@ -98,7 +98,8 @@ enum Decision {
 }
 
 impl ConnectionRequest {
-    /// `screen`: also let Claude see the screen and use the mouse and keyboard.
+    /// `screen`: also let Claude see the screen and use the mouse and keyboard. The app's
+    /// dialog always does; `HostHandle::stop_screen` takes it back.
     pub fn accept(self, screen: bool) {
         let _ = self.decision.send(Decision::Accept { screen });
     }
