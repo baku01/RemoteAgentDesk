@@ -5,6 +5,7 @@ use std::ffi::OsString;
 
 use super::*;
 use crate::agent::dispatch::limit_result;
+use crate::agent::secrets::OpenAiKey;
 use crate::agent::{AgentConfig, Backend, ClaudeSettings, Target};
 use crate::history::SessionMeta;
 use crate::protocol::{HostInfo, Op};
@@ -156,10 +157,11 @@ async fn driver() {
             .to_vec(),
     };
     *CLAUDE.found.lock().unwrap() = Some(exe.clone());
-    let mut direct = AgentConfig::from_settings(&ClaudeSettings {
+    let anthropic = ClaudeSettings {
         backend: Backend::Anthropic,
         api_key: None,
-    });
+    };
+    let mut direct = AgentConfig::from_settings(&anthropic, &OpenAiKey::default());
     assert_eq!(direct.api().unwrap().1, "test-key");
     assert!(version_of(command(&exe)).await.is_some());
     let config = AgentConfig::from_env();

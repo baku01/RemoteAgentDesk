@@ -1,11 +1,13 @@
 //! Which service runs the conversation, and where its requests go.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{cli, ANTHROPIC_API_URL, DEFAULT_EFFORT, DEFAULT_MODEL};
+use super::secrets::{OpenAiKey, VaultError};
+use super::{cli, openai, ANTHROPIC_API_URL, DEFAULT_EFFORT, DEFAULT_MODEL};
 
 const SETTINGS_FILE: &str = "claude.json";
 
@@ -22,14 +24,27 @@ pub enum Backend {
     Anthropic,
     /// The Codex CLI on the user's ChatGPT account. Not available yet.
     CodexCli,
-    /// The OpenAI Responses API, billed to the user's OpenAI key. Not available yet.
+    /// The OpenAI Responses API, billed per token to the user's OpenAI key (see `secrets`).
     #[serde(rename = "openai")]
     OpenAi,
 }
 
 impl Backend {
-    /// For error messages.
-    pub(super) fn service(self) -> &'static str {
+    /// What the app offers, in this order. The Codex CLI joins them when `Agent` runs it.
+    pub const OFFERED: [Self; 3] = [Self::ClaudeCode, Self::Anthropic, Self::OpenAi];
+
+    /// For buttons and lists.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code CLI",
+            Self::Anthropic => "API da Anthropic",
+            Self::CodexCli => "Codex CLI",
+            Self::OpenAi => "API da OpenAI",
+        }
+    }
+
+    /// With its article, for sentences.
+    pub fn service(self) -> &'static str {
         match self {
             Self::ClaudeCode => "o Claude Code CLI",
             Self::Anthropic => "a API da Anthropic",
@@ -41,17 +56,41 @@ impl Backend {
     pub(super) fn unavailable(self) -> String {
         format!("Esta versão do RemoteAgentDesk ainda não usa {}.", self.service())
     }
+
+    pub(super) fn default_model(self) -> &'static str {
+        match self {
+            Self::ClaudeCode | Self::Anthropic | Self::CodexCli => DEFAULT_MODEL,
+            Self::OpenAi => openai::models::DEFAULT_MODEL,
+        }
+    }
+
+    /// `None` leaves it to the model.
+    pub(super) fn default_effort(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCode | Self::Anthropic | Self::CodexCli => Some(DEFAULT_EFFORT),
+            Self::OpenAi => None,
+        }
+    }
 }
 
 /// The user's choice in the app, in `claude.json` in the config directory.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeSettings {
     #[serde(default)]
     pub backend: Backend,
     /// The Anthropic API key, kept in a file only this user can read and never sent anywhere
-    /// but the API.
+    /// but the API. The OpenAI key is never here (see `secrets`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+}
+
+impl fmt::Debug for ClaudeSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClaudeSettings")
+            .field("backend", &self.backend)
+            .field("api_key", &self.key_hint())
+            .finish()
+    }
 }
 
 impl ClaudeSettings {
@@ -106,7 +145,7 @@ impl ClaudeSettings {
 }
 
 /// Where the requests go, with the only credential that goes there. No `Debug`: it has the key.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Target {
     /// A CLI on this machine, by where it was found. It has its own login.
     Process(String),
@@ -121,25 +160,25 @@ pub struct AgentConfig {
     pub backend: Backend,
     pub target: Target,
     pub model: String,
-    /// low | medium | high | xhigh | max; `None` leaves it to the model.
+    /// One of `models::efforts`; `None` leaves it to the model.
     pub effort: Option<String>,
 }
 
 impl AgentConfig {
     /// The defaults and the environment only (see `from_settings`).
     pub fn from_env() -> Self {
-        Self::from_settings(&ClaudeSettings::default())
+        Self::from_settings(&ClaudeSettings::default(), &OpenAiKey::default())
     }
 
-    /// The user's settings, overridden by the environment: `RCD_BACKEND` (`cli` or
-    /// `anthropic`; anything else blocks), `RCD_CLAUDE_PATH` (see `process`),
-    /// `ANTHROPIC_API_KEY` (when no key is saved), `ANTHROPIC_BASE_URL`, `RCD_MODEL`,
-    /// `RCD_EFFORT`.
-    pub fn from_settings(settings: &ClaudeSettings) -> Self {
-        Self::resolve(settings, |k| std::env::var(k).ok())
+    /// The user's settings, overridden by the environment: `RCD_BACKEND` (`cli`, `anthropic` or
+    /// `openai`; anything else blocks), `RCD_CLAUDE_PATH` (see `process`), `ANTHROPIC_API_KEY`
+    /// and `OPENAI_API_KEY` (each when its service has no key saved), `ANTHROPIC_BASE_URL`,
+    /// `RCD_MODEL`, `RCD_EFFORT`. The OpenAI address cannot be changed.
+    pub fn from_settings(settings: &ClaudeSettings, openai: &OpenAiKey) -> Self {
+        Self::resolve(settings, openai, |k| std::env::var(k).ok())
     }
 
-    fn resolve(settings: &ClaudeSettings, var: impl Fn(&str) -> Option<String>) -> Self {
+    fn resolve(settings: &ClaudeSettings, openai: &OpenAiKey, var: impl Fn(&str) -> Option<String>) -> Self {
         let var = |k: &str| var(k).filter(|v| !v.trim().is_empty());
         let mut unknown = None;
         let backend = match var("RCD_BACKEND").as_deref().map(str::trim) {
@@ -149,7 +188,7 @@ impl AgentConfig {
             Some("codex") => Backend::CodexCli,
             Some("openai") => Backend::OpenAi,
             Some(other) => {
-                unknown = Some(format!("RCD_BACKEND desconhecido ({other}): use cli ou anthropic."));
+                unknown = Some(format!("RCD_BACKEND desconhecido ({other}): use cli, anthropic ou openai."));
                 settings.backend
             }
         };
@@ -165,13 +204,22 @@ impl AgentConfig {
                     .or_else(|| var("ANTHROPIC_API_KEY"))
                     .map(|k| k.trim().to_string()),
             },
-            (None, Backend::CodexCli | Backend::OpenAi) => Target::Blocked(backend.unavailable()),
+            (None, Backend::OpenAi) => match openai.resolve(var) {
+                Ok(key) => Target::Http {
+                    base_url: openai::API_URL.into(),
+                    api_key: key.map(|(key, _)| key.expose().to_string()),
+                },
+                // Only the variable can have one: the others were checked when they were typed.
+                Err(e @ VaultError::InvalidKey) => Target::Blocked(format!("OPENAI_API_KEY: {e}.")),
+                Err(e) => Target::Blocked(format!("Não consegui usar a chave da OpenAI: {e}.")),
+            },
+            (None, Backend::CodexCli) => Target::Blocked(backend.unavailable()),
         };
         Self {
             backend,
             target,
-            model: var("RCD_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into()),
-            effort: Some(var("RCD_EFFORT").unwrap_or_else(|| DEFAULT_EFFORT.into())),
+            model: var("RCD_MODEL").unwrap_or_else(|| backend.default_model().into()),
+            effort: var("RCD_EFFORT").or_else(|| backend.default_effort().map(String::from)),
         }
     }
 
@@ -179,6 +227,15 @@ impl AgentConfig {
     pub fn blocked(&self) -> Option<&str> {
         match &self.target {
             Target::Blocked(reason) => Some(reason.as_str()),
+            Target::Process(_) | Target::Http { .. } => None,
+        }
+    }
+
+    /// Why a prompt cannot be sent as things are, if so: blocked, or an API without its key.
+    pub fn problem(&self) -> Option<String> {
+        match &self.target {
+            Target::Blocked(reason) => Some(reason.clone()),
+            Target::Http { api_key: None, .. } => Some(format!("Falta a chave d{}: informe-a na tela inicial.", self.backend.service())),
             Target::Process(_) | Target::Http { .. } => None,
         }
     }
@@ -203,6 +260,7 @@ impl AgentConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::super::secrets::{Secret, Vault, OPENAI_KEY};
     use super::*;
 
     #[test]
@@ -212,6 +270,8 @@ mod tests {
             api_key: Some("sk-ant-api03-SECRETSECRET-WXYZ".into()),
         };
         assert_eq!(settings.key_hint().as_deref(), Some("sk-ant-…WXYZ"));
+        let shown = format!("{settings:?}");
+        assert!(shown.contains("sk-ant-…WXYZ") && !shown.contains("SECRET"), "{shown}");
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<ClaudeSettings>(&json).unwrap(), settings);
         // An empty file means the CLI, and so does the local proxy it replaced.
@@ -221,7 +281,30 @@ mod tests {
     }
 
     fn resolve(settings: &ClaudeSettings, env: &[(&str, &str)]) -> AgentConfig {
-        AgentConfig::resolve(settings, |k| env.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string()))
+        resolve_with(settings, &OpenAiKey::default(), env)
+    }
+
+    fn resolve_with(settings: &ClaudeSettings, openai: &OpenAiKey, env: &[(&str, &str)]) -> AgentConfig {
+        let var = |k: &str| env.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string());
+        AgentConfig::resolve(settings, openai, var)
+    }
+
+    /// A store with a key, or one that fails.
+    struct Store(Result<Option<Secret>, VaultError>);
+
+    impl Vault for Store {
+        fn read(&self, entry: &str) -> Result<Option<Secret>, VaultError> {
+            assert_eq!(entry, OPENAI_KEY);
+            self.0.clone()
+        }
+
+        fn write(&self, _: &str, _: &Secret) -> Result<(), VaultError> {
+            self.0.clone().map(|_| ())
+        }
+
+        fn remove(&self, _: &str) -> Result<(), VaultError> {
+            self.0.clone().map(|_| ())
+        }
     }
 
     #[test]
@@ -248,20 +331,59 @@ mod tests {
     #[test]
     fn a_service_that_does_not_work_blocks_instead_of_falling_back() {
         let keys = [("ANTHROPIC_API_KEY", "a"), ("OPENAI_API_KEY", "o")];
-        for (variable, saved, backend) in [
-            ("codex", r#"{"backend":"codex_cli","api_key":"k"}"#, Backend::CodexCli),
-            ("openai", r#"{"backend":"openai","api_key":"k"}"#, Backend::OpenAi),
-        ] {
-            let saved: ClaudeSettings = serde_json::from_str(saved).unwrap();
-            assert_eq!(serde_json::to_value(&saved).unwrap()["api_key"], "k");
-            let by_variable = resolve(&ClaudeSettings::default(), &[keys[0], keys[1], ("RCD_BACKEND", variable)]);
-            for config in [resolve(&saved, &keys), by_variable] {
-                assert_eq!(config.backend, backend);
-                assert_eq!(config.blocked(), Some(backend.unavailable().as_str()));
-                assert!(config.api().is_none());
-            }
+        let saved: ClaudeSettings = serde_json::from_str(r#"{"backend":"codex_cli","api_key":"k"}"#).unwrap();
+        assert_eq!(serde_json::to_value(&saved).unwrap()["api_key"], "k");
+        let by_variable = resolve(&ClaudeSettings::default(), &[keys[0], keys[1], ("RCD_BACKEND", "codex")]);
+        for config in [resolve(&saved, &keys), by_variable] {
+            assert_eq!(config.backend, Backend::CodexCli);
+            assert_eq!(config.blocked(), Some(Backend::CodexCli.unavailable().as_str()));
+            assert!(config.api().is_none());
         }
         let config = resolve(&ClaudeSettings::default(), &[("RCD_BACKEND", "antropic")]);
         assert!(config.blocked().unwrap().contains("antropic"));
+
+        // The store failing is a reason, with or without another service ready to answer.
+        let openai: ClaudeSettings = serde_json::from_str(r#"{"backend":"openai","api_key":"k"}"#).unwrap();
+        let failed = OpenAiKey::read(&Store(Err(VaultError::Denied(-128))));
+        let config = resolve_with(&openai, &failed, &keys[..1]);
+        assert_eq!(config.backend, Backend::OpenAi);
+        assert!(config.blocked().unwrap().contains("negou o acesso"));
+        let config = resolve(&openai, &[("OPENAI_API_KEY", "two words")]);
+        assert!(config.blocked().unwrap().starts_with("OPENAI_API_KEY: "));
+    }
+
+    #[test]
+    fn the_openai_api_gets_its_own_key_and_defaults() {
+        let settings: ClaudeSettings = serde_json::from_str(r#"{"backend":"openai","api_key":"anthropic"}"#).unwrap();
+        assert_eq!(serde_json::to_value(&settings).unwrap()["api_key"], "anthropic");
+        let env = [("ANTHROPIC_API_KEY", "a"), ("OPENAI_BASE_URL", "http://elsewhere")];
+        for config in [
+            resolve(&settings, &env),
+            resolve(&ClaudeSettings::default(), &[env[0], env[1], ("RCD_BACKEND", "openai")]),
+        ] {
+            assert_eq!((config.backend, config.address()), (Backend::OpenAi, openai::API_URL));
+            assert!(config.api().is_none() && config.blocked().is_none(), "never the Anthropic key");
+            assert_eq!(
+                config.problem().unwrap(),
+                "Falta a chave da API da OpenAI: informe-a na tela inicial."
+            );
+            assert_eq!((config.model.as_str(), config.effort), (openai::models::DEFAULT_MODEL, None));
+        }
+
+        let env = [("OPENAI_API_KEY", " env "), ("RCD_EFFORT", "none")];
+        let config = resolve(&settings, &env);
+        assert_eq!(config.api(), Some((openai::API_URL, "env")));
+        assert_eq!((config.problem(), config.effort.as_deref()), (None, Some("none")));
+        let saved = OpenAiKey::read(&Store(Ok(Some(Secret::new("saved").unwrap()))));
+        assert_eq!(resolve_with(&settings, &saved, &env).api(), Some((openai::API_URL, "saved")));
+
+        // Nor does the OpenAI key go to Anthropic.
+        let anthropic = ClaudeSettings {
+            backend: Backend::Anthropic,
+            api_key: None,
+        };
+        let config = resolve_with(&anthropic, &saved, &env);
+        assert!(config.api().is_none());
+        assert!(config.problem().unwrap().contains("API da Anthropic"));
     }
 }

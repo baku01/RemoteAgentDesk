@@ -2,15 +2,19 @@
 //! without an update of the app. Neither way spends tokens.
 //! - `Backend::ClaudeCode`: the CLI's answer to `initialize` lists them (see `cli::models`).
 //! - `Backend::Anthropic`: the Models API (`GET /v1/models`).
+//! - `Backend::OpenAi`: the same path there, limited to the models in `openai::models`.
 
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-use super::{cli, AgentConfig, Backend, DEFAULT_MODEL};
+use super::{cli, openai, AgentConfig, Backend, DEFAULT_MODEL};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Every effort level, from the least.
+const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
@@ -38,8 +42,43 @@ impl ModelInfo {
     }
 }
 
+/// The efforts to choose from, the service's default first. `None` is the model's own default,
+/// which only the OpenAI API tells from every level.
+pub fn efforts(backend: Backend, model: &ModelInfo) -> Vec<Option<&'static str>> {
+    let default = backend.default_effort();
+    let levels = EFFORTS.into_iter().filter(|e| *e != "none" || backend == Backend::OpenAi);
+    let others = levels.map(Some).filter(|e| *e != default);
+    std::iter::once(default)
+        .chain(others)
+        .filter(|e| e.is_none_or(|e| model.accepts_effort(e)))
+        .collect()
+}
+
+/// The effort to use: the chosen one, or the nearest below (else above) that the model accepts.
+/// One that is no level at all is the service's default.
+pub fn effort(backend: Backend, model: &ModelInfo, chosen: Option<&str>) -> Option<&'static str> {
+    let level = |effort: &str| EFFORTS.iter().position(|e| *e == effort);
+    let wanted = chosen.and_then(level).or_else(|| backend.default_effort().and_then(level))?;
+    let choices = efforts(backend, model);
+    let accepted = |ix: &usize| choices.contains(&Some(EFFORTS[*ix]));
+    let nearest = (0..=wanted).rev().chain(wanted + 1..EFFORTS.len()).find(accepted);
+    Some(EFFORTS[nearest.unwrap_or(wanted)])
+}
+
+/// The name to show for a model of a saved conversation.
+pub fn name(id: &str) -> String {
+    if let Some(model) = openai::models::known(id) {
+        return model.name.into();
+    }
+    let claude = fallback(Backend::ClaudeCode).into_iter().find(|m| m.id == id);
+    claude.map_or_else(|| id.into(), |m| m.name)
+}
+
 /// Shown until the service answers, or if it does not.
-pub fn fallback() -> Vec<ModelInfo> {
+pub fn fallback(backend: Backend) -> Vec<ModelInfo> {
+    if backend == Backend::OpenAi {
+        return openai::models::all();
+    }
     [
         (DEFAULT_MODEL, "Opus 5.5"),
         ("claude-sonnet-5-5", "Sonnet 5.5"),
@@ -61,7 +100,8 @@ pub async fn list(config: &AgentConfig) -> Result<Vec<ModelInfo>> {
         match config.backend {
             Backend::ClaudeCode => cli::models().await.map(|answer| from_cli(&answer)),
             Backend::Anthropic => from_api(config).await,
-            Backend::CodexCli | Backend::OpenAi => bail!("{}", config.backend.unavailable()),
+            Backend::OpenAi => openai::client(config)?.models().await,
+            Backend::CodexCli => bail!("{}", config.backend.unavailable()),
         }
     };
     let models = tokio::time::timeout(TIMEOUT, asked)
@@ -73,12 +113,12 @@ pub async fn list(config: &AgentConfig) -> Result<Vec<ModelInfo>> {
     Ok(models)
 }
 
-/// The model to use when the chosen one is not in the list: the app's default, else the newest
-/// Opus (both services list the newest first), else the first.
-pub fn preferred(models: &[ModelInfo]) -> Option<&ModelInfo> {
+/// The model to use when the chosen one is not in the list: the service's default, else the
+/// newest Opus (the Claude services list the newest first), else the first.
+pub fn preferred(backend: Backend, models: &[ModelInfo]) -> Option<&ModelInfo> {
     models
         .iter()
-        .find(|m| m.id == DEFAULT_MODEL)
+        .find(|m| m.id == backend.default_model())
         .or_else(|| models.iter().find(|m| m.id.starts_with("claude-opus")))
         .or_else(|| models.first())
 }
@@ -179,7 +219,7 @@ mod tests {
         assert_eq!((models[0].id.as_str(), models[0].name.as_str()), ("claude-opus-5-6", "Opus 5.6"));
         assert!(models[0].accepts_effort("max") && !models[0].accepts_effort("xhigh"));
         assert_eq!(models[1].id, "claude-haiku-4-5-20251001");
-        assert_eq!(preferred(&models).unwrap().id, "claude-opus-5-6");
+        assert_eq!(preferred(Backend::ClaudeCode, &models).unwrap().id, "claude-opus-5-6");
         assert!(from_cli(&Value::Null).is_empty());
     }
 
@@ -199,11 +239,46 @@ mod tests {
             ..ModelInfo::unlisted("m")
         };
         assert!(!without.accepts_effort("low"));
-        assert_eq!(preferred(&models).unwrap().id, DEFAULT_MODEL);
+        assert_eq!(preferred(Backend::Anthropic, &models).unwrap().id, DEFAULT_MODEL);
     }
 
     #[test]
     fn the_fallback_has_the_default() {
-        assert_eq!(preferred(&fallback()).unwrap().id, DEFAULT_MODEL);
+        for backend in Backend::OFFERED {
+            let models = fallback(backend);
+            assert_eq!(preferred(backend, &models).unwrap().id, backend.default_model());
+        }
+        assert_eq!(name(DEFAULT_MODEL), "Opus 5.5");
+        assert_eq!(name(openai::models::DEFAULT_MODEL), "GPT-6.2 Sol");
+        assert_eq!(name("claude-novo"), "claude-novo");
+    }
+
+    #[test]
+    fn efforts_are_the_models_and_the_default_comes_first() {
+        let any = ModelInfo::unlisted("m");
+        let some = ModelInfo {
+            efforts: Some(vec!["low".into(), "high".into()]),
+            ..any.clone()
+        };
+        for backend in [Backend::ClaudeCode, Backend::Anthropic] {
+            assert_eq!(efforts(backend, &any), ["medium", "low", "high", "xhigh", "max"].map(Some));
+            assert_eq!(efforts(backend, &some), ["low", "high"].map(Some));
+            assert_eq!(effort(backend, &any, None), Some(crate::agent::DEFAULT_EFFORT));
+            assert_eq!(effort(backend, &any, Some("typo")), Some("medium"));
+            assert_eq!(effort(backend, &some, Some("medium")), Some("low"), "the nearest below");
+            assert_eq!(effort(backend, &any, Some("none")), Some("low"), "Claude has no such level");
+        }
+
+        let openai = Backend::OpenAi;
+        let listed = fallback(openai);
+        let model = |id: &str| listed.iter().find(|m| m.id == id).unwrap();
+        let (sol, older) = (model("gpt-6.2-sol"), model("gpt-5.4"));
+        let levels = [None, Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")];
+        assert_eq!(efforts(openai, sol), levels);
+        assert_eq!(efforts(openai, older)[..2], [None, Some("none")]);
+        assert_eq!(effort(openai, older, None), None, "left to the model");
+        assert_eq!(effort(openai, older, Some("none")), Some("none"), "which is not the same");
+        assert_eq!(effort(openai, older, Some("max")), Some("xhigh"));
+        assert_eq!(effort(openai, sol, Some("none")), Some("low"));
     }
 }

@@ -139,7 +139,7 @@ impl Agent {
     /// One streamed request; returns the assistant content blocks and the stop reason.
     async fn request(&self, events: &UnboundedSender<AgentEvent>) -> Result<(Vec<Value>, String)> {
         let Some((base_url, key)) = self.config.api() else {
-            bail!("falta a chave da API da Anthropic: informe-a na tela inicial (Claude → API da Anthropic)");
+            bail!("falta a chave da API da Anthropic: informe-a na tela inicial");
         };
         let service = self.config.backend.service();
         let mut attempt = 0;

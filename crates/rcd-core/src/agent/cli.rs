@@ -35,6 +35,7 @@ use super::anthropic::{adaptive_thinking, effort_supported, StreamedTurn};
 use super::dispatch::{self, ToolCall};
 use super::process::{self, read_frames, version_of, Executable, Program, StderrTail};
 use super::{prompt_blocks, system_prompt, tool_result, Agent, AgentEvent, ToolRunner, Usage, INTERRUPTED};
+use crate::history::snapshot::LOST_PART;
 use crate::history::{self, Entry};
 use crate::protocol::Image;
 use crate::tools::{self, Outcome};
@@ -405,11 +406,14 @@ impl Agent {
         } else {
             None
         };
+        // Until the CLI answers, what the app has to tell it is in the last message.
+        let noted = self.messages.last().is_some_and(has_note);
         self.push_user_blocks(prompt_blocks(prompt, images));
         let mut retried = false;
         loop {
             let context = earlier.as_deref().filter(|_| self.cli_session.is_none());
-            let message = user_message(prompt, images, context);
+            let context: Vec<&str> = context.into_iter().chain(noted.then_some(LOST_PART)).collect();
+            let message = user_message(prompt, images, &context);
             match self.cli_turn(message, runner, events).await {
                 Err(e) if !retried && e.is::<NoConversation>() => {
                     retried = true;
@@ -663,13 +667,16 @@ fn mcp_tools(tools: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The prompt as the CLI's `user` line: images first, then the text, after any earlier
-/// conversation it does not know.
-fn user_message(prompt: &str, images: &[Image], earlier: Option<&str>) -> Value {
-    let text = match earlier {
-        Some(earlier) => format!("{earlier}\n\n{prompt}"),
-        None => prompt.to_string(),
-    };
+/// Whether this user message carries the note of `Agent::resume`.
+fn has_note(message: &Value) -> bool {
+    let mut blocks = message["content"].as_array().into_iter().flatten();
+    message["role"] == "user" && blocks.any(|block| block["text"] == LOST_PART)
+}
+
+/// The prompt as the CLI's `user` line: images first, then the text, after what it does not
+/// know of the conversation.
+fn user_message(prompt: &str, images: &[Image], context: &[&str]) -> Value {
+    let text = [context, &[prompt]].concat().join("\n\n");
     json!({
         "type": "user",
         "message": { "role": "user", "content": prompt_blocks(&text, images) },
@@ -780,6 +787,16 @@ mod tests {
         let args = arguments("claude-haiku-4-5", Some("high"), &Session::New("x".into()));
         assert!(args.contains(&"--session-id=x".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--effort") || a.starts_with("--thinking")));
+    }
+
+    #[test]
+    fn the_cli_gets_the_note_that_waits_for_it() {
+        let text = |context: &[&str]| user_message("oi", &[], context)["message"]["content"][0]["text"].clone();
+        assert_eq!(text(&[]), "oi");
+        assert_eq!(text(&["before", "note"]), "before\n\nnote\n\noi");
+        let message = |role: &str| json!({ "role": role, "content": [{ "type": "text", "text": LOST_PART }] });
+        assert!(has_note(&message("user")) && !has_note(&message("assistant")));
+        assert!(!has_note(&json!({ "role": "user", "content": LOST_PART })), "someone quoting it");
     }
 
     #[test]

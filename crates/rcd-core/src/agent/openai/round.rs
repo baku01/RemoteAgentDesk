@@ -22,7 +22,9 @@ use crate::protocol::{HostInfo, Image};
 use crate::tools::Outcome;
 
 const ASSISTANT: &str = "an AI assistant";
-const INTERRUPTED: &str = "Interrupted by the user with no result. The action may have taken effect: check before repeating it.";
+pub(super) const INTERRUPTED: &str = "Interrupted by the user with no result. The action may have taken effect: check before repeating it.";
+/// Starts the result of a call that failed: the API has no field for it.
+pub(super) const FAILED: &str = "The tool call failed.\n";
 
 /// A conversation about one remote host.
 ///
@@ -186,11 +188,10 @@ impl Round for Conversation {
     }
 
     fn record(&mut self, id: &str, outcome: Outcome) {
-        // The API has no field for failure.
         let text = if outcome.ok {
             outcome.output
         } else {
-            format!("The tool call failed.\n{}", outcome.output)
+            format!("{FAILED}{}", outcome.output)
         };
         let output = match &outcome.image {
             Some(image) => json!([{ "type": "input_text", "text": text }, input_image(image)]),
@@ -202,7 +203,7 @@ impl Round for Conversation {
 
 /// What is not JSON goes on as text, which the executor refuses: the model reads why and can
 /// try again.
-fn arguments(raw: &str) -> Value {
+pub(super) fn arguments(raw: &str) -> Value {
     if raw.trim().is_empty() {
         return json!({});
     }
@@ -234,6 +235,11 @@ fn user_message(prompt: &str, images: &[Image]) -> Value {
         content.push(json!({ "type": "input_text", "text": prompt }));
     }
     json!({ "type": "message", "role": "user", "content": content })
+}
+
+/// Something the app tells the model, not the user's words.
+pub(in crate::agent) fn note(text: &str) -> Value {
+    json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": text }] })
 }
 
 fn call_output(id: &str, output: Value) -> Value {
