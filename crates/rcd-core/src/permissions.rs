@@ -6,12 +6,13 @@
 //!   straight from Downloads is "translocated" (a read-only copy at a random path), which
 //!   breaks the permissions and the updater.
 //!   Screen control also needs Accessibility (read windows, mouse and keyboard) and Screen
-//!   Recording; those are only checked here, and asked for from the card's button, since
-//!   most hosts never allow screen control.
+//!   Recording; those are only checked here, and asked for from the card's button. A
+//!   connection can be accepted without them: everything but the screen works.
 //! - Windows: an inbound firewall rule, so LAN discovery and direct connections reach the app.
 //!   Windows asks on its own the first time the app listens. The rule can also be added with an
-//!   administrator (UAC) prompt; if dismissing the first question left rules that block UDP to
-//!   this program, the same prompt removes those. A block from a policy is only reported.
+//!   administrator (UAC) prompt; if dismissing the first question left rules that block all UDP
+//!   to this program, the same prompt removes those. A block from a policy, or limited to some
+//!   addresses, services or interfaces, is only reported.
 
 /// Something the user has to allow, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub enum Action {
     OpenSettings(&'static str),
     /// Adds the Windows firewall rule (asks for administrator rights).
     AllowFirewall,
-    /// The same, then removes the local rules that block UDP to this program.
+    /// The same, then removes the local rules that block all UDP to this program.
     UnblockFirewall,
     /// macOS: shows the Accessibility and Screen Recording prompts, which also list the app in
     /// those settings pages.
@@ -101,6 +102,18 @@ pub fn accessibility_allowed() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos::accessibility_allowed()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Whether screenshots show the other apps' windows (macOS Screen Recording). Always true elsewhere.
+pub fn screen_recording_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::screen_recording_allowed()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -223,6 +236,10 @@ fn firewall_state(snapshot: &str, exe: &str, ports: &[u16]) -> Firewall {
         .unwrap_or(Firewall::Unknown)
 }
 
+/// How the elevated script (`UNBLOCK`) ends when no rule is its to remove.
+#[cfg(any(windows, test))]
+const NOTHING_TO_UNBLOCK: i32 = 3;
+
 #[cfg(any(windows, test))]
 fn firewall_result(code: Option<i32>) -> std::io::Result<()> {
     match code {
@@ -230,6 +247,10 @@ fn firewall_result(code: Option<i32>) -> std::io::Result<()> {
         Some(1223) => Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "O pedido de permissão de administrador foi cancelado.",
+        )),
+        Some(NOTHING_TO_UNBLOCK) => Err(std::io::Error::other(
+            "Nenhuma regra que bloqueia este aplicativo pôde ser removida, e nada foi alterado. \
+             Verifique as regras de entrada no Firewall do Windows.",
         )),
         Some(-1) | None => Err(std::io::Error::other("Falha ao iniciar a configuração como administrador.")),
         Some(n) => Err(std::io::Error::other(format!("Falha ao aplicar a regra de firewall (código {n})."))),
@@ -273,17 +294,17 @@ mod macos {
         }
         let missing: Vec<&str> = [
             (!accessibility_allowed()).then_some("Acessibilidade"),
-            (!unsafe { CGPreflightScreenCaptureAccess() }).then_some("Gravação de Tela"),
+            (!screen_recording_allowed()).then_some("Gravação de Tela"),
         ]
         .into_iter()
         .flatten()
         .collect();
         if !missing.is_empty() {
             issues.push(Issue {
-                title: format!("Controle da tela (opcional): falta {}", missing.join(" e ")),
-                detail: "Só é preciso se você for deixar o Claude ver a tela e usar o mouse e o teclado deste Mac. \
-                         Se já aparece ativado em Privacidade e Segurança, é de uma versão anterior do app: clique em \
-                         Permitir, ative de novo e reabra o app."
+                title: format!("Controle da tela: falta {}", missing.join(" e ")),
+                detail: "Você pode aceitar conexões assim mesmo, mas o macOS só deixa ver a tela e usar o mouse e o teclado \
+                         deste Mac com essa permissão. Se já aparece ativado em Privacidade e Segurança, é de uma versão \
+                         anterior do app: clique em Permitir, ative de novo e reabra o app."
                     .into(),
                 action: Some(Action::AllowScreenControl),
             });
@@ -308,6 +329,10 @@ mod macos {
         unsafe { AXIsProcessTrusted() }
     }
 
+    pub fn screen_recording_allowed() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
     /// Match the original CFBundleIdentifier so tccutil addresses existing permissions.
     const BUNDLE_ID: &str = "dev.remoteclaudedesk.app";
 
@@ -329,7 +354,7 @@ mod macos {
             let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
             unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
         }
-        if !unsafe { CGPreflightScreenCaptureAccess() } {
+        if !screen_recording_allowed() {
             reset("ScreenCapture");
             unsafe { CGRequestScreenCaptureAccess() };
         }
@@ -395,7 +420,8 @@ mod windows {
     pub(super) static PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 
     // Use ActiveStore so that group policy and local rules are evaluated together. Only
-    // ASCII fields cross the console; PowerShell compares the Unicode paths and aliases.
+    // ASCII fields cross the console; PowerShell compares the Unicode paths and aliases. A rule may
+    // name the program with variables (%ProgramFiles%). `Own` is what `UNBLOCK` removes, unless `Scoped`.
     const QUERY: &str = r"
 $ErrorActionPreference = 'Stop'
 $networks = @(Get-NetConnectionProfile)
@@ -414,7 +440,8 @@ foreach ($net in $networks) {
     'Network={0}|Index={1}|Mode={2}|Local={3}' -f $name, $net.InterfaceIndex, $mode, $profile.AllowLocalFirewallRules
 }
 $rules = Get-NetFirewallApplicationFilter -PolicyStore ActiveStore |
-    Where-Object { ($_.Program -in 'Any',$env:RCD_FIREWALL_EXE) -and (!$_.Package -or $_.Package -eq 'Any') } |
+    Where-Object { !$_.Package -or $_.Package -eq 'Any' } |
+    Where-Object { [Environment]::ExpandEnvironmentVariables([string]$_.Program) -in 'Any',$env:RCD_FIREWALL_EXE } |
     Get-NetFirewallRule -PolicyStore ActiveStore |
     Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }
 foreach ($rule in $rules) {
@@ -426,13 +453,14 @@ foreach ($rule in $rules) {
     if ($service.Service -ne 'Any') { continue }
     $app = $rule | Get-NetFirewallApplicationFilter
     if (!$app) { exit 1 }
-    $own = $rule.PolicyStoreSourceType -eq 'Local' -and $app.Program -eq $env:RCD_FIREWALL_EXE
+    $program = [Environment]::ExpandEnvironmentVariables([string]$app.Program)
     $address = $rule | Get-NetFirewallAddressFilter
     $aliases = ($rule | Get-NetFirewallInterfaceFilter).InterfaceAlias
     $type = ($rule | Get-NetFirewallInterfaceTypeFilter).InterfaceType
     if (!$address -or $null -eq $aliases -or $null -eq $type) { exit 1 }
     $scoped = (($address.LocalAddress -join ',') -ne 'Any' -or ($address.RemoteAddress -join ',') -ne 'Any' -or
                ($ports.RemotePort -join ',') -ne 'Any' -or ($type -join ',') -ne 'Any')
+    $own = $rule.PolicyStoreSourceType -eq 'Local' -and $program -eq $env:RCD_FIREWALL_EXE -and $aliases -contains 'Any'
     foreach ($net in $networks) {
         if ($aliases -notcontains 'Any' -and $aliases -notcontains $net.InterfaceAlias) { continue }
         if ($noLocalRules -contains $net.InterfaceIndex -and $rule.PolicyStoreSourceType -eq 'Local') { continue }
@@ -472,7 +500,8 @@ foreach ($rule in $rules) {
                 title: "Uma regra do firewall do Windows bloqueia este aplicativo".into(),
                 detail: "O Windows cria essa regra quando o aviso dele é cancelado. Ao confirmar como administrador, você \
                          permitirá a entrada de UDP para este aplicativo em todas as redes, inclusive públicas, e removerá \
-                         as regras locais que bloqueiam a entrada de UDP deste aplicativo. As outras regras não mudam."
+                         as regras locais que bloqueiam toda a entrada de UDP deste aplicativo. Bloqueios restritos (por \
+                         endereço, serviço, interface ou porta remota) e as outras regras não mudam."
                     .into(),
                 action: Some(Action::UnblockFirewall),
             },
@@ -517,25 +546,40 @@ try {
 }
 ";
 
-    // Runs elevated, after `$exe = '...';`. It removes only what blocks UDP now, and allows first,
-    // so a failure up to there changes nothing. Rules go one by one: the cmdlets take an empty
-    // selection for every rule there is. Only the system's modules are loaded, and there are no
-    // double quotes, since this is one argument.
+    // Runs elevated, after `$exe = '...';`. It removes only what blocks all UDP now, as `QUERY`
+    // sees it, and allows first, so a failure up to there changes nothing; a block limited to some
+    // addresses, service, interface or remote port stays. Rules go one by one: the cmdlets take an
+    // empty selection for every rule there is. The first thing it does, without any cmdlet, is to
+    // leave only the system's modules to load. No double quotes, since this is one argument.
     const UNBLOCK: &str = r"
 $ErrorActionPreference = 'Stop';
 try {
-    $env:PSModulePath = Join-Path $PSHOME 'Modules';
+    $env:PSModulePath = $PSHOME + '\Modules';
     $blocks = @();
     foreach ($filter in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore)) {
-        if ($filter.Program -ne $exe) { continue };
+        if ([Environment]::ExpandEnvironmentVariables([string]$filter.Program) -ne $exe) { continue };
+        if ($filter.Package -and $filter.Package -ne 'Any') { continue };
         $rule = $filter | Get-NetFirewallRule -PolicyStore PersistentStore;
         if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Block') { continue };
-        $protocol = ($rule | Get-NetFirewallPortFilter).Protocol;
-        if (!$protocol) { exit 1 };
-        if ($protocol -in 'Any', 'UDP', '17') { $blocks += $rule };
+        $ports = $rule | Get-NetFirewallPortFilter;
+        if (!$ports.Protocol) { exit 1 };
+        if ($ports.Protocol -notin 'Any', 'UDP', '17') { continue };
+        $service = $rule | Get-NetFirewallServiceFilter;
+        $address = $rule | Get-NetFirewallAddressFilter;
+        $alias = $rule | Get-NetFirewallInterfaceFilter;
+        $type = $rule | Get-NetFirewallInterfaceTypeFilter;
+        $all = $true;
+        foreach ($limit in $service.Service, $address.LocalAddress, $address.RemoteAddress, $ports.RemotePort,
+                 $alias.InterfaceAlias, $type.InterfaceType) {
+            $limit = $limit -join ',';
+            if (!$limit) { exit 1 };
+            if ($limit -ne 'Any') { $all = $false };
+        };
+        if ($all) { $blocks += $rule };
     };
+    if (!$blocks) { exit 3 };
     $allow = @{ DisplayName = 'RemoteAgentDesk'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP' };
-    New-NetFirewallRule @allow -Profile Any -Program $exe -ErrorAction Stop | Out-Null;
+    $null = New-NetFirewallRule @allow -Profile Any -Program $exe -ErrorAction Stop;
     foreach ($rule in $blocks) { Remove-NetFirewallRule -InputObject $rule -ErrorAction Stop };
     exit 0;
 } catch { exit 1 }
@@ -556,7 +600,8 @@ try {
             }
             quoted.push(c);
         }
-        format!("$exe = '{quoted}';{}", UNBLOCK.replace('\n', " "))
+        let lines: Vec<&str> = UNBLOCK.trim().lines().map(str::trim).collect();
+        format!("$exe = '{quoted}'; {}", lines.join(" "))
     }
 
     pub fn allow_firewall(unblock: bool) -> std::io::Result<()> {
@@ -588,45 +633,103 @@ try {
             assert_eq!(code.unwrap(), Some(7));
         }
 
-        /// The elevated script against stand-ins for the firewall cmdlets, which it finds first.
-        #[test]
-        fn unblocking_allows_first_and_removes_only_what_blocks_udp_to_this_program() {
-            const EXE: &str = r"C:\João’s 'app'\RemoteAgentDesk.exe";
-            const CMDLETS: &str = r"
-function rule($Program, $Name, $Protocol, $Enabled = 'True', $Direction = 'Inbound', $Action = 'Block') {
-    $rule = @{ Name = $Name; Protocol = $Protocol; Enabled = $Enabled; Direction = $Direction; Action = $Action }
-    [pscustomobject]@{ Program = $Program; Rule = [pscustomobject]$rule }
+        const EXE: &str = r"C:\João’s 'app'\RemoteAgentDesk.exe";
+
+        // Stand-ins for the firewall cmdlets, which PowerShell finds first. A rule and its filters
+        // are one object, so each filter only passes it on.
+        const CMDLETS: &str = r"
+function rule($Program, $Name, $Changes = @{}) {
+    $rule = @{
+        Program = $Program; Package = $null; Name = $Name; Enabled = 'True'; Direction = 'Inbound'; Action = 'Block'
+        Profile = 'Any'; PolicyStoreSourceType = 'Local'; Protocol = 'UDP'; LocalPort = 'Any'; RemotePort = 'Any'
+        LocalAddress = 'Any'; RemoteAddress = 'Any'; Service = 'Any'; InterfaceAlias = 'Any'; InterfaceType = 'Any'
+    }
+    foreach ($key in $Changes.Keys) { $rule[$key] = $Changes[$key] }
+    [pscustomobject]$rule
 }
-function Get-NetFirewallApplicationFilter {
-    rule $exe udp UDP
-    rule $exe.ToUpper() number '17'
-    rule $exe any Any
-    rule $exe tcp TCP
-    rule $exe disabled UDP False
-    rule $exe out UDP True Outbound
-    rule $exe allowed UDP True Inbound Allow
-    rule C:\other.exe other UDP
-    rule Any everyone UDP
-    if ($env:RCD_TEST_FAIL -eq 'protocol') { rule $exe unreadable }
+function rules {
+    $app = $env:RCD_FIREWALL_EXE
+    if ($env:RCD_TEST_CASE -ne 'limited') {
+        rule $app udp
+        rule $app.ToUpper() number @{ Protocol = '17' }
+        rule $app any @{ Protocol = 'Any' }
+        rule '%RCD_TEST_DIR%\RemoteAgentDesk.exe' variable
+    }
+    rule $app service @{ Service = 'Dnscache' }
+    rule $app local @{ LocalAddress = '10.0.0.1' }
+    rule $app remote @{ RemoteAddress = '10.0.5.0/24', '10.0.6.0/24' }
+    rule $app port @{ RemotePort = '53' }
+    rule $app alias @{ InterfaceAlias = 'Ethernet' }
+    rule $app type @{ InterfaceType = 'Wireless' }
+    rule $app package @{ Package = 'S-1-15-2-1' }
+    rule $app tcp @{ Protocol = 'TCP' }
+    rule $app disabled @{ Enabled = 'False' }
+    rule $app out @{ Direction = 'Outbound' }
+    rule $app allowed @{ Action = 'Allow' }
+    rule C:\other.exe other
+    rule Any everyone
+    if ($env:RCD_TEST_CASE -eq 'protocol') { rule $app unreadable @{ Protocol = $null } }
+    if ($env:RCD_TEST_CASE -eq 'scope') { rule $app unreadable @{ RemoteAddress = $null } }
 }
-function Get-NetFirewallRule { process { $_.Rule } }
-function Get-NetFirewallPortFilter { process { if ($_.Protocol) { [pscustomobject]@{ Protocol = $_.Protocol } } } }
+function Get-NetFirewallApplicationFilter { process { if ($_) { $_ } else { rules } } }
+function Get-NetFirewallRule { process { $_ } }
+function Get-NetFirewallPortFilter { process { $_ } }
+function Get-NetFirewallServiceFilter { process { $_ } }
+function Get-NetFirewallAddressFilter { process { $_ } }
+function Get-NetFirewallInterfaceFilter { process { $_ } }
+function Get-NetFirewallInterfaceTypeFilter { process { $_ } }
+function Get-NetConnectionProfile {
+    [pscustomobject]@{ NetworkCategory = 'Private'; InterfaceAlias = 'Ethernet'; InterfaceIndex = 1 }
+}
+function Get-NetFirewallProfile {
+    [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block' }
+}
 function New-NetFirewallRule($Program, $Action) {
-    if ($env:RCD_TEST_FAIL -eq 'new') { throw 'refused' }
-    [Console]::WriteLine('new ' + ($Program -eq $exe) + ' ' + $Action)
+    if ($env:RCD_TEST_CASE -eq 'new') { throw 'refused' }
+    [Console]::WriteLine('new ' + ($Program -eq $env:RCD_FIREWALL_EXE) + ' ' + $Action)
 }
 function Remove-NetFirewallRule($InputObject) { [Console]::WriteLine('remove ' + $InputObject.Name) }
 ";
-            let done = "new True Allow\nremove udp\nremove number\nremove any\n";
-            for (fail, code, expected) in [("", 0, done), ("new", 1, ""), ("protocol", 1, "")] {
-                let script = format!("{CMDLETS}{}", unblock_script(EXE));
-                assert!(!script.contains('"'));
-                let out = powershell(&script).unwrap().env("RCD_TEST_FAIL", fail).output().unwrap();
-                assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), expected, "{out:?}");
-                assert_eq!(out.status.code(), Some(code), "{out:?}");
+
+        fn with_stand_ins(script: &str, case: &str) -> (Option<i32>, String) {
+            let script = format!("{CMDLETS}{script}");
+            assert!(!script.contains('"'));
+            let mut command = powershell(&script).unwrap();
+            command.env("RCD_FIREWALL_EXE", EXE).env("RCD_TEST_CASE", case);
+            let out = command.env("RCD_TEST_DIR", r"C:\João’s 'app'").output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
+        }
+
+        #[test]
+        fn unblocking_allows_first_and_removes_only_what_blocks_all_udp_to_this_program() {
+            let done = "new True Allow\nremove udp\nremove number\nremove any\nremove variable\n";
+            let cases = [
+                ("", 0, done),
+                ("new", 1, ""),
+                ("protocol", 1, ""),
+                ("scope", 1, ""),
+                ("limited", NOTHING_TO_UNBLOCK, ""),
+            ];
+            for (case, code, expected) in cases {
+                let result = with_stand_ins(&unblock_script(EXE), case);
+                assert_eq!(result, (Some(code), expected.into()), "{case}");
             }
+            // Until this assignment, a cmdlet could load a module from the user's folder.
+            let start = r"$exe = 'x'; $ErrorActionPreference = 'Stop'; try { $env:PSModulePath = $PSHOME + '\Modules';";
+            assert!(unblock_script("x").starts_with(start));
             // ShellExecute may cut longer arguments.
             assert!(unblock_script(&"x".repeat(260)).len() < 2000);
+        }
+
+        /// The button shows up only for blocks that `UNBLOCK` removes.
+        #[test]
+        fn the_query_calls_its_own_exactly_what_unblocking_removes() {
+            for (case, expected) in [("", 4), ("limited", 0)] {
+                let (code, snapshot) = with_stand_ins(QUERY, case);
+                assert_eq!(code, Some(0), "{snapshot}");
+                let ours = |line: &&str| line.contains("Action=Block|") && line.ends_with("Scoped=False|Own=True");
+                assert_eq!(snapshot.lines().filter(ours).count(), expected, "{snapshot}");
+            }
         }
     }
 }
@@ -680,6 +783,8 @@ mod tests {
         assert_eq!(cancelled.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(cancelled.to_string().contains("cancelado"));
         assert!(firewall_result(Some(7)).unwrap_err().to_string().contains("código 7"));
+        let nothing = firewall_result(Some(NOTHING_TO_UNBLOCK)).unwrap_err();
+        assert!(nothing.to_string().contains("nada foi alterado"));
         assert!(firewall_result(Some(-1)).is_err());
         assert!(firewall_result(None).is_err());
     }
