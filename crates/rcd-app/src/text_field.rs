@@ -187,7 +187,7 @@ impl Focusable for TextField {
 impl TextField {
     pub fn new(placeholder: impl Into<SharedString>, multiline: bool, cx: &mut Context<Self>) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             content: String::new(),
             selected: 0..0,
             reversed: false,

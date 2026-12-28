@@ -20,7 +20,7 @@ use crate::markdown::{highlighted_multiline, render_markdown, MarkdownCache};
 use crate::menus::{access_color, access_icon, Menu};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
-use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tooltip, Ellipsis as _};
+use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tab_stop, tooltip, Ellipsis as _};
 use crate::workspace::{bar, header_button, Workspace, EFFORTS};
 use rcd_core::protocol::Access;
 
@@ -644,8 +644,7 @@ impl Workspace {
         div()
             .relative()
             .child(
-                div()
-                    .id(id)
+                tab_stop(div().id(id))
                     .flex()
                     .flex_none()
                     .items_center()

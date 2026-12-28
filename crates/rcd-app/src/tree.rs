@@ -5,13 +5,16 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, uniform_list, Context, Focusable, FontWeight, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, uniform_list, Context, Focusable, FontWeight, KeyDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle,
+    Window,
+};
 use rcd_core::protocol::Op;
 use rcd_core::tools::{DirEntry, Outcome};
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, spinner, tooltip, Ellipsis as _};
+use crate::ui::{icon_button, spinner, tab_stop, tooltip, Ellipsis as _};
 use crate::workspace::{bar, Workspace};
 
 pub struct Tree {
@@ -23,6 +26,9 @@ pub struct Tree {
     expanded: HashSet<String>,
     loading: HashSet<String>,
     pub selected: Option<String>,
+    /// The row (see `RowKind::id`) the arrow keys are on: the one with `Workspace::tree_focus`.
+    focused: Option<SharedString>,
+    scroll: UniformListScrollHandle,
 }
 
 #[derive(Clone)]
@@ -46,6 +52,27 @@ enum RowKind {
     },
 }
 
+impl RowKind {
+    /// Also the ID of its element.
+    fn id(&self) -> SharedString {
+        match self {
+            Self::Entry { path, .. } => path.clone(),
+            Self::Failed { parent, .. } => format!("retry:{parent}").into(),
+            Self::Empty { parent, .. } => format!("empty:{parent}").into(),
+        }
+    }
+}
+
+/// The row an arrow key goes to from row `ix`. "(pasta vazia)" is only a note.
+fn next_row(rows: &[RowKind], ix: usize, back: bool) -> Option<usize> {
+    let stop = |&i: &usize| !matches!(rows[i], RowKind::Empty { .. });
+    if back {
+        (0..ix.min(rows.len())).rev().find(stop)
+    } else {
+        (ix + 1..rows.len()).find(stop)
+    }
+}
+
 impl Tree {
     pub fn new(root: String, windows: bool) -> Self {
         let mut expanded = HashSet::new();
@@ -59,6 +86,8 @@ impl Tree {
             expanded,
             loading: HashSet::new(),
             selected: None,
+            focused: None,
+            scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -318,6 +347,27 @@ impl Workspace {
         }
     }
 
+    /// Up and Down on row `ix`. Tab only reaches the rows on screen; this scrolls to the others.
+    fn row_key(&mut self, ix: usize, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (back, strategy) = match event.keystroke.key.as_str() {
+            "up" => (true, ScrollStrategy::Top),
+            "down" => (false, ScrollStrategy::Bottom),
+            _ => return,
+        };
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let filter = self.tree_filter.read(cx).text().to_string();
+        let Some(remote) = self.remote_mut() else { return };
+        let rows = remote.tree.rows(&filter);
+        if let Some(next) = next_row(&rows, ix, back) {
+            remote.tree.focused = Some(rows[next].id());
+            remote.tree.scroll.scroll_to_item(next, strategy);
+            window.focus(&self.tree_focus);
+            cx.notify();
+        }
+    }
+
     pub fn render_tree_pane(&mut self, width: gpui::Pixels, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div().flex().flex_col().flex_none().w(width).h_full().bg(color(theme::BG));
         let filter_text = self.tree_filter.read(cx).text().to_string();
@@ -334,6 +384,7 @@ impl Workspace {
             .unwrap_or(&tree.root)
             .to_string();
         let root_path = tree.root.clone();
+        let scroll = tree.scroll.clone();
 
         let no_matches = !filter_text.trim().is_empty() && rows.is_empty() && tree.loading.is_empty();
 
@@ -349,7 +400,7 @@ impl Workspace {
                     .child("Arquivos"),
             )
             .child(
-                icon_button("upload-tree", Icon::Upload, false)
+                tab_stop(icon_button("upload-tree", Icon::Upload, false))
                     .tooltip(tooltip("Enviar arquivos para a pasta da sessão (ou arraste-os para uma pasta)"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(root) = this.remote().map(|r| r.tree.root.clone()) {
@@ -358,12 +409,12 @@ impl Workspace {
                     })),
             )
             .child(
-                icon_button("collapse-tree", Icon::CollapseAll, false)
+                tab_stop(icon_button("collapse-tree", Icon::CollapseAll, false))
                     .tooltip(tooltip("Recolher todas as pastas"))
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_tree(cx))),
             )
             .child(
-                icon_button("refresh-tree", Icon::Refresh, false)
+                tab_stop(icon_button("refresh-tree", Icon::Refresh, false))
                     .tooltip(tooltip("Recarregar arquivos"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
             );
@@ -432,6 +483,7 @@ impl Workspace {
             })
             .unwrap_or_default()
         })
+        .track_scroll(scroll)
         .flex_1()
         .min_h_0();
 
@@ -486,6 +538,9 @@ impl Workspace {
     }
 
     fn render_tree_row(&self, row_ix: usize, row: RowKind, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let id = row.id();
+        let focused = self.remote().is_some_and(|r| r.tree.focused.as_ref() == Some(&id));
+        let on_key = cx.listener(move |this, event: &KeyDownEvent, window, cx| this.row_key(row_ix, event, window, cx));
         match row {
             RowKind::Entry {
                 path,
@@ -502,7 +557,7 @@ impl Workspace {
                 let download_path = path.clone();
                 // Dropped files go into the folder, or next to the file.
                 let drop_path = path.clone();
-                let upload_dir = path.clone();
+                let upload_dir = path;
                 let glyph = match (dir, open) {
                     (true, true) => Icon::FolderOpen,
                     (true, false) => Icon::Folder,
@@ -517,8 +572,9 @@ impl Workspace {
                 } else {
                     file_icon_color(&name)
                 };
-                div()
-                    .id(path)
+                tab_stop(div().id(id))
+                    .when(focused, |d| d.track_focus(&self.tree_focus))
+                    .on_key_down(on_key)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -594,8 +650,8 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| this.click_row(click_path.to_string(), dir, cx)))
                     .into_any_element()
             }
-            RowKind::Empty { parent, depth } => div()
-                .id(SharedString::from(format!("empty:{parent}")))
+            RowKind::Empty { depth, .. } => div()
+                .id(id)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -606,8 +662,9 @@ impl Workspace {
                 .text_color(color(theme::DIM))
                 .child("(pasta vazia)")
                 .into_any_element(),
-            RowKind::Failed { parent, error, depth } => div()
-                .id(SharedString::from(format!("retry:{parent}")))
+            RowKind::Failed { parent, error, depth } => tab_stop(div().id(id))
+                .when(focused, |d| d.track_focus(&self.tree_focus))
+                .on_key_down(on_key)
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -631,10 +688,10 @@ impl Workspace {
     }
 }
 
-/// A small button at the end of a row, shown while the row is hovered.
+/// A small button at the end of a row, shown while the row is hovered or the button focused.
+/// Transparent and not `invisible`, which would take it out of the Tab order.
 fn row_action(id: (&'static str, usize), glyph: Icon) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    tab_stop(div().id(id))
         .flex()
         .flex_none()
         .items_center()
@@ -642,8 +699,8 @@ fn row_action(id: (&'static str, usize), glyph: Icon) -> gpui::Stateful<gpui::Di
         .size(px(20.))
         .rounded(px(4.))
         .cursor_pointer()
-        .invisible()
-        .group_hover("tree-row", |s| s.visible())
+        .opacity(0.)
+        .group_hover("tree-row", |s| s.opacity(1.))
         .hover(|s| s.bg(color(theme::HOVER_STRONG)))
         .active(|s| s.bg(color(theme::SELECTED)))
         .child(icon(glyph, color(theme::MUTED)).size(px(12.)))
@@ -720,6 +777,36 @@ mod tests {
         assert_eq!(tree.rows("").len(), 20);
         assert_eq!(tree.rows("F499").len(), 20);
         assert!(tree.rows("missing").is_empty());
+    }
+
+    #[test]
+    fn arrows_reach_every_row_but_the_notes_in_both_directions() {
+        let mut tree = Tree::new("/".into(), false);
+        let dirs = r#"[{"name":"cheia","dir":true},{"name":"falha","dir":true},{"name":"vazia","dir":true},{"name":"z","dir":false}]"#;
+        tree.finish("/".into(), Outcome::ok(dirs));
+        for dir in ["/cheia", "/falha", "/vazia"] {
+            tree.expand(dir);
+        }
+        let files: Vec<_> = (0..500).map(|i| format!(r#"{{"name":"f{i}","dir":false}}"#)).collect();
+        tree.finish("/cheia".into(), Outcome::ok(format!("[{}]", files.join(","))));
+        tree.finish("/falha".into(), Outcome::err("sem acesso"));
+        tree.finish("/vazia".into(), Outcome::ok("[]"));
+        let rows = tree.rows("");
+        assert!(matches!(rows[504], RowKind::Empty { .. }));
+
+        let down: Vec<_> = std::iter::successors(Some(0), |&ix| next_row(&rows, ix, false)).collect();
+        assert_eq!(down, (0..rows.len()).filter(|&ix| ix != 504).collect::<Vec<_>>());
+        let last = rows.len() - 1;
+        let mut up: Vec<_> = std::iter::successors(Some(last), |&ix| next_row(&rows, ix, true)).collect();
+        up.reverse();
+        assert_eq!(up, down);
+        // The folder and its error are different rows.
+        let ids: HashSet<_> = rows.iter().map(|row| row.id().to_string()).collect();
+        assert_eq!(ids.len(), rows.len());
+        // The list may have shrunk since the row was drawn.
+        assert_eq!(next_row(&rows[..2], 9, false), None);
+        assert_eq!(next_row(&rows[..2], 9, true), Some(1));
+        assert_eq!(next_row(&[], 0, false), None);
     }
 
     #[test]

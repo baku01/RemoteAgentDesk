@@ -2,11 +2,11 @@
 //! terminal), and the remote file tree, with resizable split panes. This module owns the state
 //! and the bridge between the Tokio side (host, session, agent) and GPUI.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
+    actions, div, prelude::*, px, Animation, AnimationExt as _, App, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use rcd_core::agent::models::{self, ModelInfo};
@@ -58,6 +58,13 @@ fn with_model(mut models: Vec<ModelInfo>, id: &str) -> Vec<ModelInfo> {
 
 const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
+/// How long a toast stays on screen.
+const TOAST_TIME: Duration = Duration::from_millis(2100);
+/// How long quitting waits for a conversation being saved.
+const SAVE_WAIT: Duration = Duration::from_secs(3);
+/// Enter and Space decide nothing this soon after a request shows up or a key is typed: they were
+/// probably meant for the field the person was typing in.
+const APPROVAL_GUARD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeTarget {
@@ -81,7 +88,19 @@ enum Approval {
 }
 
 impl Approval {
-    fn activation(self, event: &gpui::KeyDownEvent) -> Option<Self> {
+    /// What `event` decides at `now`. The guard counts from `since`: when the request appeared or,
+    /// if later, the last key typed. Tab and the arrows are not typing: they choose the button.
+    fn press(self, event: &gpui::KeyDownEvent, since: &mut Instant, now: Instant) -> Option<Self> {
+        let decided = self.activation(event, now.saturating_duration_since(*since));
+        let moves = matches!(event.keystroke.key.as_str(), "tab" | "up" | "down" | "left" | "right");
+        if decided.is_none() && !moves {
+            *since = now;
+        }
+        decided
+    }
+
+    /// What `event` decides, `idle` after the guard started.
+    fn activation(self, event: &gpui::KeyDownEvent, idle: Duration) -> Option<Self> {
         let key = &event.keystroke;
         let mods = &key.modifiers;
         if event.is_held {
@@ -89,6 +108,7 @@ impl Approval {
         }
         match key.key.as_str() {
             "escape" => Some(Self::Reject),
+            "enter" | "space" if idle < APPROVAL_GUARD => None,
             "enter" | "space" if !mods.control && !mods.platform && !mods.alt && !mods.shift => Some(self),
             _ => None,
         }
@@ -185,8 +205,9 @@ enum Update {
     Agent(Generation, AgentEvent),
     TurnDone(Generation, Option<String>),
     Restored(Generation),
-    /// The conversation was saved after a turn, or could not be. Boxed: the largest variant.
-    Saved(Generation, Box<Result<SessionMeta, String>>),
+    /// The conversation with this title was saved after a turn, or could not be. Boxed: the
+    /// largest variant.
+    Saved(Generation, String, Box<Result<SessionMeta, String>>),
 }
 
 pub struct Workspace {
@@ -202,9 +223,13 @@ pub struct Workspace {
     pub approve_screen: bool,
     approval: Approval,
     approval_request: Generation,
+    /// Where `APPROVAL_GUARD` counts from (see `Approval::press`).
+    approval_since: Instant,
     modal_focus: FocusHandle,
     approval_scroll: gpui::ScrollHandle,
     previous_focus: Option<FocusHandle>,
+    /// What had the focus when Enter or Space went down.
+    pressed: Option<FocusHandle>,
     pub hosting: Option<String>,
     /// The current session may see and use this computer's screen.
     pub hosting_screen: bool,
@@ -229,6 +254,10 @@ pub struct Workspace {
     pub tree_filter: Entity<TextField>,
     pub selection: Entity<TextSelection>,
     pub editor_focus: FocusHandle,
+    /// Every session's terminal uses it, so it still tells who had the focus once that is gone.
+    terminal_focus: FocusHandle,
+    /// The tree row the arrow keys are on (see `Tree::focused`).
+    pub(crate) tree_focus: FocusHandle,
     pub find: FindState,
     pub connect: ConnectState,
     pub(crate) connection: Generation,
@@ -265,7 +294,7 @@ pub struct Workspace {
     // Micro-feedback toast & screenshot zoom lightbox
     pub toast: Option<(usize, SharedString, u32)>,
     toast_seq: usize,
-    _toast_reset: Option<Task<()>>,
+    toast_timer: Option<Task<()>>,
     pub lightbox: Option<(Arc<gpui::Image>, SharedString)>,
 
     // Saved conversations (see `sessions`)
@@ -283,6 +312,7 @@ pub struct Workspace {
     pub transfer_seq: u64,
     pub transfer_ticking: bool,
 
+    saves: Saves,
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -303,6 +333,19 @@ impl Workspace {
         let subscriptions = vec![
             find_sub,
             cx.observe(&selection, |_, _, cx| cx.notify()),
+            // Shortcuts need a focus, and the focused row or button may leave the screen.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.modal() {
+                    return;
+                }
+                if this.terminal_focus.is_focused(window) {
+                    // Whoever was typing there may still be: no text field may get the rest.
+                    let neutral = this.selection.focus_handle(cx);
+                    window.focus(&neutral);
+                } else {
+                    this.focus_field(window, cx);
+                }
+            }),
             cx.subscribe_in(&id_field, window, |this, _, ev, window, cx| {
                 if matches!(ev, TextFieldEvent::Submit) {
                     this.start_connect(window, cx);
@@ -353,9 +396,11 @@ impl Workspace {
             approve_screen: false,
             approval: Approval::default(),
             approval_request: Generation::default(),
+            approval_since: Instant::now(),
             modal_focus: cx.focus_handle(),
             approval_scroll: gpui::ScrollHandle::new(),
             previous_focus: None,
+            pressed: None,
             hosting: None,
             hosting_screen: false,
             host_log: Vec::new(),
@@ -372,6 +417,8 @@ impl Workspace {
             tree_filter,
             selection,
             editor_focus: cx.focus_handle(),
+            terminal_focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle().tab_stop(true),
             find,
             connect: ConnectState::Idle { error: None },
             connection: Generation::default(),
@@ -397,7 +444,7 @@ impl Workspace {
             prompt_draft: String::new(),
             toast: None,
             toast_seq: 0,
-            _toast_reset: None,
+            toast_timer: None,
             lightbox: None,
             saved_sessions: Vec::new(),
             show_all_sessions: false,
@@ -407,9 +454,17 @@ impl Workspace {
             attaching: 0,
             transfer_seq: 0,
             transfer_ticking: false,
+            saves: Saves::default(),
             _update_checks: None,
             _subscriptions: subscriptions,
         };
+        // Every way out of the app passes here, some after the window and this entity are gone.
+        let saves = this.saves.clone();
+        App::on_app_quit(cx, move |_| {
+            saves.wait(SAVE_WAIT);
+            async {}
+        })
+        .detach();
         this.list_saved_sessions(cx);
         this.list_recent_hosts(cx);
         this.start_host(window, cx);
@@ -451,7 +506,7 @@ impl Workspace {
         match update {
             Update::Host(ev) => self.on_host_event(ev, window, cx),
             Update::Net(status) => self.net = status,
-            Update::Agent(id, ev) if current(id) => self.on_agent_event(ev, cx),
+            Update::Agent(id, ev) if current(id) => self.on_agent_event(ev, window, cx),
             Update::Restored(id) if current(id) => {
                 if let Some(remote) = self.remote_mut() {
                     remote.restoring = false;
@@ -459,6 +514,10 @@ impl Workspace {
                 }
             }
             Update::TurnDone(id, error) if current(id) => {
+                if error.is_some() {
+                    // A command cut short never reports its end, but may have changed files.
+                    self.invalidate_files(cx);
+                }
                 if let ConnectState::Connected(remote) = &mut self.connect {
                     remote.running = false;
                     // Close any thinking block that was interrupted mid-stream.
@@ -489,7 +548,7 @@ impl Workspace {
                     }
                 }
             }
-            Update::Saved(id, result) => self.on_saved(*result, current(id), cx),
+            Update::Saved(id, title, result) => self.on_saved(&title, *result, current(id), cx),
             _ => return,
         }
         cx.notify();
@@ -703,7 +762,13 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn saving(&self) -> bool {
+        self.saves.pending()
+    }
+
     pub fn restart_for_update(&mut self, cx: &mut Context<Self>) {
+        // Before the new process starts, which reads the saved conversations.
+        self.saves.wait(SAVE_WAIT);
         match rcd_core::update::restart() {
             Ok(()) => cx.quit(),
             Err(e) => {
@@ -761,6 +826,7 @@ impl Workspace {
                     old.reject();
                 }
                 self.approval_request.advance();
+                self.approval_since = Instant::now();
                 self.approval = Approval::default();
                 self.approval_scroll = gpui::ScrollHandle::new();
                 self.approve_screen = false;
@@ -821,18 +887,24 @@ impl Workspace {
 
     pub fn show_toast(&mut self, message: impl Into<SharedString>, accent: u32, cx: &mut Context<Self>) {
         self.toast_seq += 1;
-        let seq = self.toast_seq;
-        self.toast = Some((seq, message.into(), accent));
-        self._toast_reset = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            cx.background_executor().timer(Duration::from_millis(2100)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
+        self.toast = Some((self.toast_seq, message.into(), accent));
+        self.toast_timer = None;
+        cx.notify();
+    }
+
+    /// A dialog hides the toast, so its time only runs while it is on screen.
+    fn time_toast(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.toast_timer = None;
+        } else if self.toast.is_some() && self.toast_timer.is_none() {
+            self.toast_timer = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(TOAST_TIME).await;
+                let _ = this.update(cx, |this, cx| {
                     this.toast = None;
                     cx.notify();
-                }
-            });
-        }));
-        cx.notify();
+                });
+            }));
+        }
     }
 
     pub fn copy_with_toast(&mut self, text: String, label: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -870,7 +942,11 @@ impl Workspace {
 
     fn modal_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if !self.modal_focus.is_focused(window) || event.is_held {
+        if !self.modal_focus.is_focused(window) {
+            return;
+        }
+        let decided = self.approval.press(event, &mut self.approval_since, Instant::now());
+        if event.is_held {
             return;
         }
         let key = &event.keystroke;
@@ -888,7 +964,7 @@ impl Workspace {
             } else {
                 self.approval_scroll.scroll_to_item(0);
             }
-        } else if let Some(target) = self.approval.activation(event) {
+        } else if let Some(target) = decided {
             match target {
                 Approval::Reject => self.decide_incoming(false, window, cx),
                 Approval::Accept => self.decide_incoming(true, window, cx),
@@ -898,6 +974,35 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// Tab and Shift+Tab, when nothing with the focus used them (the terminal does).
+    fn move_focus(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        if event.keystroke.key != "tab" || mods.control || mods.alt || mods.platform {
+            return;
+        }
+        self.close_menu(window, cx);
+        if mods.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        cx.stop_propagation();
+    }
+
+    /// GPUI clicks the focused button when Enter or Space goes up. If the key went down
+    /// elsewhere, as in a menu or dialog that closed and gave the focus back, it is not a click.
+    fn key_pressed(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            self.pressed = window.focused(cx);
+        }
+    }
+
+    fn key_released(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(event.keystroke.key.as_str(), "enter" | "space") && self.pressed.take() != window.focused(cx) {
+            window.prevent_default();
+        }
     }
 
     fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1127,8 +1232,9 @@ impl Workspace {
         let mut config = self.claude_config();
         config.model.clone_from(&self.model);
         config.effort = Some(EFFORTS[self.effort()].into());
+        let agent = Agent::new(config, &info);
         self.rt
-            .spawn(agent_loop(Agent::new(config, &info), info.clone(), session.clone(), agent_rx, tx));
+            .spawn(agent_loop(agent, info.clone(), session.clone(), self.saves.clone(), agent_rx, tx));
         self.pump(rx, Some(connection), window, cx);
 
         let remote = Box::new(Remote {
@@ -1361,7 +1467,13 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_agent_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
+    /// Whether the person is typing in the terminal, or will be once the dialog closes.
+    fn terminal_in_use(&self, window: &Window) -> bool {
+        let covered = self.modal() && self.previous_focus.as_ref() == Some(&self.terminal_focus);
+        covered || self.terminal_focus.is_focused(window)
+    }
+
+    fn on_agent_event(&mut self, ev: AgentEvent, window: &Window, cx: &mut Context<Self>) {
         let mut open: Option<String> = None;
         let mut refresh_tree = false;
         let Some(remote) = self.remote_mut() else { return };
@@ -1497,7 +1609,8 @@ impl Workspace {
                 let parent = remote.tree.refresh_parent(&path);
                 self.load_dir(parent, cx);
             }
-            self.show_file(&path, refresh_tree, cx);
+            let background = self.terminal_in_use(window);
+            self.show_file(&path, refresh_tree, background, cx);
         } else if refresh_tree {
             self.invalidate_files(cx);
             self.refresh_tree(cx);
@@ -1543,6 +1656,7 @@ impl Workspace {
             self.panels.editor = true;
             self.panels.editor_shown += 1;
         }
+        let focus = self.terminal_focus.clone();
         let Some(remote) = self.remote_mut() else { return };
         if remote.closed.is_some() {
             return;
@@ -1551,7 +1665,7 @@ impl Workspace {
             Some(t) => t.clone(),
             None => {
                 let session = remote.session.clone();
-                let t = cx.new(|cx| TerminalView::new(session, cx));
+                let t = cx.new(|_| TerminalView::new(session, focus));
                 remote.terminal = Some(t.clone());
                 t
             }
@@ -1676,12 +1790,48 @@ fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next
     SessionEvent::PtyOutput(data)
 }
 
+/// Counts the conversations being saved, so that quitting can wait for them.
+#[derive(Clone, Default)]
+struct Saves {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+/// One save under way; it ends when this drops.
+struct Saving(Saves);
+
+impl Saves {
+    fn begin(&self) -> Saving {
+        *self.state.0.lock().unwrap() += 1;
+        Saving(self.clone())
+    }
+
+    fn pending(&self) -> bool {
+        *self.state.0.lock().unwrap() > 0
+    }
+
+    /// Blocks until every save ends, for `limit` at most. Whether they all did.
+    fn wait(&self, limit: Duration) -> bool {
+        let (count, ended) = &*self.state;
+        let (count, _) = ended.wait_timeout_while(count.lock().unwrap(), limit, |n| *n > 0).unwrap();
+        *count == 0
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let (count, ended) = &*self.0.state;
+        *count.lock().unwrap() -= 1;
+        ended.notify_all();
+    }
+}
+
 /// Runs the agent for one remote session, and saves the conversation after every turn (see
 /// `history`), whatever way the turn ended.
 async fn agent_loop(
     mut agent: Agent,
     info: HostInfo,
     session: RemoteSession,
+    saves: Saves,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
@@ -1748,6 +1898,8 @@ async fn agent_loop(
                 };
                 drop(tx);
                 let usage = forward.await.unwrap_or_default();
+                // Before the turn looks finished: whoever quits right then waits for this save.
+                let saving = saves.begin();
                 // Let the UI finish the turn now. Keep saves ordered before the next command.
                 let closed = updates.send(Update::TurnDone(conversation, error)).is_err();
                 if let Some(meta) = record.as_mut() {
@@ -1756,7 +1908,8 @@ async fn agent_loop(
                     meta.updated_at = history::now();
                     meta.cli_session = agent.cli_session().map(str::to_owned);
                     let saved = save_conversation(meta.clone(), agent.shared_messages()).await;
-                    let _ = updates.send(Update::Saved(conversation, Box::new(saved)));
+                    drop(saving);
+                    let _ = updates.send(Update::Saved(conversation, meta.title.clone(), Box::new(saved)));
                 }
                 if reset_after {
                     agent.clear_history();
@@ -1839,6 +1992,7 @@ impl Render for Workspace {
         if modal {
             self.focus_modal(window, cx);
         }
+        self.time_toast(!modal, cx);
         let title_bar = self.render_title_bar(window, cx);
         let body = if self.remote().is_some() {
             self.render_session(window, cx).into_any_element()
@@ -1853,8 +2007,11 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .size_full()
+            .capture_key_down(cx.listener(Self::key_pressed))
+            .capture_key_up(cx.listener(Self::key_released))
             .when(!modal, |d| {
                 d.key_context("Workspace")
+                    .on_key_down(cx.listener(Self::move_focus))
                     .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
                     .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
                     .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
@@ -2348,18 +2505,57 @@ mod tests {
     }
 
     #[test]
-    fn approval_starts_on_reject_and_tabs_wrap_in_both_directions() {
+    fn approval_keys_decide_only_after_the_guard_and_on_a_plain_new_press() {
         use Approval::*;
-        assert_eq!(Approval::default(), Reject);
         let press = |key: &str, is_held| gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
             is_held,
         };
-        assert_eq!(Reject.activation(&press("enter", false)), Some(Reject));
-        assert_eq!(Accept.activation(&press("enter", true)), None);
-        assert_eq!(Accept.activation(&press("ctrl-enter", false)), None);
-        assert_eq!(Accept.activation(&press("escape", false)), Some(Reject));
-        assert_eq!(Accept.activation(&press("space", false)), Some(Accept));
+        let early = APPROVAL_GUARD - Duration::from_millis(1);
+        for target in [Reject, Screen, Grant, Accept] {
+            for key in ["enter", "space"] {
+                for shown in [Duration::ZERO, early] {
+                    assert_eq!(target.activation(&press(key, false), shown), None);
+                }
+                assert_eq!(target.activation(&press(key, false), APPROVAL_GUARD), Some(target));
+                assert_eq!(target.activation(&press(key, true), APPROVAL_GUARD), None);
+            }
+            assert_eq!(target.activation(&press("ctrl-enter", false), APPROVAL_GUARD), None);
+            assert_eq!(target.activation(&press("a", false), APPROVAL_GUARD), None);
+            assert_eq!(target.activation(&press("escape", false), Duration::ZERO), Some(Reject));
+        }
+    }
+
+    #[test]
+    fn typing_restarts_the_approval_guard_but_choosing_a_button_does_not() {
+        let start = Instant::now();
+        let mut since = start;
+        let mut press = |key: &str, is_held, at| {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            let event = gpui::KeyDownEvent { keystroke, is_held };
+            Approval::Accept.press(&event, &mut since, start + Duration::from_millis(at))
+        };
+        // A sentence typed without looking decides nothing, however long it is.
+        for (key, at) in [("a", 900), ("space", 1800), ("b", 2700), ("space", 3600), ("enter", 4500)] {
+            assert_eq!(press(key, false, at), None, "{key} at {at}");
+        }
+        // A key held down is still typing.
+        assert_eq!(press("b", true, 5400), None);
+        assert_eq!(press("space", false, 6300), None);
+        for key in ["tab", "shift-tab", "up", "down", "left", "right"] {
+            assert_eq!(press(key, false, 7299), None);
+        }
+        assert_eq!(press("space", false, 7300), Some(Approval::Accept));
+        // Neither does a decision, such as the screen box, restart it.
+        assert_eq!(press("enter", false, 7301), Some(Approval::Accept));
+        assert_eq!(press("a", false, 7302), None);
+        assert_eq!(press("escape", false, 7303), Some(Approval::Reject));
+    }
+
+    #[test]
+    fn approval_starts_on_reject_and_tabs_wrap_in_both_directions() {
+        use Approval::*;
+        assert_eq!(Approval::default(), Reject);
         for grant in [false, true] {
             let mut target = Reject;
             for next in [Screen, Grant, Accept, Reject] {
@@ -2371,6 +2567,23 @@ mod tests {
                 target = next;
             }
         }
+    }
+
+    #[test]
+    fn quitting_waits_for_every_save_but_not_forever() {
+        let saves = Saves::default();
+        assert!(saves.wait(Duration::ZERO));
+        let (first, second) = (saves.begin(), saves.begin());
+        assert!(!saves.wait(Duration::from_millis(1)));
+        drop(first);
+        assert!(saves.pending());
+        let saver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(second);
+        });
+        assert!(saves.wait(Duration::from_secs(30)));
+        assert!(!saves.pending());
+        saver.join().unwrap();
     }
 
     #[test]

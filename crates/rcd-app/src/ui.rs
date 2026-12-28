@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gpui::{
     anchored, bounce, deferred, div, ease_in_out, ease_out_quint, percentage, prelude::*, px, Animation, AnimationElement,
-    AnimationExt as _, AnyView, App, Context, Corner, Div, ElementId, FontWeight, Pixels, SharedString, Stateful, Transformation, Window,
+    AnimationExt as _, AnyView, App, Context, Corner, Div, ElementId, FontWeight, MouseButton, Pixels, SharedString, Stateful,
+    Transformation, Window,
 };
 
 use crate::icons::{icon, Icon};
@@ -87,6 +88,15 @@ pub fn line_count_label(count: usize) -> String {
 
 // -------------------------------------------------------------------------------------------
 // Controls
+
+/// Lets Tab reach `el`, with a border while it has the focus; Enter and Space then click it. A
+/// mouse click leaves the focus where the person was typing.
+pub fn tab_stop(el: Stateful<Div>) -> Stateful<Div> {
+    el.tab_index(0)
+        // Row actions are transparent until the mouse or the focus is there.
+        .focus(|s| s.opacity(1.).border_1().border_color(color(theme::FOCUS_BORDER)))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+}
 
 /// A square icon button. `active` marks a toggle that is on (its panel is showing).
 pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, active: bool) -> Stateful<Div> {

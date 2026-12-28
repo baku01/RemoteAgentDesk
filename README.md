@@ -99,7 +99,8 @@ ou um botão para solicitar a permissão.
   também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
   app depois de ativar).
 - **Windows:** a regra de entrada no firewall pede confirmação de administrador e libera UDP para
-  o app em todas as redes, inclusive públicas. O controle da tela não pede permissão extra.
+  o app em todas as redes, inclusive públicas. Se regras locais bloquearem a entrada
+  de UDP do app, o mesmo pedido remove só essas regras. O controle da tela não pede permissão extra.
 
 ## Primeiros passos
 

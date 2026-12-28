@@ -56,8 +56,9 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         ]);
     } else {
         bindings.extend([
-            KeyBinding::new("ctrl-f", EditorFind, Some("Workspace")),
-            KeyBinding::new("ctrl-w", EditorCloseTab, Some("Workspace")),
+            // The remote shell uses both keys.
+            KeyBinding::new("ctrl-f", EditorFind, Some("Workspace && !Terminal")),
+            KeyBinding::new("ctrl-w", EditorCloseTab, Some("Workspace && !Terminal")),
         ]);
     }
     bindings
@@ -69,22 +70,37 @@ type Matches = Arc<Vec<(usize, Range<usize>)>>;
 #[derive(Default)]
 struct Revision {
     token: Option<Rc<()>>,
+    /// Hash of the content on display, so it stays valid whatever happens to the file.
     version: Option<String>,
     loading: bool,
+    /// The file may have changed since the last load started.
+    stale: bool,
 }
 
 impl Revision {
-    fn start(&mut self, force: bool) -> Option<Rc<()>> {
-        if !force && self.loading {
+    /// One load at a time: a change seen during it (`changed`) waits for `finish`.
+    fn start(&mut self, changed: bool) -> Option<Rc<()>> {
+        if self.loading {
+            self.stale |= changed;
             return None;
-        }
-        if force {
-            self.version = None;
         }
         let token = Rc::new(());
         self.token = Some(token.clone());
         self.loading = true;
+        self.stale = false;
         Some(token)
+    }
+
+    /// Ends the load. Whether to load once more, because the file may have changed meanwhile.
+    fn finish(&mut self) -> bool {
+        self.loading = false;
+        self.stale
+    }
+
+    /// Whether to check again on its own. A host without versions would send the whole file
+    /// after every command, so there the pane only says that it may have changed.
+    fn recheck(&self) -> bool {
+        self.stale && self.version.is_some()
     }
 
     fn current(&self, token: &Rc<()>) -> bool {
@@ -96,6 +112,9 @@ impl Revision {
     }
 }
 
+/// Room kept after the end of the longest line.
+const EDGE: Pixels = px(8.);
+
 #[derive(Default)]
 struct Horizontal {
     width: Cell<Pixels>,
@@ -105,6 +124,17 @@ struct Horizontal {
 }
 
 impl Horizontal {
+    /// How far a wheel event moves the text sideways; `None` leaves the event to the list.
+    fn wheel(&self, delta: gpui::Point<Pixels>, shift: bool) -> Option<Pixels> {
+        let (dx, dy) = if shift && delta.x == px(0.) {
+            (delta.y, px(0.))
+        } else {
+            (delta.x, delta.y)
+        };
+        let overflows = self.width.get() - EDGE > self.viewport.get();
+        (overflows && dx.abs() > dy.abs()).then_some(dx)
+    }
+
     fn scroll(&self, offset: Pixels, viewport: Pixels) {
         let max = (self.width.get() - viewport).max(Pixels::ZERO);
         self.offset.set(offset.clamp(Pixels::ZERO, max));
@@ -112,11 +142,11 @@ impl Horizontal {
 
     fn measure(&self, width: Pixels, viewport: Pixels, target: Option<Range<Pixels>>) {
         self.viewport.set(viewport);
-        self.width.set(self.width.get().max(width + px(8.)));
+        self.width.set(self.width.get().max(width + EDGE));
         let mut offset = self.offset.get();
         if let Some(range) = target {
             if range.start < offset || range.end > offset + viewport {
-                offset = (range.end + px(8.) - viewport).min(range.start);
+                offset = (range.end + EDGE - viewport).min(range.start);
             }
         }
         self.scroll(offset, viewport);
@@ -192,28 +222,73 @@ impl FileView {
     }
 }
 
+/// The results of a search and the current one.
+#[derive(Default)]
+struct Hits {
+    matches: Matches,
+    /// As last chosen. It may be past the end of a shorter list: see `position`.
+    current: usize,
+    /// The query changed and its results did not arrive yet.
+    restart: bool,
+}
+
+impl Hits {
+    /// Drops the results for a new search. Only a new query starts over at the first one.
+    fn search(&mut self, new_query: bool) {
+        self.matches = Matches::default();
+        self.restart |= new_query;
+    }
+
+    /// Takes the results. Whether to scroll to the current one.
+    fn receive(&mut self, matches: Vec<(usize, Range<usize>)>) -> bool {
+        self.matches = Arc::new(matches);
+        let restart = std::mem::take(&mut self.restart);
+        if restart {
+            self.current = 0;
+        }
+        restart
+    }
+
+    fn position(&self) -> usize {
+        self.current.min(self.matches.len().saturating_sub(1))
+    }
+
+    fn step(&mut self, delta: isize) -> bool {
+        let len = self.matches.len();
+        if len == 0 {
+            return false;
+        }
+        self.current = (self.position() as isize + delta).rem_euclid(len as isize) as usize;
+        true
+    }
+}
+
 pub struct FindState {
     pub open: bool,
     pub field: Entity<TextField>,
     pub case_sensitive: bool,
-    matches: Matches,
+    hits: Hits,
     _search: Option<gpui::Task<()>>,
     searching: bool,
-    pub current: usize,
 }
 
 impl FindState {
+    /// Forgets the results and the position in them.
     pub(crate) fn clear(&mut self) {
-        self.matches = Matches::default();
+        self.search(false);
+        self.hits = Hits::default();
+    }
+
+    fn search(&mut self, new_query: bool) {
+        self.hits.search(new_query);
         self._search = None;
         self.searching = false;
-        self.current = 0;
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> (Self, gpui::Subscription) {
         let field = cx.new(|cx| TextField::new("Buscar no arquivo…", false, cx));
         let sub = cx.subscribe_in(&field, window, |this: &mut Workspace, _, ev, _, cx| match ev {
-            TextFieldEvent::Changed => this.recompute_find_matches(cx),
+            TextFieldEvent::Changed => this.recompute_find_matches(true, cx),
             TextFieldEvent::Submit => this.find_step(1, cx),
             _ => {}
         });
@@ -222,10 +297,9 @@ impl FindState {
                 open: false,
                 field,
                 case_sensitive: false,
-                matches: Matches::default(),
+                hits: Hits::default(),
                 _search: None,
                 searching: false,
-                current: 0,
             },
             sub,
         )
@@ -247,7 +321,7 @@ impl Tab {
 
     pub(crate) fn differs_from_read(&self, output: &str) -> bool {
         let TabKind::File(file) = &self.kind else { return false };
-        !file.revision.loading && file.revision.token.is_some() && read_differs(&file.lines, output)
+        !file.revision.loading && file.error.is_none() && read_differs(&file.lines, output)
     }
 
     fn file(path: String) -> Self {
@@ -273,56 +347,74 @@ impl Tab {
     }
 }
 
+/// Finds or adds the tab of `path` and, unless in the `background`, displays it. Whether the tab
+/// on display changed.
+fn open_tab(tabs: &mut Vec<Tab>, active: &mut Option<usize>, path: &str, background: bool) -> bool {
+    let ix = tabs.iter().position(|t| t.path == path).unwrap_or_else(|| {
+        tabs.push(Tab::file(path.to_string()));
+        tabs.len() - 1
+    });
+    let changed = !background && *active != Some(ix);
+    if changed {
+        *active = Some(ix);
+    }
+    changed
+}
+
 impl Workspace {
     /// Opens (or refreshes) a remote file in a tab, reveals the editor pane, and makes it active.
     pub fn open_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.show_file(path, true, cx);
+        self.show_file(path, true, false, cx);
     }
 
-    pub(crate) fn show_file(&mut self, path: &str, force: bool, cx: &mut Context<Self>) {
-        if !self.panels.editor {
+    /// In the `background`, the tab on display stays, with the focus it may have.
+    pub(crate) fn show_file(&mut self, path: &str, force: bool, background: bool, cx: &mut Context<Self>) {
+        if !background && !self.panels.editor {
             self.panels.editor = true;
             self.panels.editor_shown += 1;
         }
         let Some(remote) = self.remote_mut() else { return };
         let abs = remote.tree.absolute(path);
-        let ix = match remote.tabs.iter().position(|t| t.path == abs) {
-            Some(ix) => ix,
-            None => {
-                remote.tabs.push(Tab::file(abs.clone()));
-                remote.tabs.len() - 1
-            }
-        };
-        let changed = remote.active_tab != Some(ix);
-        remote.active_tab = Some(ix);
-        remote.tree.selected = Some(abs.clone());
+        let changed = open_tab(&mut remote.tabs, &mut remote.active_tab, &abs, background);
+        if !background {
+            remote.tree.selected = Some(abs.clone());
+        }
         self.load_file(abs, force, cx);
         if changed && self.find.open {
-            self.recompute_find_matches(cx);
+            self.recompute_find_matches(false, cx);
         }
         cx.notify();
     }
 
+    /// Any open file may have changed: a command ran, or a transfer ended.
     pub(crate) fn invalidate_files(&mut self, cx: &mut Context<Self>) {
         let Some(remote) = self.remote_mut() else { return };
-        let mut interrupted = Vec::new();
         for tab in &mut remote.tabs {
             if let TabKind::File(file) = &mut tab.kind {
-                if file.revision.loading {
-                    interrupted.push(tab.path.clone());
-                }
-                file.revision = Revision::default();
+                file.revision.stale = true;
             }
         }
-        for path in interrupted {
+        self.recheck_file(cx);
+    }
+
+    /// Checks the file on display if it may have changed; the others wait until they are shown.
+    pub(crate) fn recheck_file(&mut self, cx: &mut Context<Self>) {
+        let live = self.remote().is_some_and(|r| r.closed.is_none());
+        if live && self.file_visible() && self.active_file().is_some_and(|f| f.revision.recheck()) {
+            self.reload_active(cx);
+        }
+    }
+
+    fn finish_load(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.file_mut(&path).is_some_and(|file| file.revision.finish()) {
             self.load_file(path, false, cx);
         }
     }
 
-    fn load_file(&mut self, path: String, force: bool, cx: &mut Context<Self>) {
+    fn load_file(&mut self, path: String, changed: bool, cx: &mut Context<Self>) {
         let connection = self.connection;
         let Some(file) = self.file_mut(&path) else { return };
-        let Some(token) = file.revision.start(force) else { return };
+        let Some(token) = file.revision.start(changed) else { return };
         let if_version = file.revision.version.clone();
         let target = path.clone();
         self.call_remote(Op::ReadRaw { path, if_version }, cx, move |this, reply, cx| {
@@ -333,16 +425,17 @@ impl Workspace {
             let outcome = reply.outcome;
             if !outcome.ok {
                 file.error = Some(outcome.output);
-                file.revision = Revision::default();
+                this.finish_load(target, cx);
                 return;
             }
             if reply.unchanged == Some(true) {
                 if file.revision.confirms(reply.version.as_deref()) && outcome.output.is_empty() {
-                    file.revision.loading = false;
+                    file.error = None;
                 } else {
-                    file.revision = Revision::default();
+                    file.revision.version = None;
                     file.error = Some("O host não confirmou a versão solicitada do arquivo.".into());
                 }
+                this.finish_load(target, cx);
                 return;
             }
             let lang = Lang::from_path(&target);
@@ -363,13 +456,13 @@ impl Workspace {
                     file.lines = lines;
                     file.raw_text = raw;
                     file.revision.version = version;
-                    file.revision.loading = false;
                     file.error = None;
                     file.selection = None;
                     file.horizontal = Rc::default();
                     if this.find.open && this.active_file().is_some_and(|f| f.revision.current(&token)) {
-                        this.recompute_find_matches(cx);
+                        this.recompute_find_matches(false, cx);
                     }
+                    this.finish_load(target, cx);
                     cx.notify();
                 });
             })
@@ -431,8 +524,9 @@ impl Workspace {
             }
         }
         if self.find.open {
-            self.recompute_find_matches(cx);
+            self.recompute_find_matches(false, cx);
         }
+        self.recheck_file(cx);
         cx.notify();
     }
 
@@ -455,8 +549,9 @@ impl Workspace {
             }
         }
         if self.find.open {
-            self.recompute_find_matches(cx);
+            self.recompute_find_matches(false, cx);
         }
+        self.recheck_file(cx);
         cx.notify();
     }
 
@@ -483,7 +578,8 @@ impl Workspace {
             self.panels.editor_shown += 1;
         }
         self.find.open = true;
-        self.recompute_find_matches(cx);
+        self.recompute_find_matches(false, cx);
+        self.recheck_file(cx);
         self.find.field.update(cx, |f, cx| {
             f.focus(window);
             f.select_all_text(cx);
@@ -494,7 +590,7 @@ impl Workspace {
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.open {
             self.find.open = false;
-            self.find.clear();
+            self.find.search(false);
             if let Some(file) = self.active_file() {
                 file.horizontal.reveal.set(None);
             }
@@ -505,13 +601,15 @@ impl Workspace {
 
     pub fn toggle_find_case(&mut self, cx: &mut Context<Self>) {
         self.find.case_sensitive = !self.find.case_sensitive;
-        self.recompute_find_matches(cx);
+        self.recompute_find_matches(true, cx);
     }
 
-    pub fn recompute_find_matches(&mut self, cx: &mut Context<Self>) {
+    /// Searches the active file again. `new_query` is for a change of text or case, which goes to
+    /// the first result; anything else keeps the position and the scroll.
+    fn recompute_find_matches(&mut self, new_query: bool, cx: &mut Context<Self>) {
         let query = self.find.field.read(cx).text().to_string();
         let case = self.find.case_sensitive;
-        self.find.clear();
+        self.find.search(new_query);
         let Some(file) = self.active_file().filter(|_| !query.is_empty()) else {
             cx.notify();
             return;
@@ -541,23 +639,21 @@ impl Workspace {
 
     fn apply_matches(&mut self, matches: Vec<(usize, Range<usize>)>, cx: &mut Context<Self>) {
         self.find.searching = false;
-        self.find.matches = Arc::new(matches);
-        self.scroll_to_current_match();
+        if self.find.hits.receive(matches) {
+            self.scroll_to_current_match();
+        }
         cx.notify();
     }
 
     pub fn find_step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.find.matches.len();
-        if len == 0 {
-            return;
+        if self.find.hits.step(delta) {
+            self.scroll_to_current_match();
+            cx.notify();
         }
-        self.find.current = (self.find.current as isize + delta).rem_euclid(len as isize) as usize;
-        self.scroll_to_current_match();
-        cx.notify();
     }
 
     fn scroll_to_current_match(&mut self) {
-        let Some(&(line_ix, ref range)) = self.find.matches.get(self.find.current) else {
+        let Some(&(line_ix, ref range)) = self.find.hits.matches.get(self.find.hits.position()) else {
             return;
         };
         let range = range.clone();
@@ -824,9 +920,10 @@ impl Workspace {
                 let copy_content = view.raw_text.clone();
                 let line_count = view.lines.len();
                 let loading = view.revision.loading;
+                let stale = view.revision.stale;
                 let find_open = self.find.open;
-                let find_matches = self.find.matches.clone();
-                let find_current = self.find.current;
+                let find_matches = self.find.hits.matches.clone();
+                let find_current = self.find.hits.position();
 
                 div()
                     .id("editor-file")
@@ -868,6 +965,9 @@ impl Workspace {
                             .when(loading, |d| {
                                 d.child(spinner("file-loading", px(12.), theme::ACCENT))
                                     .child(div().text_color(color(theme::DIM)).child("carregando…"))
+                            })
+                            .when(stale && !loading, |d| {
+                                d.child(div().flex_none().text_color(color(theme::YELLOW)).child("pode ter mudado"))
                             })
                             .when(!loading && line_count > 0, |d| {
                                 d.child(
@@ -916,7 +1016,7 @@ impl Workspace {
     }
 
     fn render_find_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let total = self.find.matches.len();
+        let total = self.find.hits.matches.len();
         let query_empty = self.find.field.read(cx).text().is_empty();
         let no_results = total == 0 && !self.find.searching;
         let counter = if query_empty {
@@ -926,7 +1026,7 @@ impl Workspace {
         } else if total == 0 {
             "Sem resultados".to_string()
         } else {
-            format!("{} de {}", self.find.current + 1, total)
+            format!("{} de {}", self.find.hits.position() + 1, total)
         };
         let focused = self.find.field.focus_handle(cx).is_focused(window);
         let case = self.find.case_sensitive;
@@ -1286,9 +1386,7 @@ fn code_view(view: &FileView, find_matches: Matches, find_current: usize, cx: &m
                     .when(is_active, |d| d.bg(color(theme::ACTIVE_LINE)))
                     .on_scroll_wheel(move |event, _, cx| {
                         let delta = event.delta.pixel_delta(theme::CODE_LINE);
-                        let shift = event.modifiers.shift && delta.x == px(0.);
-                        let dx = if shift { delta.y } else { delta.x };
-                        if dx != px(0.) {
+                        if let Some(dx) = scroll.wheel(delta, event.modifiers.shift) {
                             scroll.scroll(scroll.offset.get() - dx, scroll.viewport.get());
                             let _ = ws.update(cx, |_, cx| cx.notify());
                             cx.stop_propagation();
@@ -1340,7 +1438,13 @@ fn read_differs(lines: &[HighlightedLine], output: &str) -> bool {
     let Some((_, content)) = output.split_once("<type>file</type>\n<content>\n") else {
         return false;
     };
-    for row in content.lines().take_while(|row| !row.is_empty()) {
+    // Every row starts with its number, so the first empty line ends them.
+    let (mut rows, rest) = content.split_once("\n\n").unwrap_or((content, ""));
+    // `limit_result` cut the middle out, usually halfway through a row.
+    if rest.trim_start_matches('\n').starts_with("[... ") {
+        rows = rows.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    }
+    for row in rows.lines() {
         let Some((number, shown)) = row.split_once(": ") else { break };
         let Some(ix) = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else {
             break;
@@ -1495,33 +1599,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_previews_share_one_load_and_old_replies_expire() {
+    fn a_file_opened_in_the_background_leaves_the_terminal_on_display() {
+        let mut tabs = vec![Tab::file("/a".into()), Tab::terminal()];
+        let mut active = Some(1);
+        for path in ["/b", "/b", "/a"] {
+            assert!(!open_tab(&mut tabs, &mut active, path, true));
+            assert!(active.is_some_and(|ix| tabs[ix].is_terminal()));
+        }
+        let paths: Vec<_> = tabs.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(paths, ["/a", "", "/b"]);
+        // The person opening it does switch.
+        assert!(open_tab(&mut tabs, &mut active, "/b", false));
+        assert_eq!(active, Some(2));
+        assert!(!open_tab(&mut tabs, &mut active, "/b", false));
+        assert_eq!(tabs.len(), 3);
+    }
+
+    #[test]
+    fn changes_during_a_load_share_one_reload_that_keeps_the_version() {
         let mut revision = Revision::default();
         let first = revision.start(false).unwrap();
-        for _ in 1..10 {
-            assert!(revision.start(false).is_none());
-        }
-        let manual = revision.start(true).unwrap();
-        assert!(!revision.current(&first));
-        assert!(revision.current(&manual));
-        assert!(!revision.confirms(None));
-        revision.loading = false;
+        // Reading it again is not a change.
+        assert!(revision.start(false).is_none());
+        assert!(!revision.finish());
+
         revision.version = Some("v1".into());
-        let cached = revision.start(false).unwrap();
+        let second = revision.start(true).unwrap();
+        assert!(!revision.current(&first));
+        assert!(revision.current(&second));
+        for _ in 0..10 {
+            revision.stale = true; // what a command does to every tab
+            assert!(revision.start(true).is_none());
+        }
+        assert!(revision.current(&second));
+        assert!(revision.finish());
+        let last = revision.start(false).unwrap();
+        assert!(!revision.current(&second));
+        assert!(revision.current(&last));
+        assert!(!revision.finish());
         assert!(revision.confirms(Some("v1")));
         assert!(!revision.confirms(Some("v2")));
         assert!(!revision.confirms(None));
-        assert!(revision.start(false).is_none());
-        let lines = highlight_text(Lang::Plain, "um\ndois\ttrês");
-        let excerpt = "<type>file</type>\n<content>\n2: dois\ttrês\n\n";
-        assert!(!read_differs(&lines, excerpt));
-        assert!(read_differs(&lines, &excerpt.replace("dois", "quatro")));
-        let changed = revision.start(true).unwrap();
-        assert!(!revision.current(&cached));
-        assert!(!revision.confirms(Some("v1")));
-        assert!(!revision.current(&manual));
-        assert!(revision.current(&changed));
-        assert!(!Revision::default().current(&changed));
+        assert!(!Revision::default().confirms(None));
+        assert!(!Revision::default().current(&last));
+    }
+
+    #[test]
+    fn a_stale_file_is_rechecked_alone_only_when_the_host_has_versions() {
+        let mut revision = Revision::default();
+        revision.start(false).unwrap();
+        revision.finish();
+        assert!(!revision.recheck());
+        revision.stale = true;
+        assert!(!revision.recheck());
+        revision.version = Some("v1".into());
+        assert!(revision.recheck());
+        // The next load clears the mark, whoever asked for it.
+        revision.start(false).unwrap();
+        assert!(!revision.recheck());
+    }
+
+    #[test]
+    fn a_read_differs_only_in_rows_it_shows_whole() {
+        let lines = highlight_text(Lang::Plain, "um\ndois\ttrês\nquatro");
+        let excerpt = |rows: &str| format!("<path>a</path>\n<type>file</type>\n<content>\n{rows}");
+        let whole = "2: dois\ttrês\n3: quatro\n\n(End of file - total 3 lines)\n</content>\n";
+        assert!(!read_differs(&lines, &excerpt(whole)));
+        assert!(read_differs(&lines, &excerpt(&whole.replace("dois", "cinco"))));
+        assert!(read_differs(&lines, &excerpt(&whole.replace("quatro", "qua"))));
+        let marker = "\n\n[... 90 characters omitted ...]\n\n9: resto\n";
+        for cut in ["1: um\n2: do", "1: um\n2: ", "1: um\n2", "1: um\n", "1: u", ""] {
+            assert!(!read_differs(&lines, &excerpt(&format!("{cut}{marker}"))), "{cut:?}");
+        }
+        assert!(read_differs(&lines, &excerpt(&format!("1: outro\n2: do{marker}"))));
+    }
+
+    #[test]
+    fn only_a_new_query_returns_to_the_first_result() {
+        let results = |n: usize| (0..n).map(|line| (line, 0..1)).collect::<Vec<_>>();
+        let mut hits = Hits::default();
+        hits.search(true);
+        assert!(hits.receive(results(40)));
+        for _ in 0..14 {
+            assert!(hits.step(1));
+        }
+        assert_eq!(hits.position(), 14);
+        // A reload, another tab, or the search opened again.
+        hits.search(false);
+        assert!(!hits.receive(results(40)));
+        assert_eq!(hits.position(), 14);
+        // A tab with fewer results, one with none, and back.
+        for (total, position) in [(3, 2), (0, 0), (40, 14)] {
+            hits.search(false);
+            assert!(!hits.receive(results(total)));
+            assert_eq!(hits.position(), position);
+        }
+        // Steps count from the result on display.
+        hits.search(false);
+        hits.receive(results(3));
+        assert!(hits.step(1));
+        assert_eq!(hits.position(), 0);
+        assert!(hits.step(-1));
+        assert_eq!(hits.position(), 2);
+        // A reload before the results of a new query must not cancel its return to the first.
+        hits.search(true);
+        hits.search(false);
+        assert!(hits.receive(results(40)));
+        assert_eq!(hits.position(), 0);
+        hits.receive(Vec::new());
+        assert!(!hits.step(1));
+    }
+
+    #[test]
+    fn only_a_mostly_horizontal_wheel_over_a_long_line_scrolls_sideways() {
+        let scroll = Horizontal::default();
+        let wheel = |x: f32, y: f32, shift: bool| scroll.wheel(point(px(x), px(y)), shift);
+        // Lines that fit, even with the room after them past the edge.
+        scroll.measure(px(195.), px(200.), None);
+        assert_eq!(wheel(30., 0., false), None);
+        assert_eq!(wheel(0., 30., true), None);
+        scroll.measure(px(900.), px(200.), None);
+        assert_eq!(wheel(0.5, 30., false), None);
+        assert_eq!(wheel(30., 30., false), None);
+        assert_eq!(wheel(0., 30., false), None);
+        assert_eq!(wheel(0., 0., true), None);
+        assert_eq!(wheel(-30., 4., false), Some(px(-30.)));
+        // Shift turns a vertical wheel; macOS already reports it as horizontal.
+        assert_eq!(wheel(0., 30., true), Some(px(30.)));
+        assert_eq!(wheel(30., 0., true), Some(px(30.)));
     }
 
     #[test]
