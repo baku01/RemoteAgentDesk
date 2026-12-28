@@ -7,8 +7,8 @@
 //! - `WorkspaceWrite`: changes only inside the session folder (and the temporary folder).
 //!   On macOS `bash` is confined the same way; Windows has no comparable sandbox, so there
 //!   commands are not confined and the menu says so.
-//! - `FullAccess`: everything. Every session starts here: accepting the connection already
-//!   allowed it, and the narrower modes are the controlling person's own choice.
+//! - `FullAccess`: everything. The app starts here: accepting the connection already allowed it,
+//!   and the narrower modes are the controlling person's own choice.
 
 use std::path::{Path, PathBuf};
 
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_starts_with_nothing_refused() {
+    fn the_default_mode_refuses_nothing() {
         let root = Path::new(".");
         let bash = Op::Bash {
             command: "x".into(),
