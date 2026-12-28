@@ -21,12 +21,14 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::json;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 use super::process::Program;
 use super::Ready;
+use crate::tools::CommandTree;
 
 mod account;
 mod context;
@@ -37,11 +39,12 @@ mod transport;
 mod turn;
 
 pub use super::process::Executable;
-pub use account::{Account, Login};
+pub use account::{sign_in, Account, AccountId, Login};
 pub use models::Model;
+pub use transport::quit;
 pub use turn::{Conversation, Prompt};
 
-use transport::Connection;
+use transport::{quitting, Connection, Counted};
 
 /// The version whose protocol this follows. Newer ones pass if they confirm the isolation.
 const MINIMUM: (u64, u64, u64) = (0, 180, 0);
@@ -146,11 +149,12 @@ pub enum Refusal {
     /// It did not take the `CODEX_HOME` it was given.
     WrongHome,
     SignedOut,
-    /// Not the account this conversation has been using.
+    /// During a turn. Between turns, a conversation just goes on with the new account.
     AccountChanged,
     NotIsolated,
-    /// It tried to act on this machine, or outside our tools: what it tried.
-    Breach(String),
+    /// It tried to act on this machine, or outside our tools: what it tried. Or it is a newer
+    /// `version`, which says something else by that.
+    Breach { what: String, version: String },
 }
 
 impl std::fmt::Display for Refusal {
@@ -176,11 +180,12 @@ impl std::fmt::Display for Refusal {
             }
             Self::WrongHome => f.write_str("o Codex CLI não usou a pasta própria do RemoteAgentDesk; nada foi enviado"),
             Self::SignedOut => f.write_str("o Codex CLI do RemoteAgentDesk não está conectado a uma conta ChatGPT: entre com ela"),
-            Self::AccountChanged => f.write_str("a conta ChatGPT mudou desde o início desta conversa: comece outra para usá-la"),
+            Self::AccountChanged => f.write_str("a conta ChatGPT mudou durante o turno, que foi encerrado; a próxima mensagem usa a nova"),
             Self::NotIsolated => f.write_str("o Codex CLI não confirmou que só usaria as ferramentas do RemoteAgentDesk; nada foi enviado"),
-            Self::Breach(what) => write!(
+            Self::Breach { what, version } => write!(
                 f,
-                "o Codex CLI tentou agir fora das ferramentas do RemoteAgentDesk ({what}); o pedido foi recusado e o turno, encerrado"
+                "o Codex CLI {version} tentou agir fora das ferramentas do RemoteAgentDesk ({what}); o pedido foi \
+                 recusado e o turno, encerrado"
             ),
         }
     }
@@ -195,7 +200,8 @@ pub struct Limits {
     pub reply: Duration,
     /// For a stopped turn to end by itself.
     pub interrupt: Duration,
-    /// For the process to quit once its stdin is closed.
+    /// For the process to quit once its stdin is closed, in the background. It may be renewing the
+    /// login: killed before saving it, it would need another one.
     pub exit: Duration,
     /// For a tool.
     pub tool: Duration,
@@ -206,7 +212,7 @@ impl Default for Limits {
         Self {
             reply: Duration::from_secs(30),
             interrupt: Duration::from_secs(5),
-            exit: Duration::from_secs(2),
+            exit: Duration::from_secs(30),
             // The host allows commands up to ten minutes. Leave room for the round trip.
             tool: Duration::from_secs(630),
         }
@@ -250,6 +256,11 @@ impl Codex {
     /// Its `CODEX_HOME`.
     pub fn home(&self) -> PathBuf {
         self.root.join("home")
+    }
+
+    /// How many times someone signed in, here or in another process of this app.
+    pub fn logins(&self) -> u64 {
+        account::logins(&self.home())
     }
 
     fn command(&self) -> Result<Command> {
@@ -296,11 +307,20 @@ impl Codex {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let out = tokio::time::timeout(self.limits.reply, cmd.output())
-            .await
-            .map_err(|_| anyhow!("o Codex CLI não informou a versão a tempo"))?
-            .with_context(|| self.not_started())?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let _counted = Counted::begin();
+        // npm's program runs the real one as its child: dropped, the tree takes both.
+        let (mut child, _tree) = CommandTree::spawn(&mut cmd).with_context(|| self.not_started())?;
+        let mut stdout = child.stdout.take().context("sem stdout")?;
+        let mut said = Vec::new();
+        let told = async { tokio::try_join!(child.wait(), stdout.read_to_end(&mut said)) };
+        tokio::select! {
+            biased;
+            _ = quitting() => bail!("o app está fechando"),
+            told = tokio::time::timeout(self.limits.reply, told) => told
+                .map_err(|_| anyhow!("o Codex CLI não informou a versão a tempo"))?
+                .with_context(|| self.not_started())?,
+        };
+        let text = String::from_utf8_lossy(&said);
         let version = text.lines().find_map(|line| line.trim().strip_prefix("codex-cli "));
         match version.map(str::trim) {
             Some(version) if supported(version) => Ok(version.to_string()),
@@ -310,16 +330,11 @@ impl Codex {
 
     /// Everything the app shows of it, asked at once. Nothing is generated.
     pub async fn ready(&self) -> Result<Ready> {
-        let (mut conn, version) = self.start().await?;
-        let asked = async {
-            let account = account::signed_in(&mut conn).await?;
-            anyhow::Ok((account, models::list(&mut conn).await?))
-        };
-        let asked = asked.await;
-        conn.close().await;
-        let (account, models) = asked?;
+        let mut conn = self.connect().await?;
+        let account = account::signed_in(&mut conn).await?;
+        let models = models::list(&mut conn).await?;
         Ok(Ready {
-            version: Some(version),
+            version: Some(conn.version.clone()),
             account: Some(account),
             models: super::models::from_codex(models),
         })
@@ -327,40 +342,27 @@ impl Codex {
 
     /// Who is signed in with ChatGPT, if anyone.
     pub async fn account(&self) -> Result<Option<Account>> {
-        let mut conn = self.connect().await?;
-        let account = account::read(&mut conn).await;
-        conn.close().await;
-        account
+        account::read(&mut self.connect().await?).await
     }
 
     /// The models the signed-in account can use. Nothing is generated.
     pub async fn models(&self) -> Result<Vec<Model>> {
         let mut conn = self.connect().await?;
-        let models = async {
-            account::signed_in(&mut conn).await?;
-            models::list(&mut conn).await
-        };
-        let models = models.await;
-        conn.close().await;
-        models
+        account::signed_in(&mut conn).await?;
+        models::list(&mut conn).await
     }
 
     /// Starts signing in with ChatGPT; see `Login`.
     pub async fn login(&self) -> Result<Login> {
-        Login::start(self.connect().await?).await
+        Login::start(self.connect().await?, self.home()).await
     }
 
     /// A running app-server, past its handshake. It has been told nothing about the user.
     async fn connect(&self) -> Result<Connection> {
-        self.start().await.map(|(conn, _)| conn)
-    }
-
-    /// `connect`, with the version.
-    async fn start(&self) -> Result<(Connection, String)> {
         let version = self.version().await?;
         let mut cmd = self.command()?;
         cmd.args(ARGUMENTS);
-        let mut conn = Connection::spawn(cmd, self.limits).with_context(|| self.not_started())?;
+        let mut conn = Connection::spawn(cmd, version, self.limits).with_context(|| self.not_started())?;
         let hello = json!({
             "clientInfo": { "name": "remote_agent_desk", "title": "RemoteAgentDesk", "version": crate::update::CURRENT_VERSION },
             "capabilities": { "experimentalApi": true },
@@ -371,7 +373,7 @@ impl Codex {
             return Err(Refusal::WrongHome.into());
         }
         conn.send(json!({ "method": "initialized" }))?;
-        Ok((conn, version))
+        Ok(conn)
     }
 }
 

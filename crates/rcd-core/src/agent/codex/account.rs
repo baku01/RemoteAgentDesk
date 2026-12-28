@@ -1,11 +1,35 @@
 //! The ChatGPT account the CLI is signed in with, and signing in. The tokens stay with the CLI, in
 //! the `CODEX_HOME` it was given; this app never asks for them.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 use super::transport::{redact, Connection, Incoming};
 use super::Refusal;
+use crate::agent::AgentConfig;
+
+/// How many logins ended in each `CODEX_HOME`. A process keeps the account it started with, even
+/// after another one signs in to a new account.
+static LOGINS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn logins(home: &Path) -> u64 {
+    LOGINS.lock().unwrap().get(home).copied().unwrap_or_default()
+}
+
+/// Tells one account from another without saying whose it is, for saved conversations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountId {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -14,8 +38,7 @@ pub struct Account {
     pub plan: Option<String>,
     /// The workspace's name.
     pub workspace: Option<String>,
-    user_id: Option<String>,
-    workspace_id: Option<String>,
+    pub(super) id: AccountId,
 }
 
 impl Account {
@@ -30,8 +53,10 @@ impl Account {
             email: text(&account["email"]),
             plan: text(&account["planType"]),
             workspace: text(&account["workspaceName"]),
-            user_id: text(&answer["userId"]),
-            workspace_id: text(&answer["workspaceRouting"]["chatgptAccountId"]),
+            id: AccountId {
+                user: text(&answer["userId"]),
+                workspace: text(&answer["workspaceRouting"]["chatgptAccountId"]),
+            },
         })
     }
 
@@ -39,7 +64,18 @@ impl Account {
     /// may learn the IDs after its first answer.
     pub(super) fn same(&self, other: &Self) -> bool {
         let differ = |a: &Option<String>, b: &Option<String>| a.is_some() && b.is_some() && a != b;
-        !differ(&self.email, &other.email) && !differ(&self.user_id, &other.user_id) && !differ(&self.workspace_id, &other.workspace_id)
+        let (id, other_id) = (&self.id, &other.id);
+        !differ(&self.email, &other.email) && !differ(&id.user, &other_id.user) && !differ(&id.workspace, &other_id.workspace)
+    }
+
+    /// The account of a saved conversation, by all that is known of it.
+    pub(super) fn known(id: AccountId) -> Self {
+        Self {
+            email: None,
+            plan: None,
+            workspace: None,
+            id,
+        }
     }
 }
 
@@ -56,10 +92,28 @@ pub(super) async fn signed_in(conn: &mut Connection) -> Result<Account> {
     Ok(read(conn).await?.ok_or(Refusal::SignedOut)?)
 }
 
+/// A whole sign-in, with the CLI of `config`: tells `page`, for the user's browser, and waits for
+/// the user. Using or dropping the other end of `cancelled` gives it up at any point; the end comes
+/// when the CLI knows it.
+pub async fn sign_in(config: AgentConfig, page: oneshot::Sender<String>, mut cancelled: oneshot::Receiver<()>) -> Result<()> {
+    let start = async { config.codex().await?.login().await };
+    let mut login = tokio::select! {
+        login = start => login?,
+        _ = &mut cancelled => return Ok(()),
+    };
+    let _ = page.send(login.url().to_string());
+    tokio::select! {
+        account = login.wait() => account.map(|_| ()),
+        _ = &mut cancelled => login.cancel().await,
+    }
+}
+
 /// A sign-in under way: the user finishes it in the browser, at `url`. The CLI receives the answer
-/// from the browser and saves the login. Dropping it gives up.
+/// from the browser and saves the login. Dropping it ends the process, and gives up if the user
+/// was not done.
 pub struct Login {
     conn: Connection,
+    home: PathBuf,
     id: String,
     url: String,
     /// The user is done; what is left is asking who signed in.
@@ -67,7 +121,7 @@ pub struct Login {
 }
 
 impl Login {
-    pub(super) async fn start(mut conn: Connection) -> Result<Self> {
+    pub(super) async fn start(mut conn: Connection, home: PathBuf) -> Result<Self> {
         let answer = conn.request("account/login/start", json!({ "type": "chatgpt" })).await?;
         let (Some(id), Some(url)) = (answer["loginId"].as_str(), answer["authUrl"].as_str()) else {
             bail!("o Codex CLI não informou o endereço para entrar");
@@ -79,6 +133,7 @@ impl Login {
             id: id.to_string(),
             url: url.to_string(),
             conn,
+            home,
             completed: false,
         })
     }
@@ -101,7 +156,7 @@ impl Login {
                         let error = redact(params["error"].as_str().unwrap_or("sem detalhes"));
                         bail!("o login no ChatGPT não foi concluído: {error}");
                     }
-                    self.completed = true;
+                    self.done();
                 }
                 Incoming::Request { id, method, .. } => self.conn.refuse(id, &method)?,
                 _ => {}
@@ -110,15 +165,23 @@ impl Login {
         signed_in(&mut self.conn).await
     }
 
-    pub async fn cancel(mut self) -> Result<()> {
-        let answer = self.conn.request("account/login/cancel", json!({ "loginId": self.id })).await;
-        self.conn.close().await;
-        answer.map(|_| ())
+    fn done(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            *LOGINS.lock().unwrap().entry(self.home.clone()).or_default() += 1;
+        }
     }
 
-    /// Ends the process after `wait`, letting it finish saving the login.
-    pub async fn finish(self) {
+    /// Gives it up, and waits for the process to be gone. The user may have been faster: then the
+    /// new account is the one in use.
+    pub async fn cancel(mut self) -> Result<()> {
+        let answer = self.conn.request("account/login/cancel", json!({ "loginId": self.id })).await;
+        let canceled = matches!(&answer, Ok(answer) if answer["status"] == "canceled");
+        if !canceled {
+            self.done();
+        }
         self.conn.close().await;
+        answer.map(|_| ())
     }
 }
 

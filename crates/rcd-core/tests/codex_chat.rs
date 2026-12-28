@@ -25,7 +25,7 @@ mod support {
 }
 
 use fake::{usual, Fake};
-use steps::{done, ended, list, said, saying, turn, usage};
+use steps::{account, done, ended, list, said, saying, sign_in, turn, usage};
 use support::http::fake_api;
 
 const MODEL: &str = "test-codex";
@@ -101,15 +101,18 @@ fn anthropic_answer(text: &str) -> (u16, String) {
     (200, events.iter().map(event).collect())
 }
 
-/// A whole turn as the app runs it, saved however it ends. With what the user is told.
+/// A whole turn as the app runs it, saved however it ends. With what the user is told, before the
+/// turn or during it.
 async fn send(chat: &mut Chat, config: &AgentConfig, prompt: &str, host: &Host, root: &Path) -> (Option<String>, anyhow::Result<()>) {
-    let notice = chat.prepare(config.clone(), prompt, 0).unwrap();
+    let mut notice = chat.prepare(config.clone(), prompt, 0).unwrap();
     let (tx, mut rx) = unbounded_channel();
     let result = chat.run_turn(prompt, &[], host, &tx).await;
     let mut usage = Usage::default();
     while let Ok(event) = rx.try_recv() {
-        if let AgentEvent::Usage(request) = event {
-            usage.add(&request);
+        match event {
+            AgentEvent::Usage(request) => usage.add(&request),
+            AgentEvent::Notice(text) => notice = Some(text),
+            _ => {}
         }
     }
     chat.save(root, &usage, result.is_ok()).await.unwrap();
@@ -227,6 +230,81 @@ async fn a_conversation_is_saved_and_resumed() {
     assert!(!opening.contains(LOST), "{opening}");
     assert_eq!(inputs[2][1], "de que tipo?");
     assert_eq!(inputs[3], ["só texto?"], "told once");
+}
+
+#[tokio::test]
+async fn a_reopened_conversation_goes_on_with_the_account_in_use() {
+    let fake = Fake::new(json!({ "account/read": [[account("ana")]], "turn/start": [saying("turn-1", "Olá.")] }));
+    let config = codex(&fake);
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::default();
+    let mut chat = Chat::new(info());
+    goes_on(&mut chat, &config, "oi", &host, root.path()).await;
+    let folder = root.path().join(id(&chat));
+    drop(chat);
+
+    sign_in(&fake, "bia", vec![saying("turn-1", "Sigo aqui.")]).await;
+    // The first time it is told of the change, and the second there is none.
+    for expected in [Some("A conversa continua na conta bia@example.com."), None] {
+        let saved = snapshot::open_in(root.path(), folder.file_name().unwrap().to_str().unwrap()).unwrap();
+        let mut chat = reopened(saved);
+        let (notice, result) = send(&mut chat, &config, "e agora?", &host, root.path()).await;
+        result.unwrap();
+        assert_eq!(notice.as_deref(), expected);
+        assert!(inputs(&fake).pop().unwrap()[0].contains("User: oi"));
+    }
+    assert_eq!(snapshot::list_in(root.path()).len(), 1);
+    // Whose accounts they were is not in the conversation.
+    for (path, bytes) in files(&folder) {
+        assert!(!String::from_utf8_lossy(&bytes).contains("example.com"), "{path:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_was_refused_is_not_an_author() {
+    let (url, _requests) = fake_api(vec![anthropic_answer("Olá.")]).await;
+    let fake = Fake::new(json!({ "turn/start": [saying("turn-1", "Oi.")] }));
+    let config = codex(&fake);
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::default();
+    let mut chat = Chat::new(info());
+    goes_on(&mut chat, &config, "oi", &host, root.path()).await;
+    let other = AgentConfig {
+        model: "other".into(),
+        ..config
+    };
+    let (_, result) = send(&mut chat, &other, "e aí?", &host, root.path()).await;
+    assert!(result.is_err());
+    assert_eq!(chat.meta().unwrap().model, MODEL);
+
+    let (_, result) = send(&mut chat, &anthropic(url), "e agora?", &host, root.path()).await;
+    result.unwrap();
+    let copy = snapshot::open_in(root.path(), &id(&chat)).unwrap();
+    let earlier = &copy.index.authors[0];
+    assert_eq!((earlier.backend, earlier.model.as_str()), (Some(Backend::CodexCli), MODEL));
+}
+
+#[tokio::test]
+async fn a_program_that_is_not_found_sends_nothing() {
+    let fake = Fake::new(json!({ "turn/start": [saying("turn-1", "Oi."), saying("turn-2", "Voltei.")] }));
+    let config = codex(&fake);
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::default();
+    let mut chat = Chat::new(info());
+    goes_on(&mut chat, &config, "oi", &host, root.path()).await;
+    let lost = AgentConfig {
+        target: Target::Http {
+            base_url: String::new(),
+            api_key: Some(String::new()),
+        },
+        ..config.clone()
+    };
+    let (_, result) = send(&mut chat, &lost, "e aí?", &host, root.path()).await;
+    assert!(result.is_err());
+    assert_eq!(chat.meta().unwrap().turns, 1);
+    // Found again, it is where it was.
+    goes_on(&mut chat, &config, "e agora?", &host, root.path()).await;
+    assert_eq!(fake.received("thread/start").len(), 1);
 }
 
 #[tokio::test]

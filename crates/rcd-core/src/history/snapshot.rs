@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{checked, create_private_dir, new_id, now, transcript, write_private, Entry, SessionMeta, META_FILE};
+use crate::agent::codex::AccountId;
 use crate::agent::{Backend, Usage};
 use crate::protocol::{HostInfo, Image};
 use crate::tools::truncate_middle;
@@ -69,6 +70,9 @@ pub struct Index {
     /// Who answers from which message on, in order. Kept by `chat`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authors: Vec<Author>,
+    /// `Backend::CodexCli`: the account of the last turn, by IDs that do not say whose it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountId>,
 }
 
 /// Who wrote the answers in a stretch of a conversation.
@@ -180,6 +184,7 @@ impl Index {
             reconstructed: false,
             models: Vec::new(),
             authors: Vec::new(),
+            account: None,
         }
     }
 

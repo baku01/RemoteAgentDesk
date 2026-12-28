@@ -2,7 +2,8 @@
 //! uses. The CLI does the signing in, and keeps the login in this app's own folder.
 
 use gpui::{div, prelude::*, px, AnyElement, Context, WeakEntity};
-use rcd_core::agent::codex::Refusal;
+use rcd_core::agent::codex::{self, Refusal};
+use rcd_core::agent::Backend;
 use tokio::sync::oneshot;
 
 use crate::home::{error_line, hint};
@@ -40,6 +41,9 @@ impl Workspace {
         if matches!(self.codex_login, CodexLogin::Waiting { .. }) {
             return (theme::YELLOW, "Codex CLI: aguardando login".into());
         }
+        if self.check_after_turn {
+            return (theme::YELLOW, "Codex CLI: verificação ao fim da resposta".into());
+        }
         state(self.service_online, self.service_version.as_deref(), self.codex_refusal())
     }
 
@@ -52,18 +56,7 @@ impl Workspace {
         let config = self.agent_config();
         let (cancel, cancelled) = oneshot::channel();
         let (tell, told) = oneshot::channel();
-        let work = self.rt.spawn(async move {
-            let mut login = config.codex().await?.login().await?;
-            let _ = tell.send(login.url().to_string());
-            tokio::select! {
-                account = login.wait() => {
-                    account?;
-                    login.finish().await;
-                    Ok(())
-                }
-                _ = cancelled => login.cancel().await,
-            }
-        });
+        let work = self.rt.spawn(codex::sign_in(config, tell, cancelled));
         self.codex_login = CodexLogin::Waiting {
             page: None,
             _cancel: cancel,
@@ -83,7 +76,13 @@ impl Workspace {
             }
             let result = work.await.unwrap_or_else(|e| Err(e.into()));
             let _ = this.update(cx, |this, cx| {
+                this.login_ended();
                 if this.login_attempt != attempt {
+                    // Given up, but the user may have been faster in the browser.
+                    let waiting = matches!(this.codex_login, CodexLogin::Waiting { .. });
+                    if worth_checking(waiting, this.agent_config().backend) {
+                        this.check_service(cx);
+                    }
                     return;
                 }
                 match result {
@@ -161,6 +160,12 @@ impl Workspace {
     }
 }
 
+/// When a sign-in that was given up ends: unless another one is under way, which has a check of its
+/// own at the end, or the service is another by now.
+fn worth_checking(waiting: bool, backend: Backend) -> bool {
+    !waiting && backend == Backend::CodexCli
+}
+
 /// `online` is `None` during a check. `refusal` is why it is not.
 fn state(online: Option<bool>, version: Option<&str>, refusal: Option<&Refusal>) -> (u32, String) {
     match (online, refusal) {
@@ -225,6 +230,13 @@ mod tests {
             assert!(text.contains(said), "{text}");
             assert_eq!(signing_in_helps(refusal.as_ref()), helps, "{text}");
         }
+    }
+
+    #[test]
+    fn a_sign_in_given_up_is_checked_when_it_ends() {
+        assert!(worth_checking(false, Backend::CodexCli));
+        assert!(!worth_checking(true, Backend::CodexCli), "the next one will be");
+        assert!(!worth_checking(false, Backend::OpenAi));
     }
 
     #[test]

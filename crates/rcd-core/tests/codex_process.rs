@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use rcd_core::agent::codex::{located, Codex, Refusal};
-use rcd_core::agent::{self, AgentConfig, Backend};
+use rcd_core::agent::codex::{self, located, Codex, Limits, Refusal};
+use rcd_core::agent::{self, AgentConfig, Backend, Target};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 #[path = "fixtures/codex/fake.rs"]
 mod fake;
@@ -29,6 +30,8 @@ const NETWORK: [&str; 7] = [
     "SSL_CERT_DIR",
     "CODEX_CA_CERTIFICATE",
 ];
+/// For what never answers. The processes must start within it.
+const SHORT: Duration = Duration::from_secs(8);
 const LOGIN_PAGE: &str = "https://auth.openai.com/oauth/authorize?state=test";
 
 fn refusal<T>(result: anyhow::Result<T>) -> Refusal {
@@ -137,6 +140,57 @@ async fn driver() {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&home).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+#[tokio::test]
+async fn a_version_that_never_comes_leaves_nothing_running() {
+    // As npm's program does, which has the real one as its child.
+    let mut fake = Fake::new(json!({ "--version": [{ "beat": true }, { "hang": true }] }));
+    fake.codex.limits.reply = SHORT;
+    assert!(message(fake.codex.version().await).contains("a tempo"));
+    fake.quiet().await;
+}
+
+/// Starts one that quits when asked and one that does not, and quits the app.
+#[tokio::test]
+async fn quitting_driver() {
+    if std::env::var_os(DRIVER).is_none() {
+        return;
+    }
+    let polite = login(LOGIN_PAGE, &[]);
+    let _polite = polite.codex.login().await.unwrap();
+    let stuck = login(LOGIN_PAGE, &[json!({ "hang": true })]);
+    let _stuck = stuck.codex.login().await.unwrap();
+    assert!(tokio::task::spawn_blocking(codex::quit).await.unwrap());
+    polite.closed().await;
+    polite.quiet().await;
+    stuck.quiet().await;
+    assert!(polite.codex.account().await.is_err(), "nothing starts after that");
+    assert_eq!(servers(&polite), 1);
+}
+
+#[test]
+fn quitting_the_app_leaves_nothing_running() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "quitting_driver", "--nocapture"]).env(DRIVER, "1");
+    assert!(command.status().unwrap().success());
+}
+
+#[tokio::test]
+async fn it_has_time_to_quit_whatever_went_wrong() {
+    let elsewhere = json!({ "userAgent": "fake", "codexHome": std::env::temp_dir() });
+    // It may be saving a renewed login, which takes a while.
+    for answers in [
+        json!({ "leaving": 3000 }),
+        json!({ "leaving": 3000, "initialize": [[{ "error": "not now" }]] }),
+        json!({ "leaving": 3000, "initialize": [[{ "result": elsewhere }]] }),
+        json!({ "leaving": 3000, "account/read": [[{ "error": "not now" }]] }),
+    ] {
+        let mut fake = Fake::new(answers);
+        fake.codex.limits.exit = Limits::default().exit;
+        let _ = fake.codex.account().await;
+        fake.closed().await;
     }
 }
 
@@ -250,8 +304,9 @@ async fn signing_in_ends_with_the_account() {
     assert_eq!(login.url(), LOGIN_PAGE);
     let account = login.wait().await.unwrap();
     assert_eq!(account.email.as_deref(), Some("ana@example.com"));
-    login.finish().await;
+    drop(login);
     fake.closed().await;
+    assert_eq!(fake.codex.logins(), 1);
     assert_eq!(fake.received("account/login/start"), [json!({ "type": "chatgpt" })]);
 }
 
@@ -276,4 +331,55 @@ async fn signing_in_can_fail_or_be_given_up() {
 
     let fake = login("https://auth.openai.com.example.net/", &[]);
     assert!(message(fake.codex.login().await).contains("não é da OpenAI"));
+}
+
+/// Waits for the fake to be asked this.
+async fn asked(fake: &Fake, method: &str) {
+    let asked = async {
+        while fake.received(method).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), asked).await.expect("never asked");
+}
+
+#[tokio::test]
+async fn the_app_gives_up_a_sign_in_at_any_point() {
+    let config = |fake: &Fake| AgentConfig {
+        backend: Backend::CodexCli,
+        target: Target::Codex(Some(fake.codex.clone())),
+        model: String::new(),
+        effort: None,
+    };
+    // Before there is a page: the process does not stay to dispute the port with the next one.
+    let mut fake = Fake::new(json!({ "account/login/start": [[{ "beat": true }]] }));
+    fake.codex.limits.exit = Limits::default().exit;
+    let (tell, told) = oneshot::channel();
+    let (cancel, cancelled) = oneshot::channel();
+    let work = tokio::spawn(codex::sign_in(config(&fake), tell, cancelled));
+    asked(&fake, "account/login/start").await;
+    drop(cancel);
+    work.await.unwrap().unwrap();
+    assert!(told.await.is_err());
+    fake.closed().await;
+    fake.quiet().await;
+    assert_eq!(fake.codex.logins(), 0);
+
+    // With the page open. The user may have been done just before.
+    for (status, logins) in [("canceled", 0), ("notFound", 1)] {
+        let start = json!({ "type": "chatgpt", "loginId": "login-1", "authUrl": LOGIN_PAGE });
+        let fake = Fake::new(json!({
+            "account/login/start": [[{ "result": start }]],
+            "account/login/cancel": [[{ "result": { "status": status } }]],
+        }));
+        let (tell, told) = oneshot::channel();
+        let (cancel, cancelled) = oneshot::channel();
+        let work = tokio::spawn(codex::sign_in(config(&fake), tell, cancelled));
+        assert_eq!(told.await.unwrap(), LOGIN_PAGE);
+        drop(cancel);
+        work.await.unwrap().unwrap();
+        fake.closed().await;
+        assert_eq!(fake.received("account/login/cancel").len(), 1);
+        assert_eq!(fake.codex.logins(), logins, "{status}");
+    }
 }

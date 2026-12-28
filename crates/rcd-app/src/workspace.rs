@@ -29,6 +29,7 @@ use crate::editor::{EditorCloseFind, EditorCloseTab, EditorFind, FindState, Tab}
 use crate::icons::{icon, Icon};
 use crate::menus::{ToggleEditor, ToggleFiles};
 use crate::selectable_text::TextSelection;
+use crate::sessions::Attachment;
 use crate::terminal_view::TerminalView;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
@@ -189,6 +190,8 @@ pub struct Remote {
     pub turn_usage: Usage,
     pub turn_requests: u32,
     pub conversation_usage: Usage,
+    /// The last prompt, until its turn is saved.
+    draft: Option<Draft>,
     /// The saved conversation this one is (see `history`), once its first turn ended.
     pub session_id: Option<String>,
     /// Downloads and uploads from the file tree (see `transfers`); they stop with the session.
@@ -203,6 +206,32 @@ impl Remote {
     }
 }
 
+/// What was in the composer, for when it is not sent after all (see `Update::Unsent`).
+struct Draft {
+    /// Where the thread shows it.
+    item: usize,
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
+impl Draft {
+    /// Marks it in the thread. What it had goes back to the composer, if that is `free`.
+    fn give_back(self, thread: &mut Thread, free: bool) -> Option<(String, Vec<Attachment>)> {
+        thread.update(self.item, |item| {
+            if let ThreadItem::User { unsent, .. } = item {
+                *unsent = true;
+            }
+        });
+        free.then_some((self.text, self.attachments))
+    }
+}
+
+/// Whether a check of `checked` waits for the turn running with `service`. Another process of the
+/// Codex CLI could renew the same login at the same time.
+fn holds_check(checked: Backend, running: bool, service: Option<Backend>) -> bool {
+    running && checked == Backend::CodexCli && service == Some(Backend::CodexCli)
+}
+
 enum AgentCommand {
     Prompt {
         conversation: Generation,
@@ -214,6 +243,8 @@ enum AgentCommand {
     },
     Cancel,
     Reset,
+    /// Someone signed in to a service (see `Chat::renew`).
+    Renew,
     /// Continue a saved conversation.
     Restore {
         conversation: Generation,
@@ -281,6 +312,8 @@ pub struct Workspace {
     pub(crate) login_attempt: Generation,
     /// Ignores a check that finishes after the settings changed.
     service_check: u64,
+    /// The turn running now holds the check (see `holds_check`).
+    pub(crate) check_after_turn: bool,
     pub api_key_field: Entity<TextField>,
     /// The key field is open although a key is saved ("Trocar").
     pub editing_api_key: bool,
@@ -342,7 +375,7 @@ pub struct Workspace {
     /// (host ID, conversation) to continue once connected to that host.
     pub resume_after_connect: Option<(String, String)>,
     /// Images attached to the next prompt.
-    pub attachments: Vec<crate::sessions::Attachment>,
+    pub attachments: Vec<Attachment>,
     pub attaching: usize,
 
     // File transfers (see `transfers`)
@@ -446,6 +479,7 @@ impl Workspace {
             codex_login: CodexLogin::Idle,
             login_attempt: Generation::default(),
             service_check: 0,
+            check_after_turn: false,
             api_key_field,
             editing_api_key: false,
             id_field,
@@ -498,6 +532,7 @@ impl Workspace {
         let saves = this.saves.clone();
         App::on_app_quit(cx, move |_| {
             saves.wait(SAVE_WAIT);
+            rcd_core::agent::codex::quit();
             async {}
         })
         .detach();
@@ -591,12 +626,19 @@ impl Workspace {
                         remote.turn_requests = 0;
                     }
                 }
+                self.check_if_held(cx);
             }
-            Update::Saved(id, title, result) => self.on_saved(&title, *result, current(id), cx),
+            Update::Saved(id, title, result) => {
+                if let Some(remote) = self.remote_mut().filter(|_| current(id)) {
+                    remote.draft = None;
+                }
+                self.on_saved(&title, *result, current(id), cx);
+            }
             Update::Unsent(id, service) if current(id) => {
                 if let Some(remote) = self.remote_mut() {
                     remote.service = service;
                 }
+                self.give_back(cx);
                 // Something changed since the last check, such as the login.
                 self.check_service(cx);
             }
@@ -689,6 +731,12 @@ impl Workspace {
             // Searched for again: it may have been installed or updated since.
             config.target = Target::Codex(None);
         }
+        let turn = self.remote().map(|remote| (remote.running && !remote.restoring, remote.service));
+        self.check_after_turn = turn.is_some_and(|(running, service)| holds_check(config.backend, running, service));
+        if self.check_after_turn {
+            cx.notify();
+            return;
+        }
         let openai = config.backend == Backend::OpenAi;
         let placeholder = if openai { "sk-…" } else { "sk-ant-…" };
         self.api_key_field.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
@@ -741,6 +789,32 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    /// No turn is running anymore: checks now, if a check was waiting for that.
+    fn check_if_held(&mut self, cx: &mut Context<Self>) {
+        if self.check_after_turn {
+            self.check_service(cx);
+        }
+    }
+
+    /// A sign-in to a service ended. The conversation goes on with the account in use now.
+    pub(crate) fn login_ended(&self) {
+        if let Some(remote) = self.remote() {
+            let _ = remote.agent.send(AgentCommand::Renew);
+        }
+    }
+
+    /// The last prompt was not sent: see `Draft`.
+    fn give_back(&mut self, cx: &mut Context<Self>) {
+        let written = !self.composer.read(cx).text().trim().is_empty();
+        let free = !written && self.attachments.is_empty() && self.attaching == 0;
+        let Some(remote) = self.remote_mut() else { return };
+        let Some(draft) = remote.draft.take() else { return };
+        if let Some((text, attachments)) = draft.give_back(&mut remote.thread, free) {
+            self.attachments = attachments;
+            self.composer.update(cx, |f, cx| f.set_text(text, cx));
+        }
     }
 
     /// Applies to the next prompt. A conversation under way goes on in a copy (see `Chat`).
@@ -1414,6 +1488,7 @@ impl Workspace {
             turn_usage: Usage::default(),
             turn_requests: 0,
             conversation_usage: Usage::default(),
+            draft: None,
             session_id: None,
             transfers: Vec::new(),
         });
@@ -1480,6 +1555,7 @@ impl Workspace {
         self.find.clear();
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.connect = ConnectState::Idle { error: None };
+        self.check_if_held(cx);
         self.list_recent_hosts(cx);
         cx.notify();
     }
@@ -1497,7 +1573,9 @@ impl Workspace {
         remote.restoring = false;
         remote.thread.clear();
         remote.conversation_usage = Usage::default();
+        remote.draft = None;
         remote.session_id = None;
+        self.check_if_held(cx);
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.composer.update(cx, |f, _| f.focus(window));
         self.show_toast("Nova conversa iniciada", theme::ACCENT, cx);
@@ -1598,9 +1676,11 @@ impl Workspace {
         let Some(remote) = self.remote_mut() else { return };
         remote.author = author;
         remote.service = Some(config.backend);
+        let item = remote.thread.len();
         remote.thread.push(ThreadItem::User {
             text: text.clone(),
             images: attachments.iter().map(|a| a.preview.clone()).collect(),
+            unsent: false,
         });
         remote.thread.scroll_to_end();
         remote.running = true;
@@ -1609,8 +1689,13 @@ impl Workspace {
         let _ = remote.agent.send(AgentCommand::Prompt {
             conversation,
             text: text.clone(),
-            images: attachments.into_iter().map(|a| a.image).collect(),
+            images: attachments.iter().map(|a| a.image.clone()).collect(),
             config: Box::new(config),
+        });
+        remote.draft = Some(Draft {
+            item,
+            text: text.clone(),
+            attachments,
         });
         if text.is_empty() {
             self.composer.update(cx, |f, _| f.focus(window));
@@ -1661,6 +1746,7 @@ impl Workspace {
         let mut refresh_tree = false;
         let Some(remote) = self.remote_mut() else { return };
         match ev {
+            AgentEvent::Notice(text) => remote.thread.push(ThreadItem::Notice { text, error: false }),
             AgentEvent::ThinkingStarted => {
                 remote.thread.push(ThreadItem::Thinking {
                     text: String::new(),
@@ -2052,6 +2138,7 @@ async fn agent_loop(
     while let Some(command) = commands.recv().await {
         match command {
             AgentCommand::Reset => chat.clear(),
+            AgentCommand::Renew => chat.renew(),
             AgentCommand::Restore { conversation, saved } => {
                 chat.open(*saved);
                 let _ = updates.send(Update::Restored(conversation));
@@ -2695,6 +2782,52 @@ mod tests {
         assert!(saves.wait(Duration::from_secs(30)));
         assert!(!saves.pending());
         saver.join().unwrap();
+    }
+
+    #[test]
+    fn a_prompt_that_was_not_sent_goes_back_to_an_empty_composer() {
+        let image = Image {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        };
+        let preview = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, image.bytes().unwrap()));
+        let attachment = Attachment {
+            name: "tela.png".into(),
+            image,
+            preview: preview.clone(),
+            summary: "PNG, 1x1".into(),
+        };
+        for free in [true, false] {
+            let mut thread = Thread::default();
+            for text in ["antes", "agora"] {
+                thread.push(ThreadItem::User {
+                    text: text.into(),
+                    images: vec![preview.clone()],
+                    unsent: false,
+                });
+            }
+            let text = "falta entrar na conta".to_string();
+            thread.push(ThreadItem::Notice { text, error: true });
+            let draft = Draft {
+                item: 1,
+                text: "agora".into(),
+                attachments: vec![attachment.clone()],
+            };
+            let back = draft.give_back(&mut thread, free);
+            let back = back.map(|(text, attachments)| (text, attachments[0].name.clone()));
+            assert_eq!(back, free.then(|| ("agora".into(), "tela.png".into())));
+            assert!(matches!(thread.item(0), Some(ThreadItem::User { unsent: false, .. })));
+            assert!(matches!(thread.item(1), Some(ThreadItem::User { unsent: true, .. })));
+        }
+    }
+
+    #[test]
+    fn only_a_codex_turn_holds_a_check_of_codex() {
+        let codex = Some(Backend::CodexCli);
+        assert!(holds_check(Backend::CodexCli, true, codex));
+        assert!(!holds_check(Backend::CodexCli, false, codex));
+        assert!(!holds_check(Backend::CodexCli, true, Some(Backend::ClaudeCode)));
+        assert!(!holds_check(Backend::OpenAi, true, codex));
     }
 
     #[test]

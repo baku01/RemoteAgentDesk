@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use rcd_core::agent::codex::{Conversation, Prompt, Refusal};
+use rcd_core::agent::codex::{Conversation, Limits, Prompt, Refusal};
 use rcd_core::agent::{AgentEvent, ToolRunner, Usage};
 use rcd_core::protocol::{HostInfo, Image, Op};
 use rcd_core::tools::Outcome;
@@ -19,11 +19,13 @@ mod fake;
 mod steps;
 
 use fake::{notify, usual, Fake};
-use steps::{call, done, ended, item, list, said, saying, started, tool, turn, usage};
+use steps::{account, call, done, ended, item, list, said, saying, sign_in, started, tool, turn, usage};
 
 const MODEL: &str = "test-codex";
 const SECRET: &str = "o segredo da pessoa";
 const HOST: &str = "pc-remoto";
+/// For what never answers. The processes must start within it.
+const SHORT: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 struct Host {
@@ -91,6 +93,13 @@ fn prompt(text: &str) -> Prompt<'_> {
     }
 }
 
+fn breach(what: &str) -> Refusal {
+    Refusal::Breach {
+        what: what.into(),
+        version: "0.180.0".into(),
+    }
+}
+
 /// A conversation with the fake CLI about the fake host.
 struct Session {
     fake: Fake,
@@ -146,6 +155,22 @@ impl Session {
         }
     }
 
+    /// Stops the turn once the fake was asked this so many times, before anything is sent.
+    async fn stop_at(&mut self, method: &str, times: usize) {
+        let fake = &self.fake;
+        let asked = async {
+            while fake.received(method).len() < times {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let prompt = prompt(SECRET);
+        let turn = self.conversation.run_turn(prompt, &mut self.messages, &self.host, &self.events);
+        tokio::select! {
+            ended = turn => panic!("it ended by itself: {ended:?}"),
+            _ = asked => {}
+        }
+    }
+
     fn events(&mut self) -> Vec<AgentEvent> {
         std::iter::from_fn(|| self.received.try_recv().ok()).collect()
     }
@@ -156,6 +181,14 @@ impl Session {
             _ => None,
         };
         self.events().into_iter().filter_map(usage).collect()
+    }
+
+    fn notices(&mut self) -> Vec<String> {
+        let notice = |event: AgentEvent| match event {
+            AgentEvent::Notice(text) => Some(text),
+            _ => None,
+        };
+        self.events().into_iter().filter_map(notice).collect()
     }
 
     /// What the fake was answered, by the ID of its request.
@@ -367,7 +400,7 @@ async fn requests_to_act_here_are_refused_and_end_the_turn() {
         let request = json!({ "send": { "id": "rpc-1", "method": method, "params": params } });
         // A call after it must not run.
         let mut session = Session::new(json!({ "turn/start": [turn(vec![request, list("rpc-2", "call-1", "a")])] }));
-        assert_eq!(session.refused("olá").await, Refusal::Breach(method.into()));
+        assert_eq!(session.refused("olá").await, breach(method));
         session.fake.closed().await;
         let replies = session.replies();
         assert_eq!(replies[0].0, "rpc-1");
@@ -391,8 +424,7 @@ async fn calls_that_are_not_ours_are_refused() {
         let mut params = usual.clone();
         params[key] = json!(value);
         let mut session = Session::new(json!({ "turn/start": [turn(vec![call("rpc-1", params)])] }));
-        let refusal = session.refused("olá").await;
-        assert_eq!(refusal, Refusal::Breach("item/tool/call".into()), "{key}");
+        assert_eq!(session.refused("olá").await, breach("item/tool/call"), "{key}");
         session.fake.closed().await;
         assert!(session.replies()[0].1["error"].is_object(), "{key}");
         assert!(session.host.log().is_empty(), "{key}");
@@ -403,7 +435,7 @@ async fn calls_that_are_not_ours_are_refused() {
         "turn/start": [turn(vec![list("rpc-1", "call-1", "a")])],
         "reply:rpc-1": [[list("rpc-2", "call-1", "b")]],
     }));
-    assert_eq!(session.refused("olá").await, Refusal::Breach("item/tool/call".into()));
+    assert_eq!(session.refused("olá").await, breach("item/tool/call"));
     assert_eq!(session.host.log(), ["list a"]);
 }
 
@@ -415,10 +447,16 @@ async fn its_own_tools_get_it_killed() {
         let acted = notify("item/started", params);
         let steps = vec![json!({ "beat": true }), acted, list("rpc-1", "call-1", "a")];
         let mut session = Session::new(json!({ "turn/start": [turn(steps)] }));
-        assert_eq!(session.refused("olá").await, Refusal::Breach(kind.into()));
+        assert_eq!(session.refused("olá").await, breach(kind));
         session.fake.quiet().await;
         assert!(session.host.log().is_empty());
     }
+
+    // A version this app does not know may only be saying something new: the error tells which.
+    let novelty = item("turn-1", "item/started", json!({ "type": "novelty", "id": "x" }));
+    let mut session = Session::new(json!({ "version": "0.200.0", "turn/start": [turn(vec![novelty])] }));
+    let error = session.refused("olá").await.to_string();
+    assert!(error.contains("0.200.0") && error.contains("novelty"), "{error}");
 }
 
 #[tokio::test]
@@ -548,31 +586,64 @@ async fn a_process_gone_between_turns_is_replaced() {
 }
 
 #[tokio::test]
-async fn a_conversation_stays_with_its_account() {
-    let mut other = usual("account/read");
-    other["userId"] = json!("user-2");
-    let accounts = json!([[{ "result": usual("account/read") }], [{ "result": other }]]);
-
-    // Between turns.
-    let mut session = Session::new(json!({ "account/read": accounts, "turn/start": [saying("turn-1", "Olá.")] }));
+async fn a_conversation_goes_on_with_the_account_in_use() {
+    let turns = || vec![saying("turn-1", "Olá."), saying("turn-2", "Olá.")];
+    let mut session = Session::new(json!({ "turn/start": turns() }));
     session.send(prompt("um")).await.unwrap();
-    assert_eq!(session.refused(SECRET).await, Refusal::AccountChanged);
-    assert_eq!(session.fake.received("turn/start").len(), 1);
-    // Another conversation may be the other account's.
-    session
-        .fake
-        .script(json!({ "account/read": [[{ "result": other }]], "turn/start": [saying("turn-1", "Olá.")] }));
-    assert_eq!(session.refused(SECRET).await, Refusal::AccountChanged);
-    session.conversation.reset();
-    session.messages.clear();
-    session.send(prompt("dois")).await.unwrap();
+    assert!(session.notices().is_empty());
 
-    // During one: the call waits for the answer.
-    let updated = |mode: Value| notify("account/updated", json!({ "authMode": mode, "planType": "plus", "reason": null }));
-    let steps = |mode: Value| turn(vec![updated(mode), list("rpc-1", "call-1", "a")]);
+    // The login is in another process, and the one of the conversation never knows of it.
+    sign_in(&session.fake, "bia", turns()).await;
+    session.send(prompt("dois")).await.unwrap();
+    assert_eq!(session.notices(), ["A conversa continua na conta bia@example.com."]);
+    assert_eq!(session.fake.received("thread/start").len(), 2);
+    let turns_sent = session.fake.received("turn/start");
+    let opening = turns_sent[1]["input"][0]["text"].as_str().unwrap();
+    assert!(opening.contains("User: um"), "{opening}");
+    assert_eq!(turns_sent[1]["input"][1]["text"], "dois");
+    let account = serde_json::to_value(session.conversation.account().unwrap()).unwrap();
+    assert_eq!(account, json!({ "user": "bia" }));
+
+    // Told once, in the same thread.
+    session.send(prompt("três")).await.unwrap();
+    assert!(session.notices().is_empty());
+    assert_eq!(session.fake.received("thread/start").len(), 2);
+
+    // The same account again: another process, and nothing to tell. This time the old one goes
+    // before the next turn. Both logins and the first process are gone too.
+    sign_in(&session.fake, "bia", turns()).await;
+    session.conversation.renew();
+    let closed = async {
+        while session.fake.log().iter().filter(|entry| entry["closed"] == true).count() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), closed).await.expect("still running");
+    session.send(prompt("quatro")).await.unwrap();
+    assert!(session.notices().is_empty());
+    assert_eq!(session.fake.received("thread/start").len(), 3);
+    assert!(!Value::from(session.messages.clone()).to_string().contains("bia"));
+}
+
+fn account_updated(mode: Value) -> Value {
+    notify("account/updated", json!({ "authMode": mode, "planType": "plus", "reason": null }))
+}
+
+#[tokio::test]
+async fn an_account_that_changes_during_a_turn_ends_it() {
+    let usual = json!({ "result": usual("account/read") });
+    let accounts = json!([[usual], [account("bia")]]);
+    let steps = |mode: Value| turn(vec![account_updated(mode), list("rpc-1", "call-1", "a")]);
+
+    // The call waits for the answer.
     let mut session = Session::new(json!({ "account/read": accounts, "turn/start": [steps(json!("chatgpt"))] }));
     assert_eq!(session.refused("um").await, Refusal::AccountChanged);
-    assert!(session.host.log().is_empty());
+    assert!(session.host.log().is_empty() && session.notices().is_empty());
+    // The next turn is the new account's.
+    let answers = json!({ "account/read": [[account("bia")]], "turn/start": [saying("turn-1", "Olá.")] });
+    session.fake.script(answers);
+    session.send(prompt("dois")).await.unwrap();
+    assert_eq!(session.notices().len(), 1);
 
     let mut session = Session::new(json!({ "turn/start": [steps(Value::Null)] }));
     assert_eq!(session.refused("um").await, Refusal::SignedOut);
@@ -584,6 +655,71 @@ async fn a_conversation_stays_with_its_account() {
     }));
     session.send(prompt("um")).await.unwrap();
     assert_eq!(session.host.log(), ["list a"]);
+}
+
+#[tokio::test]
+async fn a_turn_does_not_wait_forever_for_the_account() {
+    let steps = turn(vec![account_updated(json!("chatgpt")), list("rpc-1", "call-1", "a")]);
+    let mut fake = Fake::new(json!({
+        "account/read": [[{ "result": usual("account/read") }], []],
+        "turn/start": [steps],
+    }));
+    fake.codex.limits.reply = SHORT;
+    let mut session = Session::with(fake);
+    let error = session.send(prompt("um")).await.unwrap_err().to_string();
+    assert!(error.contains("a tempo"), "{error}");
+    assert!(session.host.log().is_empty());
+}
+
+#[tokio::test]
+async fn what_may_pass_before_a_turn_does_not_lose_the_thread() {
+    let read = json!({ "result": usual("account/read") });
+    let mut session = Session::new(json!({
+        // The third has no answer.
+        "account/read": [[read], [{ "error": "network" }], [], [read]],
+        "turn/start": [saying("turn-1", "Olá."), saying("turn-2", "Olá.")],
+    }));
+    session.send(prompt("um")).await.unwrap();
+    let error = session.send(prompt(SECRET)).await.unwrap_err().to_string();
+    assert!(error.contains("network"), "{error}");
+    assert_eq!(session.conversation.sent_to(), None);
+
+    // Stopped before it was sent.
+    session.stop_at("account/read", 3).await;
+
+    session.send(prompt("dois")).await.unwrap();
+    assert_eq!(session.fake.received("thread/start").len(), 1);
+    let turns = session.fake.received("turn/start");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1]["input"], json!([{ "type": "text", "text": "dois" }]));
+    assert!(!Value::from(session.fake.log()).to_string().contains(SECRET));
+}
+
+#[tokio::test]
+async fn a_process_that_keeps_silent_is_replaced() {
+    let mut fake = Fake::new(json!({
+        "account/read": [[{ "result": usual("account/read") }], []],
+        "turn/start": [saying("turn-1", "Olá.")],
+    }));
+    fake.codex.limits.reply = SHORT;
+    let mut session = Session::with(fake);
+    session.send(prompt("um")).await.unwrap();
+    let error = session.send(prompt("dois")).await.unwrap_err().to_string();
+    assert!(error.contains("a tempo"), "{error}");
+    session.fake.script(json!({ "turn/start": [saying("turn-1", "De novo.")] }));
+    session.send(prompt("dois")).await.unwrap();
+    assert_eq!(session.fake.received("thread/start").len(), 2);
+}
+
+#[tokio::test]
+async fn stopping_before_the_turn_lets_the_process_quit() {
+    // It takes longer than the app used to wait.
+    let mut fake = Fake::new(json!({ "thread/start": [[]], "leaving": 3000 }));
+    fake.codex.limits.exit = Limits::default().exit;
+    let mut session = Session::with(fake);
+    session.stop_at("thread/start", 1).await;
+    session.fake.closed().await;
+    session.assert_nothing_sent();
 }
 
 #[tokio::test]

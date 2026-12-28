@@ -27,6 +27,8 @@ pub struct Chat {
     /// The conversation as it was before the last `prepare` took it up again, for when its
     /// prompt is not sent after all (see `Agent::unsent`).
     left: Option<Conversation>,
+    /// The record before the last `prepare`, for the same case.
+    before: Option<Index>,
 }
 
 impl Chat {
@@ -37,12 +39,20 @@ impl Chat {
             index: None,
             opened: None,
             left: None,
+            before: None,
         }
     }
 
     /// Starts over with the same computer.
     pub fn clear(&mut self) {
         *self = Self::new(self.host.clone());
+    }
+
+    /// Between turns, after someone signed in to a service (see `Agent::renew`).
+    pub fn renew(&mut self) {
+        if let Some(agent) = &mut self.agent {
+            agent.renew();
+        }
     }
 
     /// Goes on with a saved conversation. Nothing is sent or saved until the next prompt.
@@ -75,6 +85,7 @@ impl Chat {
         }
         let mut notice = None;
         self.left = None;
+        self.before = self.index.clone();
         if let Some(current) = self.leave(config.backend) {
             self.left = (config.backend == Backend::CodexCli).then(|| current.clone());
             let (next, note) = match current.resume(config.backend, &self.host) {
@@ -188,6 +199,7 @@ impl Chat {
         index.meta.usage.add(usage);
         index.meta.updated_at = now();
         index.meta.cli_session = agent.cli_session().map(String::from);
+        index.account = agent.account().cloned();
         index.interrupted = !completed;
         // Off the async threads: a conversation with images is megabytes of JSON.
         let (mut next, root) = (index.clone(), root.to_path_buf());
@@ -205,6 +217,8 @@ impl Chat {
             self.open(left);
         } else if self.agent.as_ref().is_some_and(|agent| agent.messages().is_empty()) {
             self.clear();
+        } else {
+            self.index = self.before.take();
         }
     }
 }

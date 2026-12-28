@@ -9,8 +9,9 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::Instant;
 
-use super::account::{self, Account};
+use super::account::{self, Account, AccountId};
 use super::context;
 use super::models::{self, Model};
 use super::output::{Output, Totals};
@@ -44,7 +45,7 @@ pub struct Prompt<'a> {
 pub struct Conversation {
     codex: Codex,
     host: HostInfo,
-    /// Whose it is, once something was sent.
+    /// Whose it was in the last turn.
     account: Option<Account>,
     /// Between turns.
     live: Option<Live>,
@@ -55,6 +56,8 @@ pub struct Conversation {
 /// A thread confirmed as isolated, and its process.
 struct Live {
     conn: Connection,
+    /// `Codex::logins` when it started.
+    logins: u64,
     thread: String,
     account: Account,
     models: Vec<Model>,
@@ -75,8 +78,36 @@ impl Conversation {
         }
     }
 
-    pub fn codex(&self) -> &Codex {
-        &self.codex
+    /// Before a turn: the program it runs with, which gets a new thread if it is another one.
+    pub fn set_codex(&mut self, codex: Codex) {
+        if self.codex != codex {
+            self.codex = codex;
+            self.live = None;
+        }
+    }
+
+    /// The account of the last turn, to save with the conversation.
+    pub fn account(&self) -> Option<&AccountId> {
+        self.account.as_ref().map(|account| &account.id)
+    }
+
+    /// Goes on with a saved conversation, which was with this account.
+    pub fn set_account(&mut self, account: AccountId) {
+        self.account = Some(Account::known(account));
+    }
+
+    /// Between turns: if someone signed in since it started, its process ends. The next turn starts
+    /// another, with the account in use by then.
+    pub fn renew(&mut self) {
+        let logins = self.codex.logins();
+        if self.live.as_ref().is_some_and(|live| live.logins != logins) {
+            self.live = None;
+        }
+    }
+
+    /// Nothing was sent of the turn that begins.
+    pub fn begin(&mut self) {
+        self.sent_to = None;
     }
 
     /// The model that got the prompt of the last `run_turn`; `None` if nothing was sent.
@@ -89,14 +120,7 @@ impl Conversation {
     pub fn reset(&mut self) {
         self.account = None;
         self.sent_to = None;
-        self.retire();
-    }
-
-    /// Lets the process quit by itself, if there is still a runtime to wait for it.
-    fn retire(&mut self) {
-        if let (Some(live), Ok(runtime)) = (self.live.take(), Handle::try_current()) {
-            runtime.spawn(live.conn.close());
-        }
+        self.live = None;
     }
 
     /// One user prompt, through every tool call, until the model ends its turn. `messages` is the
@@ -104,8 +128,8 @@ impl Conversation {
     /// before anything is sent (see `Refusal`) leaves it untouched.
     ///
     /// Dropping the future stops the turn: the running tool is cancelled, no other starts, and the
-    /// process is told to stop, then killed. A tool call left without a result in `messages` is
-    /// the caller's to close.
+    /// process is told to stop, then ended. Before the turn starts, the thread just stays for the
+    /// next one. A tool call left without a result in `messages` is the caller's to close.
     pub async fn run_turn(
         &mut self,
         prompt: Prompt<'_>,
@@ -113,11 +137,11 @@ impl Conversation {
         runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
-        self.sent_to = None;
+        self.begin();
         if self.host.screen && runner.screen_revoked() {
             // A thread keeps its tools for life.
             self.host.screen = false;
-            self.retire();
+            self.live = None;
         }
         let mut live = self.ready(&prompt, events).await?;
         let model = usable(&live.models, &prompt)?.clone();
@@ -137,11 +161,17 @@ impl Conversation {
         });
         let start = live.conn.start("turn/start", params)?;
         push(messages, "user", prompt_blocks(prompt.text, prompt.images));
+        if self.account.as_ref().is_some_and(|last| !last.same(&live.account)) {
+            let email = live.account.email.as_deref();
+            let told = format!("A conversa continua na conta {}.", email.unwrap_or("ChatGPT conectada agora"));
+            let _ = events.send(AgentEvent::Notice(told));
+        }
         self.account = Some(live.account.clone());
         self.sent_to = Some(model.info.id.clone());
 
         let Live {
             conn,
+            logins,
             thread,
             account,
             models,
@@ -176,11 +206,12 @@ impl Conversation {
             turn.settle();
             (ended, turn.active.conn.take(), turn.acted)
         };
-        let Some(conn) = conn else { return ended };
+        let Some(mut conn) = conn else { return ended };
         match ended {
             Ok(()) => {
                 self.live = Some(Live {
                     conn,
+                    logins,
                     thread,
                     account,
                     models,
@@ -190,56 +221,55 @@ impl Conversation {
                 });
                 Ok(())
             }
-            // Dropped at once, which kills it: it may be doing something to this machine.
-            Err(e) if acted => Err(e),
             Err(e) => {
-                conn.close().await;
+                if acted {
+                    conn.kill();
+                }
                 Err(e)
             }
         }
     }
 
     /// The thread for the next turn: the one between turns, or a new one. Nothing of the user's
-    /// is sent here.
+    /// is sent here. Until it is ready, the one between turns stays where it is: neither a failure
+    /// that may pass nor giving up loses it.
     async fn ready(&mut self, prompt: &Prompt<'_>, events: &UnboundedSender<AgentEvent>) -> Result<Live> {
-        if let Some(mut live) = self.live.take() {
-            match live.resume(events).await {
-                Ok(()) => {
-                    recognize(self.account.as_ref(), &live.account)?;
-                    let fits = live.check(prompt).await;
-                    if let Err(e) = fits {
-                        self.live = Some(live);
-                        return Err(e);
-                    }
+        self.renew();
+        let resumed = match &mut self.live {
+            Some(live) => live.resume(prompt, events).await,
+            None => Ok(false),
+        };
+        match resumed {
+            Ok(goes_on) => {
+                if let Some(live) = self.live.take().filter(|_| goes_on) {
                     return Ok(live);
                 }
-                Err(e) if e.is::<Refusal>() => return Err(e),
-                // The process ended meanwhile. A new one continues the conversation.
-                Err(_) => {}
             }
-        }
-        let mut conn = self.codex.connect().await?;
-        match self.open(&mut conn, prompt).await {
-            Ok((thread, account, models, tools)) => Ok(Live {
-                conn,
-                thread,
-                account,
-                models,
-                tools,
-                told: false,
-                counted: Totals::default(),
-            }),
             Err(e) => {
-                conn.close().await;
-                Err(e)
+                if matches!(e.downcast_ref::<Refusal>(), Some(Refusal::Breach { .. })) {
+                    self.live = None;
+                }
+                return Err(e);
             }
         }
+        let logins = self.codex.logins();
+        let mut conn = self.codex.connect().await?;
+        let (thread, account, models, tools) = self.open(&mut conn, prompt).await?;
+        Ok(Live {
+            conn,
+            logins,
+            thread,
+            account,
+            models,
+            tools,
+            told: false,
+            counted: Totals::default(),
+        })
     }
 
     /// Starts an isolated thread, with everything about it checked.
     async fn open(&self, conn: &mut Connection, prompt: &Prompt<'_>) -> Result<(String, Account, Vec<Model>, Tools)> {
         let account = account::signed_in(conn).await?;
-        recognize(self.account.as_ref(), &account)?;
         let models = models::list(conn).await?;
         let asked = usable(&models, prompt)?.info.id.clone();
         let tools = Tools::new(self.host.screen);
@@ -270,28 +300,33 @@ impl Conversation {
     }
 }
 
-impl Drop for Conversation {
-    fn drop(&mut self) {
-        self.retire();
-    }
-}
-
 impl Live {
-    /// Catches up with what it said since the last turn, and asks again who is signed in.
-    async fn resume(&mut self, events: &UnboundedSender<AgentEvent>) -> Result<()> {
+    /// Whether the thread goes on with this prompt. It does not if its process ended, or did not
+    /// answer now nor the last time. An error says nothing of the thread, except a `Breach`.
+    async fn resume(&mut self, prompt: &Prompt<'_>, events: &UnboundedSender<AgentEvent>) -> Result<bool> {
+        let silent = self.conn.silent;
+        match self.catch_up(prompt, events).await {
+            Err(e) if !e.is::<Refusal>() && (self.conn.lost() || (silent && self.conn.silent)) => Ok(false),
+            result => result,
+        }
+    }
+
+    /// Hears what it said since the last turn, and asks again who is signed in.
+    async fn catch_up(&mut self, prompt: &Prompt<'_>, events: &UnboundedSender<AgentEvent>) -> Result<bool> {
         while let Some(incoming) = self.conn.try_recv()? {
             match incoming {
                 Incoming::Request { id, method, .. } => self.conn.refuse(id, &method)?,
                 Incoming::Notification { method, params } => {
                     if let Some(what) = native(&method, &params["item"]) {
-                        return Err(Refusal::Breach(what).into());
+                        self.conn.kill();
+                        return Err(self.conn.breach(what));
                     }
                     if params["threadId"] != self.thread.as_str() {
                         continue;
                     }
                     match method.as_str() {
                         "thread/tokenUsage/updated" => count(&mut self.counted, &params, events),
-                        "thread/closed" => bail!("o Codex CLI fechou a conversa"),
+                        "thread/closed" => return Ok(false),
                         _ => {}
                     }
                 }
@@ -299,7 +334,8 @@ impl Live {
             }
         }
         self.account = account::signed_in(&mut self.conn).await?;
-        Ok(())
+        self.check(prompt).await?;
+        Ok(true)
     }
 
     /// Whether the prompt can be sent, by a newer list if this one does not have its model.
@@ -308,14 +344,6 @@ impl Live {
             self.models = models::list(&mut self.conn).await?;
         }
         usable(&self.models, prompt).map(|_| ())
-    }
-}
-
-/// A conversation stays with the account that started it.
-fn recognize(known: Option<&Account>, account: &Account) -> Result<()> {
-    match known {
-        Some(known) if !known.same(account) => Err(Refusal::AccountChanged.into()),
-        _ => Ok(()),
     }
 }
 
@@ -427,7 +455,7 @@ impl Drop for Active {
 }
 
 /// Stops a turn nobody follows anymore: asks for it, refuses whatever else it wants to do, and
-/// ends the process, which kills what the turn left running.
+/// ends the process, with what the turn left running.
 async fn interrupt(mut conn: Connection, thread: String, start: u64, mut turn: Option<String>) {
     let limit = conn.limits.interrupt;
     let stopped = async {
@@ -440,23 +468,26 @@ async fn interrupt(mut conn: Connection, thread: String, start: u64, mut turn: O
             match conn.recv().await? {
                 Incoming::Reply { id, result } if id == start => match result {
                     Ok(answer) => turn = turn.or_else(|| answer["turn"]["id"].as_str().map(String::from)),
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(false),
                 },
+                Incoming::Notification { method, params } if native(&method, &params["item"]).is_some() => return Ok(true),
                 Incoming::Request { id, method, .. } => {
                     // Already being stopped, whatever it asked.
                     let _ = conn.refuse(id, &method);
                 }
                 Incoming::Notification { method, params } if params["threadId"] == thread.as_str() => match method.as_str() {
                     "turn/started" => turn = turn.or_else(|| params["turn"]["id"].as_str().map(String::from)),
-                    "turn/completed" => return Ok(()),
+                    "turn/completed" => return Ok(false),
                     _ => {}
                 },
                 _ => {}
             }
         }
     };
-    let _: Result<Result<()>, _> = tokio::time::timeout(limit, stopped).await;
-    conn.close().await;
+    let acted: Result<Result<bool>, _> = tokio::time::timeout(limit, stopped).await;
+    if matches!(acted, Ok(Ok(true))) {
+        conn.kill();
+    }
 }
 
 /// A tool call of this turn, by its `callId`.
@@ -482,6 +513,20 @@ async fn finished(running: &mut Option<Running<'_>>) -> Outcome {
     }
 }
 
+/// The `account/read` whose answer must come before another tool runs.
+struct Checking {
+    id: u64,
+    until: Instant,
+}
+
+/// Waits for the moment; forever, if there is none.
+async fn reached(moment: Option<Instant>) {
+    match moment {
+        Some(moment) => tokio::time::sleep_until(moment).await,
+        None => std::future::pending().await,
+    }
+}
+
 struct Turn<'a> {
     active: Active,
     account: &'a Account,
@@ -497,8 +542,7 @@ struct Turn<'a> {
     /// Calls yet to run, one at a time and in order.
     queue: VecDeque<String>,
     running: Option<Running<'a>>,
-    /// The `account/read` whose answer must come before another tool runs.
-    checking: Option<u64>,
+    checking: Option<Checking>,
     /// The CLI did something by itself.
     acted: bool,
 }
@@ -507,11 +551,13 @@ impl Turn<'_> {
     async fn run(&mut self) -> Result<()> {
         loop {
             self.next_call()?;
+            let late = self.checking.as_ref().map(|checking| checking.until);
             let conn = self.active.conn()?;
             let incoming = tokio::select! {
                 biased;
                 incoming = conn.recv() => Ok(incoming?),
                 outcome = finished(&mut self.running) => Err(outcome),
+                _ = reached(late) => bail!("o Codex CLI não informou a conta ChatGPT a tempo; o turno foi encerrado"),
             };
             match incoming {
                 Ok(incoming) => {
@@ -575,10 +621,12 @@ impl Turn<'_> {
                 if id == self.active.start {
                     let answer = result.map_err(|e| anyhow!("o Codex CLI recusou o turno: {e}"))?;
                     self.learn(&answer["turn"]["id"]);
-                } else if self.checking == Some(id) {
+                } else if self.checking.as_ref().is_some_and(|checking| checking.id == id) {
                     let answer = result.map_err(|e| anyhow!("o Codex CLI não informou a conta ChatGPT: {e}"))?;
                     let account = Account::parse(&answer).ok_or(Refusal::SignedOut)?;
-                    recognize(Some(self.account), &account)?;
+                    if !self.account.same(&account) {
+                        return Err(Refusal::AccountChanged.into());
+                    }
                     self.checking = None;
                 }
                 Ok(false)
@@ -641,7 +689,7 @@ impl Turn<'_> {
         // Whatever thread it is about: there should be no other.
         if let Some(what) = native(method, &params["item"]) {
             self.acted = true;
-            return Err(Refusal::Breach(what).into());
+            return Err(self.active.conn()?.breach(what));
         }
         if method == "account/updated" {
             self.on_account(params)?;
@@ -679,8 +727,10 @@ impl Turn<'_> {
             return Err(Refusal::SignedOut.into());
         }
         if params["reason"] != "workspaceRoutingReady" {
-            let id = self.active.conn()?.start("account/read", account::read_params())?;
-            self.checking = Some(id);
+            let conn = self.active.conn()?;
+            let id = conn.start("account/read", account::read_params())?;
+            let until = Instant::now() + conn.limits.reply;
+            self.checking = Some(Checking { id, until });
         }
         Ok(())
     }

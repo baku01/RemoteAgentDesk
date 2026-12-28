@@ -52,6 +52,8 @@ const INTERRUPTED: &str = "[Request interrupted by user for tool use]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
+    /// Something the user should know, that is not part of the conversation.
+    Notice(String),
     TextDelta(String),
     /// The model started a thinking block (or the summary of one).
     ThinkingStarted,
@@ -191,6 +193,8 @@ pub struct Agent {
     cli_session: Option<String>,
     /// `Backend::CodexCli`: its side of the conversation, once a prompt was meant for it.
     codex: Option<codex::Conversation>,
+    /// `Backend::CodexCli`: the account of a saved conversation, until `codex` takes it.
+    account: Option<codex::AccountId>,
     /// `Backend::OpenAi`: the conversation, once a prompt was sent with this key.
     openai: Option<openai::Conversation>,
     /// `Backend::OpenAi`: the items the next `openai` starts from.
@@ -208,6 +212,7 @@ impl Agent {
             cli: None,
             cli_session: None,
             codex: None,
+            account: None,
             openai: None,
             items: Vec::new(),
         }
@@ -250,6 +255,18 @@ impl Agent {
         self.config.backend == Backend::CodexCli && !sent
     }
 
+    /// `Backend::CodexCli`: the account of the last turn, to save with the conversation.
+    pub fn account(&self) -> Option<&codex::AccountId> {
+        self.codex.as_ref()?.account()
+    }
+
+    /// Between turns, after someone signed in to a service: see `codex::Conversation::renew`.
+    pub fn renew(&mut self) {
+        if let Some(codex) = &mut self.codex {
+            codex.renew();
+        }
+    }
+
     /// Model and effort can change between turns (the CLI is restarted with them, continuing
     /// its session).
     pub fn set_model(&mut self, model: String, effort: Option<String>) {
@@ -279,6 +296,7 @@ impl Agent {
 
     /// The Codex CLI's thread knows a conversation that is no longer this one.
     fn forget_thread(&mut self) {
+        self.account = None;
         if let Some(codex) = &mut self.codex {
             codex.reset();
         }
@@ -314,6 +332,7 @@ impl Agent {
         if self.config.backend == Backend::ClaudeCode {
             self.cli_session = conversation.index.meta.cli_session;
         }
+        self.account = conversation.index.account;
         if let Some(note) = note {
             // After the results: the Messages API wants them first.
             self.close_dangling_tool_calls();
@@ -403,13 +422,20 @@ impl Agent {
             }
             Backend::CodexCli => {
                 self.close_dangling_tool_calls();
-                let current = self.codex.take();
+                if let Some(conversation) = &mut self.codex {
+                    conversation.begin();
+                }
                 let codex = self.config.codex().await?;
-                let conversation = match current {
-                    Some(current) if *current.codex() == codex => current,
-                    // The first turn, or another program than before: a new thread is told it all.
-                    _ => codex::Conversation::new(codex, &self.host),
+                let conversation = match &mut self.codex {
+                    Some(conversation) => {
+                        conversation.set_codex(codex);
+                        conversation
+                    }
+                    none => none.insert(codex::Conversation::new(codex, &self.host)),
                 };
+                if let Some(account) = self.account.take() {
+                    conversation.set_account(account);
+                }
                 let prompt = codex::Prompt {
                     text: prompt,
                     images,
@@ -417,7 +443,7 @@ impl Agent {
                     effort: self.config.effort.as_deref(),
                 };
                 let messages = Arc::make_mut(&mut self.messages);
-                self.codex.insert(conversation).run_turn(prompt, messages, runner, events).await
+                conversation.run_turn(prompt, messages, runner, events).await
             }
         }
     }

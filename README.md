@@ -208,8 +208,10 @@ conta nos limites do plano da conta, não numa chave de API.
 
 - **Login próprio do app:** **Entrar com o ChatGPT** abre a página da OpenAI no navegador, e o app espera
   você terminar ou cancelar. O login fica com o Codex, em `codex/` na pasta de configuração do app, separado
-  do seu `~/.codex`, que o app não lê nem altera. **Trocar de conta** repete o login. Quem recebe a conexão
-  não faz nada.
+  do seu `~/.codex`, que o app não lê nem altera. Quem recebe a conexão não faz nada.
+- **Trocar de conta:** repete o login. A troca vale para a próxima mensagem de qualquer conversa, aberta ou
+  retomada: ela continua na conta nova, que recebe o texto anterior, e uma linha avisa em qual conta está. O
+  e-mail não é gravado na conversa, só um identificador da conta.
 - **Processo:** o app inicia `codex app-server`. Ele não recebe do ambiente chaves de API nem configurações
   de outros serviços, só o que qualquer programa precisa e as variáveis de proxy e certificado.
 - **Ferramentas:** a IA só vê as do RemoteAgentDesk, que executam no host. O app exige que o Codex confirme

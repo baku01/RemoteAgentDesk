@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::process::{ChildStderr, Command};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::tools;
@@ -206,7 +206,7 @@ pub(super) async fn write_line(stdin: &mut (impl AsyncWrite + Unpin), value: &Va
 
 /// One JSON object per line; anything else (a stray log line) is skipped. The channel closes
 /// when the process closes its stdout.
-pub(super) async fn read_frames(stdout: ChildStdout, tx: UnboundedSender<Value>) {
+pub(super) async fn read_frames(stdout: impl AsyncRead + Unpin, tx: UnboundedSender<Value>) {
     let mut reader = BufReader::with_capacity(1 << 16, stdout);
     let mut line = Vec::new();
     loop {

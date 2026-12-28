@@ -5,7 +5,8 @@
 //! The script has, for each method, the answers to its first request, its second and so on (the
 //! last one repeats); `reply:<id>` is the answer to our reply to a request of its own. An answer
 //! is a list of steps, each an object with one key (see `Server::step`). `protocol.json` has the
-//! usual answers, in the shapes of Codex 0.180.0.
+//! usual answers, in the shapes of Codex 0.180.0. `--version` can have steps too, before it
+//! answers, and `leaving` is how many milliseconds it takes to quit.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -142,14 +143,17 @@ fn serve(dir: &Path, args: &[String]) -> ! {
     let log = dir.join(LOG);
     let note = |entry: Value| append(&log, format!("{entry}\n").as_bytes());
     note(json!({ "args": args, "env": env, "cwd": std::env::current_dir().unwrap() }));
-    if args == ["--version"] {
-        println!("codex-cli {}", script["version"].as_str().unwrap());
-        std::process::exit(0);
-    }
     let mut server = Server {
         beat: dir.join(BEAT),
         children: Vec::new(),
     };
+    if args == ["--version"] {
+        for step in script["--version"].as_array().into_iter().flatten() {
+            server.step(step, &Value::Null);
+        }
+        println!("codex-cli {}", script["version"].as_str().unwrap());
+        std::process::exit(0);
+    }
     let mut times: HashMap<String, usize> = HashMap::new();
     for line in std::io::stdin().lock().lines() {
         let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -168,6 +172,7 @@ fn serve(dir: &Path, args: &[String]) -> ! {
             server.step(step, &frame["id"]);
         }
     }
+    std::thread::sleep(Duration::from_millis(script["leaving"].as_u64().unwrap_or(0)));
     note(json!({ "closed": true }));
     std::process::exit(0);
 }

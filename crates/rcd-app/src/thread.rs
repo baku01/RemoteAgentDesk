@@ -36,6 +36,8 @@ pub enum ThreadItem {
         text: String,
         /// Attached to the prompt.
         images: Vec<Arc<gpui::Image>>,
+        /// It never got to the service, and is not in the conversation.
+        unsent: bool,
     },
     Thinking {
         text: String,
@@ -158,6 +160,7 @@ impl Thread {
                 Entry::User { text, images } => ThreadItem::User {
                     text,
                     images: images.iter().filter_map(crate::sessions::preview).collect(),
+                    unsent: false,
                 },
                 Entry::Thinking(text) => ThreadItem::Thinking {
                     text,
@@ -689,7 +692,7 @@ impl Workspace {
 
 pub(crate) fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     match item {
-        ThreadItem::User { text, images } => render_user_message(ix, text, images, ws, selection),
+        ThreadItem::User { text, images, unsent } => render_user_message(ix, text, images, *unsent, ws, selection),
         ThreadItem::Thinking {
             text,
             finished,
@@ -751,10 +754,17 @@ fn render_user_message(
     ix: usize,
     text: &str,
     images: &[Arc<gpui::Image>],
+    unsent: bool,
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
 ) -> AnyElement {
     let sel_id = selection_key(("user", ix));
+    let unsent = unsent.then(|| {
+        div()
+            .text_size(theme::UI_SMALL)
+            .text_color(color(theme::YELLOW))
+            .child("Não enviada: a IA não recebeu esta mensagem.")
+    });
     let pictures = (!images.is_empty()).then(|| {
         div()
             .flex()
@@ -806,7 +816,8 @@ fn render_user_message(
                 .when_some(pictures, |d, p| d.child(p))
                 .when(!text.is_empty(), |d| {
                     d.child(SelectableText::new(sel_id, text.to_string(), selection.clone()))
-                }),
+                })
+                .children(unsent),
         )
         .when(!text.is_empty(), |d| {
             d.child(copy_pill(("copy-user", ix), text.len(), "Mensagem copiada", ws))

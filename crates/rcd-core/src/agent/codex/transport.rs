@@ -1,13 +1,15 @@
 //! A running `codex app-server`. Its protocol is JSON-RPC without the `jsonrpc` member: requests
 //! and notifications both ways, one per line.
 
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, error::TryRecvError, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 use super::{Limits, Refusal};
 use crate::agent::process::{read_frames, write_line, StderrTail};
@@ -15,6 +17,49 @@ use crate::tools::CommandTree;
 
 /// JSON-RPC's "method not found".
 const NOT_SUPPORTED: i64 = -32601;
+
+/// How long a process has to quit by itself when the app does.
+const LAST_CHANCE: Duration = Duration::from_secs(3);
+/// For the system to report the end of a killed process.
+const KILLED: Duration = Duration::from_secs(2);
+
+/// Closed when the app quits.
+static OPEN: Semaphore = Semaphore::const_new(0);
+/// How many processes there are, and when one is gone.
+static PROCESSES: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Ends every process of the Codex CLI, which gets a moment to do it by itself, and blocks until
+/// they are gone. No other can be used after this. Returns whether they are.
+pub fn quit() -> bool {
+    OPEN.close();
+    let (count, gone) = &PROCESSES;
+    let limit = LAST_CHANCE + KILLED;
+    let (count, _) = gone.wait_timeout_while(count.lock().unwrap(), limit, |n| *n > 0).unwrap();
+    *count == 0
+}
+
+/// Returns only when the app quits.
+pub(super) async fn quitting() {
+    let _ = OPEN.acquire().await;
+}
+
+/// A process that `quit` waits for, until this drops.
+pub(super) struct Counted(());
+
+impl Counted {
+    pub fn begin() -> Self {
+        *PROCESSES.0.lock().unwrap() += 1;
+        Self(())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let (count, gone) = &PROCESSES;
+        *count.lock().unwrap() -= 1;
+        gone.notify_all();
+    }
+}
 
 /// The answer to a request of ours (the error is its message), a request that waits for our answer
 /// under the same ID, or a notification.
@@ -45,48 +90,116 @@ impl Incoming {
     }
 }
 
-/// Dropping it kills the process and its children.
+/// Dropping it closes the process's stdin, on which it quits by itself: it may be saving a renewed
+/// login, which would be lost. What is left of it after `Limits::exit` is killed. None of this
+/// holds whoever drops it.
 pub(super) struct Connection {
     /// To the task that writes to stdin, so a cancelled turn never leaves half a line there.
     input: UnboundedSender<Value>,
     frames: UnboundedReceiver<Value>,
     stderr: StderrTail,
-    /// Before `child`, so the whole group goes while its leader still exists.
-    tree: CommandTree,
-    child: Child,
+    /// For `supervise`: used, it kills the process; dropped, it lets the process quit.
+    hold: Option<oneshot::Sender<()>>,
+    ended: Ended,
     last_id: u64,
+    lost: bool,
+    /// The last request got no answer in time.
+    pub silent: bool,
+    /// The CLI's.
+    pub version: String,
     pub limits: Limits,
 }
 
+/// How the process ended, once nothing is left of it.
+type Ended = watch::Receiver<Option<ExitStatus>>;
+
+/// Waits for the end; `None` if the system did not tell how it was.
+async fn end(ended: &mut Ended) -> Option<ExitStatus> {
+    let status = ended.wait_for(Option::is_some).await;
+    status.ok().and_then(|status| *status)
+}
+
+/// Follows the process to its end, whoever else gives it up, and leaves none of its children.
+async fn supervise(
+    mut child: Child,
+    mut tree: CommandTree,
+    hold: oneshot::Receiver<()>,
+    ended: watch::Sender<Option<ExitStatus>>,
+    exit: Duration,
+) {
+    let leave = tokio::select! {
+        _ = child.wait() => None,
+        kill = hold => kill.err().map(|_| exit),
+        _ = quitting() => Some(LAST_CHANCE),
+    };
+    if let Some(limit) = leave {
+        let hurry = async {
+            quitting().await;
+            tokio::time::sleep(LAST_CHANCE).await;
+        };
+        tokio::select! {
+            _ = tokio::time::timeout(limit, child.wait()) => {}
+            _ = hurry => {}
+        }
+    }
+    let _ = tree.terminate();
+    let status = tokio::time::timeout(KILLED, child.wait()).await;
+    ended.send_replace(status.ok().and_then(Result::ok));
+}
+
 impl Connection {
-    pub fn spawn(mut cmd: Command, limits: Limits) -> Result<Self> {
+    pub fn spawn(mut cmd: Command, version: String, limits: Limits) -> Result<Self> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let counted = Counted::begin();
         let (mut child, tree) = CommandTree::spawn(&mut cmd)?;
         let mut stdin = child.stdin.take().context("sem stdin")?;
-        let stdout = child.stdout.take().context("sem stdout")?;
+        let mut stdout = child.stdout.take().context("sem stdout")?;
         let stderr = StderrTail::drain(child.stderr.take().context("sem stderr")?);
         let (tx, frames) = mpsc::unbounded_channel();
-        tokio::spawn(read_frames(stdout, tx));
+        tokio::spawn(async move {
+            read_frames(&mut stdout, tx).await;
+            // Given up, it must still be able to write while it quits.
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+        });
         let (input, mut outgoing) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Some(frame) = outgoing.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    frame = outgoing.recv() => frame,
+                    _ = quitting() => None,
+                };
+                let Some(frame) = frame else { return };
                 if write_line(&mut stdin, &frame).await.is_err() {
                     return;
                 }
             }
         });
+        let (hold, held) = oneshot::channel();
+        let (tell, ended) = watch::channel(None);
+        tokio::spawn(async move {
+            supervise(child, tree, held, tell, limits.exit).await;
+            drop(counted);
+        });
         Ok(Self {
             input,
             frames,
             stderr,
-            tree,
-            child,
+            hold: Some(hold),
+            ended,
             last_id: 0,
+            lost: false,
+            silent: false,
+            version,
             limits,
         })
+    }
+
+    /// Whether it ended, or can no longer be talked to.
+    pub fn lost(&self) -> bool {
+        self.lost || self.input.is_closed()
     }
 
     pub fn send(&self, frame: Value) -> Result<()> {
@@ -111,7 +224,7 @@ impl Connection {
                 biased;
                 frame = self.frames.recv() => frame,
                 // Drain what it last said, even if a child of its own still holds the pipe.
-                _ = self.child.wait() => tokio::time::timeout(Duration::from_secs(1), self.frames.recv()).await.ok().flatten(),
+                _ = end(&mut self.ended) => tokio::time::timeout(Duration::from_secs(1), self.frames.recv()).await.ok().flatten(),
                 _ = self.input.closed() => None,
             };
             match frame.map(Incoming::parse) {
@@ -132,7 +245,10 @@ impl Connection {
                     }
                 }
                 Err(TryRecvError::Empty) => return Ok(None),
-                Err(TryRecvError::Disconnected) => return Err(anyhow!("o Codex CLI encerrou")),
+                Err(TryRecvError::Disconnected) => {
+                    self.lost = true;
+                    return Err(anyhow!("o Codex CLI encerrou"));
+                }
             }
         }
     }
@@ -152,9 +268,9 @@ impl Connection {
                 }
             }
         };
-        tokio::time::timeout(limit, answer)
-            .await
-            .map_err(|_| anyhow!("o Codex CLI não respondeu a {method} a tempo"))?
+        let answer = tokio::time::timeout(limit, answer).await;
+        self.silent = answer.is_err();
+        answer.map_err(|_| anyhow!("o Codex CLI não respondeu a {method} a tempo"))?
     }
 
     /// Turns down a request of the app-server's, in the terms of each one. Fails if it was about
@@ -175,34 +291,40 @@ impl Connection {
         }
         let acts = method.starts_with("item/") || method.starts_with("mcpServer/") || method.ends_with("Approval");
         if acts {
-            return Err(Refusal::Breach(method.to_string()).into());
+            return Err(self.breach(method));
         }
         Ok(())
     }
 
-    /// Closes its stdin, on which it quits by itself (it may be saving a renewed login), and
-    /// kills whatever is left soon after.
+    /// It did `what`, or tried to, which an isolated thread cannot.
+    pub fn breach(&self, what: impl Into<String>) -> anyhow::Error {
+        let (what, version) = (what.into(), self.version.clone());
+        Refusal::Breach { what, version }.into()
+    }
+
+    /// Kills it now, with its children: it may be doing something to this machine.
+    pub fn kill(&mut self) {
+        self.lost = true;
+        if let Some(hold) = self.hold.take() {
+            let _ = hold.send(());
+        }
+    }
+
+    /// Drops it and waits until nothing is left of it. Giving up the wait changes nothing.
     pub async fn close(self) {
-        let Self {
-            input,
-            mut tree,
-            mut child,
-            limits,
-            ..
-        } = self;
-        drop(input);
-        let _ = tokio::time::timeout(limits.exit, child.wait()).await;
-        let _ = tree.terminate();
-        let _ = tokio::time::timeout(limits.exit, child.wait()).await;
+        let mut ended = self.ended.clone();
+        drop(self);
+        end(&mut ended).await;
     }
 
     /// Why the process ended: its exit code and the end of its stderr.
     async fn exit_error(&mut self) -> anyhow::Error {
-        let status = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        self.lost = true;
+        let status = tokio::time::timeout(Duration::from_secs(3), end(&mut self.ended)).await;
         // The stderr reader may still be catching up.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let code = match status {
-            Ok(Ok(status)) => status.code().map_or_else(|| "sem código".to_string(), |c| c.to_string()),
+            Ok(Some(status)) => status.code().map_or_else(|| "sem código".to_string(), |c| c.to_string()),
             _ => return anyhow!("o Codex CLI parou de responder"),
         };
         let stderr = redact(&self.stderr.text());

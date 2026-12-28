@@ -1,9 +1,9 @@
 //! What the fake `codex` says during a turn, as steps of its script (see `fake`), for the tests that
-//! run turns. The shapes are those of Codex 0.180.0.
+//! run turns, and signing in to another account meanwhile. The shapes are those of Codex 0.180.0.
 
 use serde_json::{json, Value};
 
-use super::fake::notify;
+use super::fake::{notify, usual, Fake};
 
 /// The start of a turn, as the app-server announces it.
 pub fn started(turn: &str) -> Vec<Value> {
@@ -64,4 +64,25 @@ pub fn turn(steps: Vec<Value>) -> Vec<Value> {
 /// A turn that only says this.
 pub fn saying(id: &str, text: &str) -> Vec<Value> {
     [started(id), vec![said(id, "message", text), done(id)]].concat()
+}
+
+/// What `account/read` says of this user.
+pub fn account(user: &str) -> Value {
+    let mut answer = usual("account/read");
+    answer["account"]["email"] = json!(format!("{user}@example.com"));
+    answer["userId"] = json!(user);
+    json!({ "result": answer })
+}
+
+/// Signs in as this user, in a process of its own as the app does. The processes that already run
+/// go on saying what they said; the ones after it are this user's, with these turns.
+pub async fn sign_in(fake: &Fake, user: &str, turns: Vec<Vec<Value>>) {
+    let page = "https://auth.openai.com/oauth/authorize";
+    let over = json!({ "loginId": "login-1", "success": true, "error": null });
+    let login = vec![
+        json!({ "result": { "type": "chatgpt", "loginId": "login-1", "authUrl": page } }),
+        notify("account/login/completed", over),
+    ];
+    fake.script(json!({ "account/read": [[account(user)]], "account/login/start": [login], "turn/start": turns }));
+    fake.codex.login().await.unwrap().wait().await.unwrap();
 }

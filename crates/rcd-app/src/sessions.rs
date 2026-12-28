@@ -34,6 +34,7 @@ pub struct HistoryView {
 }
 
 /// An image attached to the next prompt.
+#[derive(Clone)]
 pub struct Attachment {
     pub name: String,
     /// What the model gets.
