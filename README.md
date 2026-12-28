@@ -17,10 +17,6 @@ Você conversa com o Claude na sua máquina, e ele lê, edita e executa comandos
 
 [Instalação](#instalação) · [Primeiros passos](#primeiros-passos) · [Como funciona](#como-funciona) · [Recursos](#recursos-em-detalhe) · [Configuração](#configuração) · [Desenvolvimento](#desenvolvimento)
 
-<br>
-
-<img src="docs/screenshots/thread.png" alt="O Claude trabalhando num computador remoto: thread, editor e árvore de arquivos" width="900">
-
 </div>
 
 ## Visão geral
@@ -42,12 +38,6 @@ vivo e pode encerrar quando quiser.
   necessário.
 - **Transferência de arquivos**, **conversas salvas** que podem ser retomadas e **atualização
   automática**.
-
-## Capturas de tela
-
-| Tela inicial | Conversa com ferramentas | Conversas salvas |
-|---|---|---|
-| <img src="docs/screenshots/home.png" alt="Tela inicial com o ID, a conexão e o cartão do Claude" width="290"> | <img src="docs/screenshots/tools.png" alt="Ferramentas executadas no computador remoto" width="290"> | <img src="docs/screenshots/history.png" alt="Conversa salva aberta para leitura" width="290"> |
 
 ## Instalação
 
