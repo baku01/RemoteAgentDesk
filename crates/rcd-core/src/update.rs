@@ -236,8 +236,12 @@ pub fn restart() -> Result<Restart> {
     // this one, and checks the screen permissions against the new signature.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = macos::app_bundle() {
+        use std::os::unix::process::CommandExt as _;
+
         let mut open = Command::new("open");
         open.arg("-n").arg(&bundle).arg("--args").args(std::env::args_os().skip(1));
+        // This process ends right after: launchd may then kill what is left of its group.
+        open.process_group(0);
         return Ok(Restart(open));
     }
     let mut command = Command::new(exe);
