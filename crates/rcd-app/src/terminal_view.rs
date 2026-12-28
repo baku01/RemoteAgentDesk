@@ -93,7 +93,7 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(session: RemoteSession, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: RemoteSession, focus: FocusHandle) -> Self {
         let replies = Replies::default();
         let config = Config {
             scrolling_history: 10_000,
@@ -101,7 +101,7 @@ impl TerminalView {
         };
         let term = Term::new(config, &GridSize { cols: 80, rows: 24 }, replies.clone());
         Self {
-            focus: cx.focus_handle(),
+            focus,
             term,
             parser: Processor::new(),
             replies,

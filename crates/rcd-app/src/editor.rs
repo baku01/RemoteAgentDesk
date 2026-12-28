@@ -347,29 +347,38 @@ impl Tab {
     }
 }
 
+/// Finds or adds the tab of `path` and, unless in the `background`, displays it. Whether the tab
+/// on display changed.
+fn open_tab(tabs: &mut Vec<Tab>, active: &mut Option<usize>, path: &str, background: bool) -> bool {
+    let ix = tabs.iter().position(|t| t.path == path).unwrap_or_else(|| {
+        tabs.push(Tab::file(path.to_string()));
+        tabs.len() - 1
+    });
+    let changed = !background && *active != Some(ix);
+    if changed {
+        *active = Some(ix);
+    }
+    changed
+}
+
 impl Workspace {
     /// Opens (or refreshes) a remote file in a tab, reveals the editor pane, and makes it active.
     pub fn open_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.show_file(path, true, cx);
+        self.show_file(path, true, false, cx);
     }
 
-    pub(crate) fn show_file(&mut self, path: &str, force: bool, cx: &mut Context<Self>) {
-        if !self.panels.editor {
+    /// In the `background`, the tab on display stays, with the focus it may have.
+    pub(crate) fn show_file(&mut self, path: &str, force: bool, background: bool, cx: &mut Context<Self>) {
+        if !background && !self.panels.editor {
             self.panels.editor = true;
             self.panels.editor_shown += 1;
         }
         let Some(remote) = self.remote_mut() else { return };
         let abs = remote.tree.absolute(path);
-        let ix = match remote.tabs.iter().position(|t| t.path == abs) {
-            Some(ix) => ix,
-            None => {
-                remote.tabs.push(Tab::file(abs.clone()));
-                remote.tabs.len() - 1
-            }
-        };
-        let changed = remote.active_tab != Some(ix);
-        remote.active_tab = Some(ix);
-        remote.tree.selected = Some(abs.clone());
+        let changed = open_tab(&mut remote.tabs, &mut remote.active_tab, &abs, background);
+        if !background {
+            remote.tree.selected = Some(abs.clone());
+        }
         self.load_file(abs, force, cx);
         if changed && self.find.open {
             self.recompute_find_matches(false, cx);
@@ -1588,6 +1597,23 @@ fn empty_box(title: &str, hint: &str) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_opened_in_the_background_leaves_the_terminal_on_display() {
+        let mut tabs = vec![Tab::file("/a".into()), Tab::terminal()];
+        let mut active = Some(1);
+        for path in ["/b", "/b", "/a"] {
+            assert!(!open_tab(&mut tabs, &mut active, path, true));
+            assert!(active.is_some_and(|ix| tabs[ix].is_terminal()));
+        }
+        let paths: Vec<_> = tabs.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(paths, ["/a", "", "/b"]);
+        // The person opening it does switch.
+        assert!(open_tab(&mut tabs, &mut active, "/b", false));
+        assert_eq!(active, Some(2));
+        assert!(!open_tab(&mut tabs, &mut active, "/b", false));
+        assert_eq!(tabs.len(), 3);
+    }
 
     #[test]
     fn changes_during_a_load_share_one_reload_that_keeps_the_version() {
