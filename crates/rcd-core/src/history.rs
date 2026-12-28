@@ -8,6 +8,8 @@
 //!
 //! Saved after every turn, by writing a new file and renaming it over the old one, so a crash
 //! never leaves half a file. Only this user can read them: they hold whatever was said and read.
+//!
+//! `snapshot` is the format that replaces this one, with each service's own state.
 
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ use serde_json::Value;
 
 use crate::agent::Usage;
 use crate::protocol::{HostInfo, Image};
+
+pub mod snapshot;
 
 const DIR: &str = "sessions";
 const META_FILE: &str = "session.json";
@@ -120,6 +124,9 @@ pub fn save(meta: &SessionMeta, messages: &[Value]) -> Result<()> {
 
 pub fn save_in(root: &Path, meta: &SessionMeta, messages: &[Value]) -> Result<()> {
     let folder = root.join(checked(&meta.id)?);
+    if matches!(snapshot::read_index(&folder), Ok(Some(index)) if index.schema_version == snapshot::SCHEMA_VERSION) {
+        bail!("a conversa já está no formato novo");
+    }
     create_private_dir(root)?;
     create_private_dir(&folder)?;
     // Messages first: a listed conversation always has them.
@@ -134,15 +141,7 @@ pub fn list() -> Vec<SessionMeta> {
 }
 
 pub fn list_in(root: &Path) -> Vec<SessionMeta> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut sessions: Vec<SessionMeta> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| std::fs::read(entry.path().join(META_FILE)).ok())
-        .filter_map(|bytes| serde_json::from_slice::<SessionMeta>(&bytes).ok())
-        .filter(|meta| checked(&meta.id).is_ok())
-        .collect();
-    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
-    sessions
+    snapshot::list_in(root).into_iter().map(|index| index.meta).collect()
 }
 
 pub fn load(id: &str) -> Result<(SessionMeta, Vec<Value>)> {

@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "id": "006a000000-0000000c",
+  "revision": 3,
+  "messages": [
+    { "role": "user", "content": [{ "type": "text", "text": "limpe a pasta" }] },
+    {
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "Vou limpar." },
+        { "type": "tool_use", "id": "call_1", "name": "bash", "input": { "command": "dir" } },
+        { "type": "tool_use", "id": "call_2", "name": "bash", "input": { "command": "del a.txt" } },
+        { "type": "tool_use", "id": "call_3", "name": "bash", "input": { "command": "del b.txt" } }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        { "type": "tool_result", "tool_use_id": "call_1", "content": [{ "type": "text", "text": "a.txt b.txt" }] },
+        { "type": "tool_result", "tool_use_id": "call_2", "content": [{ "type": "text", "text": "apagado" }] }
+      ]
+    }
+  ],
+  "native": {
+    "service": "openai",
+    "input": [
+      { "role": "user", "content": [{ "type": "input_text", "text": "limpe a pasta" }] },
+      { "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque-1" },
+      { "type": "message", "role": "assistant", "phase": "commentary", "content": [{ "type": "output_text", "text": "Vou limpar." }] },
+      { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": "{\"command\":\"dir\"}" },
+      { "type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "bash", "arguments": "{\"command\":\"del a.txt\"}" },
+      { "type": "function_call", "id": "fc_3", "call_id": "call_3", "name": "bash", "arguments": "{\"command\":\"del b.txt\"}" },
+      { "type": "function_call_output", "call_id": "call_1", "output": "a.txt b.txt" },
+      { "type": "function_call_output", "call_id": "call_0", "output": "de outra conversa" },
+      { "type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque-2" }
+    ]
+  }
+}
