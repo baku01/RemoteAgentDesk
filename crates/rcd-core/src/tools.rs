@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -20,6 +22,22 @@ const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BASH_TIMEOUT: Duration = Duration::from_secs(600);
 /// After the shell exits, how long its output pipes may stay open (see `bash`).
 const DETACHED_GRACE: Duration = Duration::from_millis(500);
+
+// Carried into blocking jobs too: aborting a Tokio task alone cannot stop them.
+tokio::task_local! {
+    pub(crate) static CANCELLED: Arc<AtomicBool>;
+}
+
+pub(crate) fn cancellation() -> Arc<AtomicBool> {
+    CANCELLED.try_with(Arc::clone).unwrap_or_default()
+}
+
+pub(crate) fn check_cancelled() -> anyhow::Result<()> {
+    if CANCELLED.try_with(|flag| flag.load(Ordering::SeqCst)).unwrap_or(false) {
+        anyhow::bail!("operation cancelled");
+    }
+    Ok(())
+}
 
 /// Result of an op: `ok == false` becomes an `is_error` tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +135,14 @@ pub async fn execute(op: Op, root: &Path, access: Access) -> Outcome {
 
 /// File work that blocks (parsing a workbook, walking a tree) off the async threads.
 async fn blocking(work: impl FnOnce() -> anyhow::Result<String> + Send + 'static) -> Outcome {
-    match tokio::task::spawn_blocking(work).await {
+    let flag = cancellation();
+    let task = tokio::task::spawn_blocking(move || {
+        CANCELLED.sync_scope(flag, || {
+            check_cancelled()?;
+            work()
+        })
+    });
+    match task.await {
         Ok(Ok(text)) => Outcome::ok(text),
         Ok(Err(e)) => Outcome::err(format!("{e:#}")),
         Err(e) => Outcome::err(format!("the operation failed: {e}")),
@@ -193,7 +218,9 @@ pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> O
     // Workbooks, Word and PDF as text, paged like any file.
     let owned = path.to_path_buf();
     // A parser that panics (pdf-extract can, on malformed PDFs) is an error, not a plain-text file.
-    let office = match tokio::task::spawn_blocking(move || crate::office::text_of(&owned)).await {
+    let flag = cancellation();
+    let parse = move || CANCELLED.sync_scope(flag, || crate::office::text_of(&owned));
+    let office = match tokio::task::spawn_blocking(parse).await {
         Ok(office) => office,
         Err(e) => return Outcome::err(format!("cannot read the text of {}: {e}", path.display())),
     };
@@ -305,13 +332,16 @@ async fn read_image(path: &Path, size: u64) -> Outcome {
 }
 
 pub async fn write(path: &Path, content: &str) -> Outcome {
+    if let Err(e) = check_cancelled() {
+        return Outcome::err(e.to_string());
+    }
     if let Some(parent) = path.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
             return Outcome::err(format!("cannot create {}: {e}", parent.display()));
         }
     }
     let existed = tokio::fs::metadata(path).await.is_ok();
-    match tokio::fs::write(path, powershell::file_bytes(path, content).as_bytes()).await {
+    match write_bytes(path, powershell::file_bytes(path, content).as_bytes().to_vec()).await {
         Ok(()) => Outcome::ok(format!(
             "{} {} ({} bytes)",
             if existed { "Overwrote" } else { "Created" },
@@ -369,7 +399,7 @@ pub async fn edit(path: &Path, old: &str, new: &str, replace_all: bool) -> Outco
             ),
         },
     };
-    match tokio::fs::write(path, bytes).await {
+    match write_bytes(path, bytes).await {
         Ok(()) => Outcome::ok(format!(
             "Edited {} ({} replacement{}){note}",
             path.display(),
@@ -378,6 +408,18 @@ pub async fn edit(path: &Path, old: &str, new: &str, replace_all: bool) -> Outco
         )),
         Err(e) => Outcome::err(format!("cannot write {}: {e}", path.display())),
     }
+}
+
+async fn write_bytes(path: &Path, bytes: Vec<u8>) -> anyhow::Result<()> {
+    let path = path.to_path_buf();
+    let flag = cancellation();
+    tokio::task::spawn_blocking(move || {
+        CANCELLED.sync_scope(flag, || {
+            check_cancelled()?;
+            std::fs::write(path, bytes).map_err(anyhow::Error::from)
+        })
+    })
+    .await?
 }
 
 fn crlf(s: &str) -> String {
@@ -496,32 +538,222 @@ fn shell_command(command: &str, cwd: &Path, access: Access) -> tokio::process::C
     }
 }
 
-/// A pipe read to its end on its own task, so the reader can stop waiting and keep what came.
+/// Armed until the shell exits. Dropping the future while waiting also stops its children.
+struct CommandTree {
+    #[cfg(unix)]
+    group: i32,
+    #[cfg(windows)]
+    job: std::os::windows::io::OwnedHandle,
+    armed: bool,
+}
+
+impl CommandTree {
+    #[cfg(unix)]
+    fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
+        let child = cmd.process_group(0).spawn()?;
+        let group = child.id().expect("new child") as i32;
+        Ok((child, Self { group, armed: true }))
+    }
+
+    #[cfg(unix)]
+    fn terminate(&mut self) -> std::io::Result<()> {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // Negative PID targets only the group created above. SIGKILL is 9 on macOS.
+        if unsafe { kill(-self.group, 9) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for CommandTree {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.terminate();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::io::{Error, Result};
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle};
+    use std::ptr::null;
+    use tokio::process::{Child, Command};
+
+    use super::CommandTree;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_SUSPENDED: u32 = 4;
+    const TH32CS_SNAPTHREAD: u32 = 4;
+    const THREAD_SUSPEND_RESUME: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        id: u32,
+        owner: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> RawHandle;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
+        fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, id: u32) -> RawHandle;
+        fn ResumeThread(thread: RawHandle) -> u32;
+    }
+
+    // Command drops the primary thread handle. Find it while the new process is suspended.
+    fn resume(pid: u32) -> Result<()> {
+        let mut entry = ThreadEntry {
+            size: std::mem::size_of::<ThreadEntry>() as u32,
+            ..ThreadEntry::default()
+        };
+        // SAFETY: the snapshot and thread handles are owned here and checked against
+        // their respective failure sentinels before conversion. The entry is a THREADENTRY32.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot as isize == -1 {
+                return Err(Error::last_os_error());
+            }
+            let snapshot = OwnedHandle::from_raw_handle(snapshot);
+            let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+            while found != 0 {
+                if entry.owner == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.id);
+                    if thread.is_null() {
+                        return Err(Error::last_os_error());
+                    }
+                    let thread = OwnedHandle::from_raw_handle(thread);
+                    return match ResumeThread(thread.as_raw_handle()) {
+                        1 => Ok(()),
+                        u32::MAX => Err(Error::last_os_error()),
+                        _ => Err(Error::other("unexpected shell suspend count")),
+                    };
+                }
+                found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+            }
+            Err(Error::last_os_error())
+        }
+    }
+
+    impl CommandTree {
+        pub(super) fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
+            // No KILL_ON_JOB_CLOSE: on normal completion detached programs keep running.
+            let raw = unsafe { CreateJobObjectW(null(), null()) };
+            if raw.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let child = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
+            let process = child.raw_handle().expect("new child");
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            let tree = Self { job, armed: true };
+            resume(child.id().expect("new child"))?;
+            Ok((child, tree))
+        }
+
+        pub(super) fn terminate(&mut self) -> Result<()> {
+            if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            self.armed = false;
+            Ok(())
+        }
+    }
+}
+
+// At most four bytes per character in each retained half, even without line breaks.
+const PIPE_HALF: usize = MAX_OUTPUT_CHARS * 2;
+
+#[derive(Default)]
+struct PipeOutput {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    omitted: u64,
+}
+
+impl PipeOutput {
+    fn append(&mut self, bytes: &[u8]) {
+        let (first, rest) = bytes.split_at(bytes.len().min(PIPE_HALF - self.head.len()));
+        self.head.extend_from_slice(first);
+        let skip = rest.len().saturating_sub(PIPE_HALF);
+        let rest = &rest[skip..];
+        let discard = (self.tail.len() + rest.len()).saturating_sub(PIPE_HALF);
+        self.tail.drain(..discard);
+        self.omitted += (skip + discard) as u64;
+        self.tail.extend(rest);
+    }
+
+    fn retained(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    fn decode(mut self, limit: usize) -> String {
+        if self.omitted == 0 {
+            self.head.extend(self.tail);
+            return truncate_middle(&text::decode_output(&self.head), limit);
+        }
+        // Count the entire gap in source bytes, including the final display cut.
+        let half = limit / 2;
+        self.omitted += (self.retained() - 2 * half) as u64;
+        self.head.truncate(half);
+        self.tail.drain(..self.tail.len() - half);
+        // Don't let an incomplete UTF-8 character at a cut turn a whole line into ANSI.
+        let end = self.head.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+        if let Err(e) = std::str::from_utf8(&self.head[end..]) {
+            if e.error_len().is_none() {
+                let keep = end + e.valid_up_to();
+                self.omitted += (self.head.len() - keep) as u64;
+                self.head.truncate(keep);
+            }
+        }
+        let tail = self.tail.make_contiguous();
+        let skip = tail.iter().take(3).take_while(|&&b| b & 0xc0 == 0x80).count();
+        self.omitted += skip as u64;
+        format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            text::decode_output(&self.head),
+            self.omitted,
+            text::decode_output(&tail[skip..])
+        )
+    }
+}
+
 struct Drain {
-    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    buf: Arc<std::sync::Mutex<PipeOutput>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Drain {
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let buf = Arc::new(std::sync::Mutex::new(PipeOutput::default()));
     let sink = buf.clone();
     let task = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
-            sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+            sink.lock().unwrap().append(&chunk[..n]);
         }
     });
     Drain { buf, task }
 }
 
 impl Drain {
-    async fn finish(&mut self) -> Vec<u8> {
-        let _ = (&mut self.task).await;
-        self.partial()
-    }
-
-    fn partial(&self) -> Vec<u8> {
-        self.buf.lock().unwrap().clone()
+    fn take(&self) -> PipeOutput {
+        std::mem::take(&mut *self.buf.lock().unwrap())
     }
 }
 
@@ -558,61 +790,76 @@ pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>, access: Ac
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    if let Err(e) = check_cancelled() {
+        return Outcome::err(e.to_string());
+    }
+    let (mut child, mut tree) = match CommandTree::spawn(&mut cmd) {
+        Ok(pair) => pair,
         Err(e) => return Outcome::err(format!("cannot start {}: {e}", shell_name())),
     };
     let mut stdout = drain(child.stdout.take().unwrap());
     let mut stderr = drain(child.stderr.take().unwrap());
-    let collect = async {
-        let status = child.wait().await?;
-        // A program the command left running (`app &`, a GUI program on Windows) inherited
-        // the pipes and holds them open; the command itself is over, so stop listening.
-        let finished = tokio::time::timeout(DETACHED_GRACE, async { (stdout.finish().await, stderr.finish().await) }).await;
-        let (out, err, detached) = match finished {
-            Ok((out, err)) => (out, err, false),
-            Err(_) => (stdout.partial(), stderr.partial(), true),
-        };
-        Ok::<_, std::io::Error>((out, err, status, detached))
-    };
-    match tokio::time::timeout(timeout, collect).await {
-        Err(_) => Outcome::err(format!("command timed out after {} s and was killed", timeout.as_secs())),
-        Ok(Err(e)) => Outcome::err(format!("command failed: {e}")),
-        Ok(Ok((out, err, status, detached))) => {
-            let mut text = text::decode_output(&out);
-            if detached {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return Outcome::err(format!("command failed: {e}")),
+        Err(_) => {
+            let request = match tree.terminate() {
+                Ok(()) => "termination requested for the managed process tree".to_string(),
+                Err(e) => {
+                    let _ = child.start_kill();
+                    format!("could not terminate the managed process tree: {e}")
                 }
-                text.push_str("[a program started by this command is still running; its later output is not captured]\n");
-            }
-            let err = text::decode_output(&err);
-            if !err.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str("[stderr]\n");
-                text.push_str(&err);
-            }
-            let code = script.as_ref().and_then(powershell::Script::exit_code).or(status.code());
-            if code != Some(0) {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&match code {
-                    Some(c) => format!("[exit code {c}]"),
-                    None => "[terminated by a signal]".into(),
-                });
-            }
-            if text.is_empty() {
-                text = "(no output)".into();
-            }
-            Outcome {
-                ok: code == Some(0),
-                output: truncate_middle(&text, MAX_OUTPUT_CHARS),
-                image: None,
-            }
+            };
+            let confirmed = matches!(tokio::time::timeout(Duration::from_secs(2), child.wait()).await, Ok(Ok(_)));
+            let shell = if confirmed { "shell exited" } else { "shell exit unconfirmed" };
+            return Outcome::err(format!(
+                "command timed out after {} ms; {request}; {shell}. Other processes may still be running.",
+                timeout.as_millis()
+            ));
         }
+    };
+    tree.armed = false;
+    // The shell finished. A background program may still have inherited the pipes.
+    let detached = tokio::time::timeout(DETACHED_GRACE, async {
+        let _ = tokio::join!(&mut stdout.task, &mut stderr.task);
+    })
+    .await
+    .is_err();
+    let code = script.as_ref().and_then(powershell::Script::exit_code).or(status.code());
+    command_result(stdout.take(), stderr.take(), detached, code)
+}
+
+fn command_result(out: PipeOutput, err: PipeOutput, detached: bool, code: Option<i32>) -> Outcome {
+    let mut text = String::new();
+    let mut append = |line: &str| {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(line);
+    };
+    let budget = MAX_OUTPUT_CHARS - 512;
+    let stderr_limit = err.retained().min((budget / 2).max(budget.saturating_sub(out.retained())));
+    append(&out.decode(budget - stderr_limit));
+    let err = err.decode(stderr_limit);
+    if detached {
+        append("[output pipes stayed open; a program may be still running and later output is not captured]\n");
+    }
+    if !err.trim().is_empty() {
+        append("[stderr]\n");
+        append(&err);
+    }
+    match code {
+        Some(0) => {}
+        Some(c) => append(&format!("[exit code {c}]")),
+        None => append("[terminated by a signal]"),
+    }
+    if text.is_empty() {
+        text = "(no output)".into();
+    }
+    Outcome {
+        ok: code == Some(0),
+        output: text,
+        image: None,
     }
 }
 
@@ -794,6 +1041,63 @@ mod tests {
         let r = edit(&file, "é", "日本", false).await;
         assert!(r.output.contains("now UTF-8"), "{}", r.output);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "ação — 日本\r\n");
+    }
+
+    #[tokio::test]
+    async fn cancelled_file_work_cannot_create_or_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        std::fs::write(&original, "before").unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let missing = dir.path().join("missing/new");
+        let create = write(&missing, "new");
+        assert!(!CANCELLED.scope(flag.clone(), create).await.ok);
+        assert!(!dir.path().join("missing").exists());
+        let replace = edit(&original, "before", "after", false);
+        assert!(!CANCELLED.scope(flag, replace).await.ok);
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "before");
+    }
+
+    #[test]
+    fn pipe_output_bounds_long_lines_and_preserves_split_characters() {
+        let mut pipe = PipeOutput::default();
+        for _ in 0..1000 {
+            for chunk in "ação日".repeat(500).as_bytes().chunks(257) {
+                pipe.append(chunk);
+                assert!(pipe.head.len() + pipe.tail.len() <= PIPE_HALF * 2);
+            }
+        }
+        let text = pipe.decode(MAX_OUTPUT_CHARS);
+        assert!(text.starts_with("ação日ação日"));
+        assert!(text.contains("bytes omitted"));
+        assert!(text.ends_with("ação日ação日"));
+        assert!(!text.contains(['�', 'Ã']));
+    }
+
+    #[tokio::test]
+    async fn large_pipes_keep_both_ends_and_status() {
+        let stdout = format!("first{}last", "á".repeat(500_000));
+        let stderr = format!("begin{}end", "ã".repeat(500_000));
+        let mut out = drain(std::io::Cursor::new(stdout.into_bytes()));
+        let mut err = drain(std::io::Cursor::new(stderr.into_bytes()));
+        (&mut out.task).await.unwrap();
+        (&mut err.task).await.unwrap();
+        let result = command_result(out.take(), err.take(), false, Some(7));
+        assert!(!result.ok);
+        assert!(result.output.starts_with("firstá"));
+        assert_eq!(result.output.matches("bytes omitted").count(), 2);
+        assert!(result.output.contains("álast\n[stderr]\nbeginã"));
+        assert!(result.output.ends_with("ãend\n[exit code 7]"));
+        assert!(result.output.chars().count() <= MAX_OUTPUT_CHARS);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_block_failure_reaches_the_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = bash("end { cmd /c exit 7 }", dir.path(), None, Access::FullAccess).await;
+        assert!(!result.ok);
+        assert!(result.output.ends_with("[exit code 7]"), "{result:?}");
     }
 
     #[tokio::test]

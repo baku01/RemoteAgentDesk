@@ -8,6 +8,7 @@
 
 use std::io::Read as _;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
@@ -41,16 +42,17 @@ pub fn kind(target: &str) -> Kind {
 }
 
 /// Starts `target`; answers how it was found ("Calculator (Start menu)").
-pub fn open(target: &str) -> Result<String> {
+pub fn open(target: &str, allowed: &AtomicBool) -> Result<String> {
     let target = target.trim();
     if target.is_empty() {
         bail!("say what to open: a program name, a path or a URL");
     }
-    platform_open(target, kind(target))
+    platform_open(target, kind(target), allowed)
 }
 
 #[cfg(target_os = "macos")]
-fn platform_open(target: &str, kind: Kind) -> Result<String> {
+fn platform_open(target: &str, kind: Kind, allowed: &AtomicBool) -> Result<String> {
+    let run = |command: &mut Command| run(command, allowed);
     match kind {
         Kind::Address => run(Command::new("open").arg(target)).map(|_| target.to_string()),
         Kind::Path(path) => run(Command::new("open").arg(&path)).map(|_| path.display().to_string()),
@@ -82,7 +84,7 @@ fn platform_open(target: &str, kind: Kind) -> Result<String> {
 /// `Start-Process` covers paths, URLs and programs on the PATH or in App Paths ("excel",
 /// "winword"); the Start menu covers the rest, including Store apps ("Calculadora").
 #[cfg(windows)]
-fn platform_open(target: &str, _kind: Kind) -> Result<String> {
+fn platform_open(target: &str, _kind: Kind, allowed: &AtomicBool) -> Result<String> {
     use std::os::windows::process::CommandExt as _;
     const SCRIPT: &str = r#"
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
@@ -97,17 +99,18 @@ if ($app) { Start-Process ("shell:AppsFolder\" + $app.AppID); "$($app.Name) (Sta
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("RCD_OPEN", target)
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    run(&mut command).map(|out| out.lines().last().unwrap_or(target).trim().to_string())
+    run(&mut command, allowed).map(|out| out.lines().last().unwrap_or(target).trim().to_string())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn platform_open(target: &str, _kind: Kind) -> Result<String> {
-    run(Command::new("xdg-open").arg(target)).map(|_| target.to_string())
+fn platform_open(target: &str, _kind: Kind, allowed: &AtomicBool) -> Result<String> {
+    run(Command::new("xdg-open").arg(target), allowed).map(|_| target.to_string())
 }
 
 /// Runs a launcher to its end, giving up after `LAUNCH_TIMEOUT`. Its standard output and error
 /// go to files, not pipes: a started program that inherited a pipe would hold it open.
-fn run(command: &mut Command) -> Result<String> {
+fn run(command: &mut Command, allowed: &AtomicBool) -> Result<String> {
+    super::check(allowed)?;
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("rcd-open-{}-{n}", std::process::id()));
@@ -124,8 +127,12 @@ fn run(command: &mut Command) -> Result<String> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() > LAUNCH_TIMEOUT {
-            let _ = child.kill();
+        let permission = super::check(allowed);
+        if permission.is_err() || started.elapsed() > LAUNCH_TIMEOUT {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+            permission?;
             bail!("the system launcher did not answer in {} s", LAUNCH_TIMEOUT.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));

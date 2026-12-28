@@ -32,6 +32,10 @@ pub enum Message {
         target_id: String,
         client_name: String,
         client_os: String,
+        #[serde(default)]
+        screen_revoked: bool,
+        #[serde(default)]
+        pty_credit: bool,
     },
     /// A tool call run on the host. Answered by `Response` with the same `id`.
     Request {
@@ -40,6 +44,11 @@ pub enum Message {
         /// The mode the person controlling chose; the host enforces it (see `access`).
         access: Access,
     },
+    Cancel {
+        id: u64,
+    },
+    /// The controller consumed one terminal frame (at most PTY_CHUNK bytes).
+    PtyConsumed,
     PtyOpen {
         cols: u16,
         rows: u16,
@@ -58,7 +67,14 @@ pub enum Message {
     Pending,
     Accepted {
         host: HostInfo,
+        #[serde(default)]
+        cancel: bool,
+        #[serde(default)]
+        screen_revoked: bool,
+        #[serde(default)]
+        pty_credit: bool,
     },
+    ScreenRevoked,
     Rejected {
         reason: String,
     },
@@ -534,6 +550,24 @@ mod tests {
                 target_id: "123456789".into(),
                 client_name: "mac".into(),
                 client_os: "macos".into(),
+                screen_revoked: true,
+                pty_credit: true,
+            },
+            Message::ScreenRevoked,
+            Message::PtyConsumed,
+            Message::Cancel { id: 7 },
+            Message::Accepted {
+                host: HostInfo {
+                    id: "123456789".into(),
+                    name: "mac".into(),
+                    os: "macos".into(),
+                    root: ".".into(),
+                    shell: "zsh".into(),
+                    screen: true,
+                },
+                cancel: true,
+                screen_revoked: true,
+                pty_credit: true,
             },
             Message::PtyInput { data: vec![0, 27, 255] },
             Message::Request {
@@ -556,6 +590,30 @@ mod tests {
             assert_eq!(read_frame(&mut r).await.unwrap().as_ref(), Some(m));
         }
         assert_eq!(read_frame(&mut r).await.unwrap(), None);
+    }
+
+    #[test]
+    fn protocol_five_without_extensions() {
+        let hello = r#"{"type":"hello","version":5,"target_id":"1","client_name":"c","client_os":"macos"}"#;
+        let accepted = r#"{"type":"accepted","host":{"id":"1","name":"h","os":"macos","root":".","shell":"zsh"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Message>(hello).unwrap(),
+            Message::Hello {
+                version: PROTOCOL_VERSION,
+                screen_revoked: false,
+                pty_credit: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Message>(accepted).unwrap(),
+            Message::Accepted {
+                cancel: false,
+                screen_revoked: false,
+                pty_credit: false,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -64,13 +64,13 @@ fn tokens(w: u32, h: u32) -> u32 {
     w.div_ceil(28) * h.div_ceil(28)
 }
 
-fn shrink(image: &RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
+fn shrink(image: RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
     let (w, h) = fit(image.width(), image.height(), max_w, max_h);
     if (w, h) == image.dimensions() {
-        image.clone()
+        image
     } else {
         // Catmull-Rom keeps small UI text legible at a fraction of Lanczos' cost.
-        imageops::resize(image, w, h, imageops::FilterType::CatmullRom)
+        imageops::resize(&image, w, h, imageops::FilterType::CatmullRom)
     }
 }
 
@@ -126,7 +126,7 @@ pub struct Shot {
 pub fn screenshot(point: Option<(i32, i32)>) -> Result<Shot> {
     let monitor = monitor_at(point)?;
     let full = capture(&monitor)?;
-    let shown = shrink(&full, MAX_WIDTH, MAX_HEIGHT);
+    let shown = shrink(full, MAX_WIDTH, MAX_HEIGHT);
     let mapping = Mapping {
         monitor: monitor.id()?,
         origin: (monitor.x()?, monitor.y()?),
@@ -171,15 +171,12 @@ pub fn zoom(last: &Mapping, region: [i32; 4]) -> Result<(Image, String)> {
         .into_iter()
         .find(|m| m.id().ok() == Some(last.monitor))
         .ok_or_else(|| anyhow!("that screen is gone; take a new screenshot"))?;
-    let full = capture(&monitor)?;
-    // Pixels of the full capture per pixel of the picture Claude saw.
-    let rx = full.width() as f64 / last.shown.0 as f64;
-    let ry = full.height() as f64 / last.shown.1 as f64;
-    let (px, py) = ((x1 as f64 * rx) as u32, (y1 as f64 * ry) as u32);
-    let pw = (((x2 - x1) as f64 * rx) as u32).min(full.width() - px).max(1);
-    let ph = (((y2 - y1) as f64 * ry) as u32).min(full.height() - py).max(1);
-    let crop = imageops::crop_imm(&full, px, py, pw, ph).to_image();
-    let shown = shrink(&crop, MAX_WIDTH, MAX_HEIGHT);
+    if (monitor.width()?, monitor.height()?) != last.screen_size {
+        bail!("the screen size changed; take a new screenshot");
+    }
+    let (x, y, w, h) = capture_rect(last, [x1, y1, x2, y2]);
+    let crop = monitor.capture_region(x, y, w, h).context("could not capture the screen region")?;
+    let shown = shrink(crop, MAX_WIDTH, MAX_HEIGHT);
     let factor = shown.width() as f64 / (x2 - x1) as f64;
     let text = format!(
         "Region [{x1}, {y1}, {x2}, {y2}] of the last screenshot, magnified {factor:.1}x ({}x{} pixels). \
@@ -190,9 +187,39 @@ pub fn zoom(last: &Mapping, region: [i32; 4]) -> Result<(Image, String)> {
     Ok((encode(&shown)?, text))
 }
 
+// xcap takes monitor-local pixels on Windows and points on macOS. Round the far edge
+// outwards so a fractional Retina point never loses a pixel of the requested region.
+fn capture_rect(last: &Mapping, [x1, y1, x2, y2]: [i32; 4]) -> (u32, u32, u32, u32) {
+    let (sx, sy) = last.scale();
+    let x = (x1 as f64 * sx) as u32;
+    let y = (y1 as f64 * sy) as u32;
+    let right = ((x2 as f64 * sx).ceil() as u32).min(last.screen_size.0);
+    let bottom = ((y2 as f64 * sy).ceil() as u32).min(last.screen_size.1);
+    (x, y, right - x, bottom - y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regional_capture_uses_screen_units_and_keeps_small_buffers() {
+        for scale in [1, 2] {
+            let mapping = Mapping {
+                monitor: 1,
+                origin: (-1920, 0),
+                screen_size: (3840 / scale, 2160 / scale),
+                shown: (1280, 720),
+            };
+            let (x, y, w, h) = capture_rect(&mapping, [100, 200, 200, 300]);
+            assert_eq!((x * scale, y * scale, w * scale, h * scale), (300, 600, 300, 300));
+            let image = RgbaImage::from_pixel(w * scale, h * scale, image::Rgba([1, 2, 3, 255]));
+            let ptr = image.as_raw().as_ptr();
+            let shown = shrink(image, MAX_WIDTH, MAX_HEIGHT);
+            assert_eq!(shown.as_raw().as_ptr(), ptr);
+            assert_eq!(shown.get_pixel(299, 299).0, [1, 2, 3, 255]);
+        }
+    }
 
     #[test]
     fn screenshots_fit_the_token_budget() {

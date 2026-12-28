@@ -45,6 +45,7 @@ pub fn grep(dir: &Path, q: &GrepQuery) -> Result<String> {
     let (mut out, mut count, mut files) = (String::new(), 0usize, 0usize);
     let mut stopped = None;
     'walk: for entry in WalkBuilder::new(dir).build().flatten() {
+        crate::tools::check_cancelled()?;
         if started.elapsed() > MAX_TIME {
             stopped = Some(format!("search stopped after {} s", MAX_TIME.as_secs()));
             break;
@@ -63,6 +64,7 @@ pub fn grep(dir: &Path, q: &GrepQuery) -> Result<String> {
         let mut number = 0usize;
         let mut in_file = false;
         loop {
+            crate::tools::check_cancelled()?;
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
@@ -109,6 +111,7 @@ pub fn glob(dir: &Path, pattern: &str, limit: Option<usize>) -> Result<String> {
     let mut found = Vec::new();
     let mut stopped = None;
     for entry in WalkBuilder::new(dir).build().flatten() {
+        crate::tools::check_cancelled()?;
         if started.elapsed() > MAX_TIME {
             stopped = Some(format!("search stopped after {} s", MAX_TIME.as_secs()));
             break;
@@ -176,6 +179,24 @@ mod tests {
         std::fs::write(root.join("notes.txt"), "Total: 3\n").unwrap();
         std::fs::write(root.join("blob.bin"), b"total\0\x01").unwrap();
         dir
+    }
+
+    #[test]
+    fn cancelled_walks_do_not_report_success() {
+        let dir = tree();
+        let flag = crate::tools::cancellation();
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::tools::CANCELLED.sync_scope(flag, || {
+            let query = GrepQuery {
+                pattern: "total",
+                include: None,
+                literal: true,
+                ignore_case: false,
+                limit: None,
+            };
+            assert!(grep(dir.path(), &query).is_err());
+            assert!(glob(dir.path(), "*.rs", None).is_err());
+        });
     }
 
     #[test]

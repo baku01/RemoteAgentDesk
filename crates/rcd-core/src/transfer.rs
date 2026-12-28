@@ -14,8 +14,10 @@
 //! sides write to a hidden file next to the target and rename it over the target at the end,
 //! so a cancelled or broken transfer never leaves half a file under the real name.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
 use futures_util::TryStreamExt as _;
@@ -181,6 +183,7 @@ pub fn walk(root: &Path) -> Result<Listing> {
     };
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
+        crate::tools::check_cancelled()?;
         let mut entries: Vec<_> = std::fs::read_dir(&dir)
             .with_context(|| format!("não foi possível listar {}", dir.display()))?
             .filter_map(|e| e.ok())
@@ -289,6 +292,30 @@ fn remote_join(dir: &str, rel: &str) -> String {
     format!("{}/{rel}", dir.trim_end_matches(['/', '\\']))
 }
 
+/// Bound filesystem work even when several streams arrive together. A dropped caller
+/// can still stop a queued job or a rename that hasn't reached its commit point.
+async fn disk<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARALLEL);
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let permit = LIMIT.acquire().await?;
+    let cancel = Cancel(Arc::default());
+    let flag = cancel.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::tools::CANCELLED.sync_scope(flag, || {
+            crate::tools::check_cancelled()?;
+            work()
+        })
+    })
+    .await?
+}
+
 /// A hidden file next to `target` that becomes it on `commit`, or goes away if dropped first.
 struct PartFile {
     path: PathBuf,
@@ -302,7 +329,15 @@ impl PartFile {
         Self { path, done: false }
     }
 
-    fn commit(mut self, target: &Path) -> std::io::Result<()> {
+    fn create(target: &Path) -> Result<(Self, tokio::fs::File)> {
+        let part = Self::next_to(target);
+        let fail = || format!("não foi possível gravar em {}", target.display());
+        let file = std::fs::File::create(&part.path).with_context(fail)?;
+        Ok((part, tokio::fs::File::from_std(file)))
+    }
+
+    fn commit(mut self, target: &Path) -> Result<()> {
+        crate::tools::check_cancelled()?;
         std::fs::rename(&self.path, target)?;
         self.done = true;
         Ok(())
@@ -312,7 +347,12 @@ impl PartFile {
 impl Drop for PartFile {
     fn drop(&mut self) {
         if !self.done {
-            let _ = std::fs::remove_file(&self.path);
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let path = std::mem::take(&mut self.path);
+                runtime.spawn_blocking(move || std::fs::remove_file(path));
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -335,7 +375,11 @@ where
         Request::List { path } => list_here(&resolve(root, &path)).await.map(Reply::Listing),
         Request::Download { path } => return send_file(&resolve(root, &path), send).await,
         Request::Upload { path, size, access } => return receive_file(&resolve(root, &path), size, access, root, recv, send).await,
-        Request::MakeDir { path, access } => make_dir(&resolve(root, &path), access, root).map(|()| Reply::Done),
+        Request::MakeDir { path, access } => {
+            let root = root.to_path_buf();
+            let create = move || make_dir(&resolve(&root, &path), access, &root);
+            disk(create).await.map(|()| Reply::Done)
+        }
     };
     match result {
         Ok(reply) => send_message(send, &reply).await,
@@ -362,7 +406,7 @@ async fn list_here(path: &Path) -> Result<Listing> {
         });
     }
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || walk(&path)).await?
+    disk(move || walk(&path)).await
 }
 
 async fn send_file<W: AsyncWrite + Unpin>(path: &Path, send: &mut W) -> Result<()> {
@@ -389,6 +433,7 @@ async fn send_file<W: AsyncWrite + Unpin>(path: &Path, send: &mut W) -> Result<(
 
 fn make_dir(path: &Path, access: Access, root: &Path) -> Result<()> {
     may_write(path, access, root)?;
+    crate::tools::check_cancelled()?;
     std::fs::create_dir_all(path).with_context(|| format!("não foi possível criar {}", path.display()))
 }
 
@@ -408,22 +453,19 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let prepared = async {
-        may_write(target, access, root)?;
-        if target.is_dir() {
-            bail!("já existe uma pasta em {}", target.display());
+    let root = root.to_path_buf();
+    let path = target.to_path_buf();
+    let prepared = disk(move || {
+        may_write(&path, access, &root)?;
+        if path.is_dir() {
+            bail!("já existe uma pasta em {}", path.display());
         }
-        if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("não foi possível criar {}", parent.display()))?;
+        crate::tools::check_cancelled()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("não foi possível criar {}", parent.display()))?;
         }
-        let part = PartFile::next_to(target);
-        let file = tokio::fs::File::create(&part.path)
-            .await
-            .with_context(|| format!("não foi possível gravar em {}", target.display()))?;
-        Ok((part, file))
-    };
+        PartFile::create(&path)
+    });
     let (part, mut file) = match prepared.await {
         Ok(v) => v,
         Err(e) => {
@@ -436,12 +478,15 @@ where
         copy_exact(recv, &mut file, size, None).await?;
         file.sync_all().await?;
         drop(file);
-        // Replacing a file keeps its permissions (an executable stays executable).
-        if let Ok(meta) = std::fs::metadata(target) {
-            let _ = std::fs::set_permissions(&part.path, meta.permissions());
-        }
-        part.commit(target)
-            .with_context(|| format!("não foi possível gravar em {}", target.display()))
+        let path = target.to_path_buf();
+        disk(move || {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let _ = std::fs::set_permissions(&part.path, meta.permissions());
+            }
+            let fail = || format!("não foi possível gravar em {}", path.display());
+            part.commit(&path).with_context(fail)
+        })
+        .await
     };
     match written.await {
         Ok(()) => send_message(send, &Reply::Done).await,
@@ -481,7 +526,9 @@ pub async fn download(session: &RemoteSession, remote: &str, into: &Path, progre
     tokio::fs::create_dir_all(into)
         .await
         .with_context(|| format!("não foi possível criar {}", into.display()))?;
-    let dest = unique_path(into, &file_name_of(remote));
+    let parent = into.to_path_buf();
+    let name = file_name_of(remote);
+    let dest = disk(move || Ok(unique_path(&parent, &name))).await?;
     if !listing.dir {
         fetch(session, remote, &dest, progress).await?;
         return Ok(dest);
@@ -512,19 +559,38 @@ async fn fetch(session: &RemoteSession, remote: &str, dest: &Path, progress: &Pr
     let Reply::Ready { size } = reply else {
         bail!("resposta inesperada do outro computador: {reply:?}");
     };
-    let part = PartFile::next_to(dest);
-    let mut file = tokio::fs::File::create(&part.path)
-        .await
-        .with_context(|| format!("não foi possível gravar {}", dest.display()))?;
+    let path = dest.to_path_buf();
+    let (part, mut file) = disk(move || PartFile::create(&path)).await?;
     copy_exact(&mut recv, &mut file, size, Some(progress))
         .await
         .with_context(|| remote.to_string())?;
     file.sync_all().await?;
     drop(file);
-    part.commit(dest)
+    let path = dest.to_path_buf();
+    disk(move || part.commit(&path))
+        .await
         .with_context(|| format!("não foi possível gravar {}", dest.display()))?;
     progress.files.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// The receiver creates all ancestors of files and empty leaves.
+fn empty_dirs(listing: &Listing, target: &str) -> Vec<String> {
+    let parents: HashSet<&str> = listing
+        .dirs
+        .iter()
+        .chain(listing.files.iter().map(|f| &f.path))
+        .map(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+        .collect();
+    if parents.is_empty() {
+        return vec![target.to_string()];
+    }
+    listing
+        .dirs
+        .iter()
+        .filter(|dir| !parents.contains(dir.as_str()))
+        .map(|dir| remote_join(target, dir))
+        .collect()
 }
 
 /// Copies `locals` (files and folders here) into the folder `remote_dir` on the host, under the
@@ -532,7 +598,7 @@ async fn fetch(session: &RemoteSession, remote: &str, dest: &Path, progress: &Pr
 /// files were sent.
 pub async fn upload(session: &RemoteSession, locals: &[PathBuf], remote_dir: &str, progress: &Progress) -> Result<u64> {
     let access = session.access();
-    // (local file, remote path) for every file, and the remote folders to make first.
+    // (local file, remote path) for every file, and any empty folders.
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut all = Listing::default();
@@ -548,9 +614,8 @@ pub async fn upload(session: &RemoteSession, locals: &[PathBuf], remote_dir: &st
             .with_context(|| format!("não foi possível ler {}", local.display()))?;
         if meta.is_dir() {
             let root = local.clone();
-            let listing = tokio::task::spawn_blocking(move || walk(&root)).await??;
-            dirs.push(target.clone());
-            dirs.extend(listing.dirs.iter().map(|d| remote_join(&target, d)));
+            let listing = disk(move || walk(&root)).await?;
+            dirs.extend(empty_dirs(&listing, &target));
             for f in listing.files {
                 let from = f.path.split('/').fold(local.clone(), |p, name| p.join(name));
                 files.push((from, remote_join(&target, &f.path), f.size));
@@ -565,13 +630,18 @@ pub async fn upload(session: &RemoteSession, locals: &[PathBuf], remote_dir: &st
         }
     }
     progress.begin(&all);
-    for dir in dirs {
-        exchange(session, &Request::MakeDir { path: dir, access }).await?;
-    }
     let count = files.len() as u64;
-    futures_util::stream::iter(files.into_iter().map(Ok::<_, anyhow::Error>))
-        .try_for_each_concurrent(PARALLEL, |(from, to, size)| async move {
-            put(session, &from, &to, size, access, progress).await
+    let uploads = files.into_iter().map(|(from, to, size)| (to, Some((from, size))));
+    let jobs = uploads.chain(dirs.into_iter().map(|dir| (dir, None)));
+    futures_util::stream::iter(jobs.map(Ok::<_, anyhow::Error>))
+        .try_for_each_concurrent(PARALLEL, |(path, file)| async move {
+            if let Some((from, size)) = file {
+                return put(session, &from, &path, size, access, progress).await;
+            }
+            match exchange(session, &Request::MakeDir { path, access }).await?.2 {
+                Reply::Done => Ok(()),
+                other => bail!("resposta inesperada do outro computador: {other:?}"),
+            }
         })
         .await?;
     Ok(count)
@@ -666,6 +736,61 @@ mod tests {
             ]
         );
         assert_eq!(listing.bytes(), 8);
+    }
+
+    #[test]
+    fn only_empty_leaves_need_directory_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(empty_dirs(&walk(dir.path()).unwrap(), "root"), ["root"]);
+        std::fs::create_dir_all(dir.path().join("a/b/c")).unwrap();
+        std::fs::create_dir_all(dir.path().join("a/d")).unwrap();
+        std::fs::write(dir.path().join("a/b/c/file"), "data").unwrap();
+        assert_eq!(empty_dirs(&walk(dir.path()).unwrap(), "root"), ["root/a/d"]);
+    }
+
+    #[tokio::test]
+    async fn empty_leaf_requests_create_parents_only_when_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        for access in [Access::ReadOnly, Access::WorkspaceWrite] {
+            let request = Request::MakeDir {
+                path: "a/b/empty".into(),
+                access,
+            };
+            let mut reply = Vec::new();
+            let result = serve(request, &mut tokio::io::empty(), &mut reply, dir.path()).await;
+            let allowed = access == Access::WorkspaceWrite;
+            assert_eq!(result.is_ok(), allowed);
+            assert_eq!(dir.path().join("a/b/empty").is_dir(), allowed);
+            let response: Reply = read_message(&mut reply.as_slice()).await.unwrap();
+            assert_eq!(response == Reply::Done, allowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_disk_work_before_rename_keeps_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "old").unwrap();
+        let part = PartFile::next_to(&target);
+        std::fs::write(&part.path, "new").unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let path = target.clone();
+        let caller = std::thread::current().id();
+        let task = tokio::spawn(disk(move || {
+            assert_ne!(caller, std::thread::current().id());
+            started.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            done.send(part.commit(&path).is_err()).unwrap();
+            Ok(())
+        }));
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert!(result.await.unwrap());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "old");
     }
 
     #[test]

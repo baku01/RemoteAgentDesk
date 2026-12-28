@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::identity;
 use crate::net::{Node, PathKind, Progress};
 use crate::protocol::{read_frame, write_frame, Access, HostInfo, Message, Op, PROTOCOL_VERSION};
+use crate::pty::{PTY_CHUNK, PTY_WINDOW};
 use crate::tools::Outcome;
 
 /// Progress while connecting, for the UI.
@@ -32,9 +33,43 @@ pub enum ConnectStatus {
 /// What the host sends outside of request/response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
-    PtyOutput(Vec<u8>),
+    PtyOutput(TerminalBytes),
+    ScreenRevoked,
     PtyExit(Option<u32>),
     Closed(String),
+}
+
+/// Keeps the frame charged until the last consumer (including the UI queue) drops it.
+#[derive(Debug, Clone)]
+pub struct TerminalBytes(Arc<TerminalFrame>);
+
+#[derive(Debug)]
+struct TerminalFrame {
+    data: Vec<u8>,
+    credit: Option<mpsc::UnboundedSender<Message>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for TerminalFrame {
+    fn drop(&mut self) {
+        if let Some(out) = &self.credit {
+            let _ = out.send(Message::PtyConsumed);
+        }
+    }
+}
+
+impl std::ops::Deref for TerminalBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0.data
+    }
+}
+
+impl PartialEq for TerminalBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.data == other.0.data
+    }
 }
 
 /// Finds the host by ID, connects directly and waits until its user decides. Dropping the
@@ -62,18 +97,25 @@ pub async fn connect(
             target_id: target_id.to_string(),
             client_name: identity::machine_name(),
             client_os: identity::os_name(),
+            screen_revoked: true,
+            pty_credit: true,
         },
     )
     .await?;
 
-    let host = loop {
+    let (host, cancel, screen_revoked, pty_credit) = loop {
         match read_frame(&mut rd).await? {
             Some(Message::Pending) => on_status(ConnectStatus::WaitingForApproval { code: code.clone() }),
-            Some(Message::Accepted { host }) => {
+            Some(Message::Accepted {
+                host,
+                cancel,
+                screen_revoked,
+                pty_credit,
+            }) => {
                 identity::known_hosts::remember(target_id, &connected.host_key);
                 identity::known_addresses::remember(target_id, &connected.addresses);
                 identity::recent_hosts::remember(&host.id, &host.name, &host.os);
-                break host;
+                break (host, cancel, screen_revoked, pty_credit);
             }
             Some(Message::Rejected { reason }) => bail!("conexão recusada: {reason}"),
             Some(other) => bail!("resposta inesperada do host: {other:?}"),
@@ -84,15 +126,20 @@ pub async fn connect(
     let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
-    tokio::spawn(async move {
+    let writer_conn = connected.conn.clone();
+    let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if write_frame(&mut wr, &msg).await.is_err() {
+                writer_conn.close(0u32.into(), b"write failed");
                 break;
             }
         }
     });
     let reader_pending = pending.clone();
+    let reader_conn = connected.conn.clone();
+    let credit = pty_credit.then(|| out_tx.clone());
     tokio::spawn(async move {
+        let budget = Arc::new(Semaphore::new(PTY_WINDOW / PTY_CHUNK));
         let reason = loop {
             match read_frame(&mut rd).await {
                 Ok(Some(Message::Response { id, ok, output, image })) => {
@@ -101,7 +148,23 @@ pub async fn connect(
                     }
                 }
                 Ok(Some(Message::PtyOutput { data })) => {
-                    let _ = events_tx.send(SessionEvent::PtyOutput(data));
+                    if data.len() > PTY_CHUNK {
+                        break "bloco de terminal grande demais".into();
+                    }
+                    // Only legacy hosts can exhaust the local window before a credit returns.
+                    let permit = tokio::select! {
+                        permit = budget.clone().acquire_owned() => permit.expect("budget stays open"),
+                        _ = reader_conn.closed() => break "conexão encerrada".into(),
+                    };
+                    let frame = TerminalFrame {
+                        data,
+                        credit: credit.clone(),
+                        _permit: permit,
+                    };
+                    let _ = events_tx.send(SessionEvent::PtyOutput(TerminalBytes(Arc::new(frame))));
+                }
+                Ok(Some(Message::ScreenRevoked)) if screen_revoked => {
+                    let _ = events_tx.send(SessionEvent::ScreenRevoked);
                 }
                 Ok(Some(Message::PtyExit { code })) => {
                     let _ = events_tx.send(SessionEvent::PtyExit(code));
@@ -115,6 +178,8 @@ pub async fn connect(
         // Calls still waiting fail instead of hanging (their senders drop here), and later
         // calls fail at once.
         reader_pending.lock().unwrap().take();
+        writer.abort();
+        reader_conn.close(0u32.into(), b"bye");
         let _ = events_tx.send(SessionEvent::Closed(reason));
     });
 
@@ -122,6 +187,7 @@ pub async fn connect(
         inner: Arc::new(Inner {
             out: out_tx,
             pending,
+            cancel,
             next_id: AtomicU64::new(1),
             path: connected.path,
             code,
@@ -136,9 +202,25 @@ pub async fn connect(
 /// Calls waiting for their response; `None` once the connection is closed.
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Outcome>>>>>;
 
+struct PendingCall<'a> {
+    pending: &'a Pending,
+    cancel: Option<&'a mpsc::UnboundedSender<Message>>,
+    id: u64,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        let removed = self.pending.lock().unwrap().as_mut().and_then(|p| p.remove(&self.id));
+        if let (Some(_), Some(out)) = (removed, self.cancel) {
+            let _ = out.send(Message::Cancel { id: self.id });
+        }
+    }
+}
+
 struct Inner {
     out: mpsc::UnboundedSender<Message>,
     pending: Pending,
+    cancel: bool,
     next_id: AtomicU64,
     path: PathKind,
     code: String,
@@ -162,6 +244,12 @@ pub struct RemoteSession {
 }
 
 impl RemoteSession {
+    /// Ends the connection for all clones, including any running transfers.
+    pub fn close(&self) {
+        self.inner.pending.lock().unwrap().take();
+        self.inner.conn.close(0u32.into(), b"bye");
+    }
+
     /// How the session's packets travel (LAN, IPv6, IPv4...).
     pub fn path(&self) -> PathKind {
         self.inner.path
@@ -188,6 +276,11 @@ impl RemoteSession {
         match self.inner.pending.lock().unwrap().as_mut() {
             Some(pending) => pending.insert(id, tx),
             None => bail!("a sessão foi encerrada"),
+        };
+        let _call = PendingCall {
+            pending: &self.inner.pending,
+            cancel: self.inner.cancel.then_some(&self.inner.out),
+            id,
         };
         if self
             .inner
@@ -222,5 +315,49 @@ impl RemoteSession {
 
     pub fn pty_resize(&self, cols: u16, rows: u16) {
         let _ = self.inner.out.send(Message::PtyResize { cols, rows });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unanswered_calls_to_capable_hosts_send_cancel() {
+        for (supports, answered) in [(true, false), (false, false), (true, true)] {
+            let (out, mut messages) = mpsc::unbounded_channel();
+            let (tx, _rx) = oneshot::channel();
+            let pending: Pending = Arc::new(Mutex::new(Some(HashMap::from([(5, tx)]))));
+            let call = PendingCall {
+                pending: &pending,
+                cancel: supports.then_some(&out),
+                id: 5,
+            };
+            if answered {
+                pending.lock().unwrap().as_mut().unwrap().remove(&5);
+            }
+            drop(call);
+            assert!(pending.lock().unwrap().as_ref().unwrap().is_empty());
+            let expected = (supports && !answered).then_some(Message::Cancel { id: 5 });
+            assert_eq!(messages.try_recv().ok(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_credit_waits_for_the_last_consumer() {
+        let (out, mut messages) = mpsc::unbounded_channel();
+        let budget = Arc::new(Semaphore::new(1));
+        let bytes = TerminalBytes(Arc::new(TerminalFrame {
+            data: vec![1; PTY_CHUNK],
+            credit: Some(out),
+            _permit: budget.clone().acquire_owned().await.unwrap(),
+        }));
+        let queued = bytes.clone();
+        drop(bytes);
+        assert!(messages.try_recv().is_err());
+        assert_eq!(budget.available_permits(), 0);
+        drop(queued);
+        assert_eq!(budget.available_permits(), 1);
+        assert_eq!(messages.try_recv().unwrap(), Message::PtyConsumed);
     }
 }
