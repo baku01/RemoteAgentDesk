@@ -9,6 +9,7 @@ use gpui::{
     actions, div, prelude::*, px, Animation, AnimationExt as _, App, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
+use rcd_core::agent::codex::Account;
 use rcd_core::agent::models::{self, ModelInfo};
 use rcd_core::agent::secrets::{OpenAiKey, SystemVault, Vault, VaultError};
 use rcd_core::agent::{self, AgentConfig, AgentEvent, Backend, ClaudeSettings, Target, Usage};
@@ -23,6 +24,7 @@ use rcd_core::protocol::{Access, HostInfo, Image, Op, DEFAULT_PORT, DISCOVERY_PO
 use rcd_core::tools::{Outcome, Reply};
 use tokio::sync::mpsc;
 
+use crate::codex::{sentence, CodexLogin};
 use crate::editor::{EditorCloseFind, EditorCloseTab, EditorFind, FindState, Tab};
 use crate::icons::{icon, Icon};
 use crate::menus::{ToggleEditor, ToggleFiles};
@@ -207,8 +209,8 @@ enum AgentCommand {
         text: String,
         /// Attached to the prompt, ready for the API (see `rcd_core::images`).
         images: Vec<Image>,
-        /// The service it goes to, and no other.
-        config: AgentConfig,
+        /// The service it goes to, and no other. Boxed: it makes this the largest variant.
+        config: Box<AgentConfig>,
     },
     Cancel,
     Reset,
@@ -232,6 +234,8 @@ enum Update {
     /// The conversation with this title was saved after a turn, or could not be. Boxed: the
     /// largest variant.
     Saved(Generation, String, Box<Result<SessionMeta, String>>),
+    /// The prompt was not sent, so the conversation is still with this service, if with any.
+    Unsent(Generation, Option<Backend>),
 }
 
 pub struct Workspace {
@@ -266,8 +270,15 @@ pub struct Workspace {
     pub vault_busy: bool,
     /// Whether that service answered the last check; `None` while checking.
     pub service_online: Option<bool>,
-    /// The Claude Code CLI's version, when the last check found it.
+    /// The CLI's version, when the last check found it.
     pub service_version: Option<String>,
+    /// The ChatGPT account the Codex CLI is signed in with, when the last check found one.
+    pub service_account: Option<Account>,
+    /// Why the last check says the service cannot be used.
+    pub service_error: Option<anyhow::Error>,
+    pub codex_login: CodexLogin,
+    /// Ignores a sign-in that ends after it was given up.
+    pub(crate) login_attempt: Generation,
     /// Ignores a check that finishes after the settings changed.
     service_check: u64,
     pub api_key_field: Entity<TextField>,
@@ -430,6 +441,10 @@ impl Workspace {
             vault_busy: false,
             service_online: None,
             service_version: None,
+            service_account: None,
+            service_error: None,
+            codex_login: CodexLogin::Idle,
+            login_attempt: Generation::default(),
             service_check: 0,
             api_key_field,
             editing_api_key: false,
@@ -578,6 +593,13 @@ impl Workspace {
                 }
             }
             Update::Saved(id, title, result) => self.on_saved(&title, *result, current(id), cx),
+            Update::Unsent(id, service) if current(id) => {
+                if let Some(remote) = self.remote_mut() {
+                    remote.service = service;
+                }
+                // Something changed since the last check, such as the login.
+                self.check_service(cx);
+            }
             _ => return,
         }
         cx.notify();
@@ -653,13 +675,20 @@ impl Workspace {
         models::effort(backend, &self.chosen_model(), self.chosen_effort.as_deref())
     }
 
-    /// Looks for the Claude Code CLI (and asks its version), or checks the API key against the
-    /// API (free), and refreshes the list of models.
+    /// Looks for the CLI (and asks its version and, of Codex, its account), or checks the API key
+    /// against the API (free), and refreshes the list of models.
     pub fn check_service(&mut self, cx: &mut Context<Self>) {
         self.service_online = None;
+        self.service_account = None;
+        self.service_error = None;
         self.service_check += 1;
         let seq = self.service_check;
-        let config = self.agent_config();
+        let mut config = self.agent_config();
+        let codex = config.backend == Backend::CodexCli;
+        if codex && config.blocked().is_none() {
+            // Searched for again: it may have been installed or updated since.
+            config.target = Target::Codex(None);
+        }
         let openai = config.backend == Backend::OpenAi;
         let placeholder = if openai { "sk-…" } else { "sk-ant-…" };
         self.api_key_field.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
@@ -669,26 +698,45 @@ impl Workspace {
             return;
         }
         let check = self.rt.spawn(async move { agent::check(&config).await });
-        let config = self.agent_config();
-        let listing = self.rt.spawn(async move { models::list(&config).await });
+        // Codex tells its models in the check, from the same process.
+        if !codex {
+            let config = self.agent_config();
+            let listing = self.rt.spawn(async move { models::list(&config).await });
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let Ok(listed) = listing.await else { return };
+                let _ = this.update(cx, |this, cx| {
+                    if this.service_check == seq {
+                        this.set_models(listed);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Ok(listed) = listing.await else { return };
+            let found = check.await.unwrap_or_else(|e| Err(e.into()));
             let _ = this.update(cx, |this, cx| {
-                if this.service_check == seq {
-                    this.set_models(listed);
-                    cx.notify();
+                if this.service_check != seq {
+                    return;
                 }
-            });
-        })
-        .detach();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let found = check.await.ok().flatten();
-            let _ = this.update(cx, |this, cx| {
-                if this.service_check == seq {
-                    this.service_online = Some(found.is_some());
-                    this.service_version = found.filter(|v| !v.is_empty());
-                    cx.notify();
+                this.service_online = Some(found.is_ok());
+                match found {
+                    Ok(ready) => {
+                        this.service_version = ready.version;
+                        this.service_account = ready.account;
+                        if codex {
+                            this.set_models(Ok(ready.models));
+                        }
+                    }
+                    Err(e) => {
+                        this.service_version = None;
+                        if codex {
+                            this.models_error = Some(sentence(&format!("{e:#}")).into());
+                        }
+                        this.service_error = Some(e);
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -703,6 +751,7 @@ impl Workspace {
         let before = self.agent_config().backend;
         self.claude.backend = backend;
         self.editing_api_key = false;
+        self.cancel_codex_login(cx);
         // One typed for the other service.
         self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
         let config = self.agent_config();
@@ -1534,7 +1583,16 @@ impl Workspace {
             self.show_toast(problem, theme::RED, cx);
             return;
         }
-        let author = crate::thread::author_label(Some(config.backend), &self.model_name());
+        if let Some(refusal) = self.codex_refusal().filter(|_| config.backend == Backend::CodexCli) {
+            // The same here. In case it was solved outside the app, it is checked again.
+            let problem = sentence(&refusal.to_string());
+            self.show_toast(problem, theme::RED, cx);
+            self.check_service(cx);
+            return;
+        }
+        // The Codex CLI may not have told its models yet.
+        let model = if self.model.is_empty() { "".into() } else { self.model_name() };
+        let author = crate::thread::author_label(Some(config.backend), &model);
         let conversation = self.conversation;
         let attachments = std::mem::take(&mut self.attachments);
         let Some(remote) = self.remote_mut() else { return };
@@ -1552,7 +1610,7 @@ impl Workspace {
             conversation,
             text: text.clone(),
             images: attachments.into_iter().map(|a| a.image).collect(),
-            config,
+            config: Box::new(config),
         });
         if text.is_empty() {
             self.composer.update(cx, |f, _| f.focus(window));
@@ -2005,7 +2063,7 @@ async fn agent_loop(
                 images,
                 config,
             } => {
-                let started = match chat.prepare(config, &text, images.len()) {
+                let started = match chat.prepare(*config, &text, images.len()) {
                     Ok(notice) => {
                         let spent = chat.meta().map(|meta| meta.usage).unwrap_or_default();
                         Update::Started(conversation, spent, notice)
@@ -2058,10 +2116,14 @@ async fn agent_loop(
                     Err(e) => Err(e),
                 };
                 drop(saving);
-                if let Some(saved) = saved.map_err(|e| format!("{e:#}")).transpose() {
-                    let title = chat.meta().map(|meta| meta.title.clone()).unwrap_or_default();
-                    let _ = updates.send(Update::Saved(conversation, title, Box::new(saved)));
-                }
+                let saved = saved.map_err(|e| format!("{e:#}")).transpose();
+                let _ = updates.send(match saved {
+                    Some(saved) => {
+                        let title = chat.meta().map(|meta| meta.title.clone()).unwrap_or_default();
+                        Update::Saved(conversation, title, Box::new(saved))
+                    }
+                    None => Update::Unsent(conversation, chat.backend()),
+                });
                 if reset_after {
                     chat.clear();
                 }

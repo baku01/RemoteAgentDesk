@@ -22,15 +22,15 @@ Você conversa com o Claude ou com um modelo da OpenAI na sua máquina, e a IA l
 ## Visão geral
 
 O RemoteAgentDesk liga dois computadores pelo ID, como o AnyDesk, mas não transmite vídeo. Quem
-controla conversa com o **Claude, rodando na própria máquina**, e cada ferramenta que ele usa
+controla conversa com uma **IA a partir da própria máquina**, e cada ferramenta que ela usa
 (ler, editar, buscar, rodar comandos, mexer em planilhas e documentos e usar a tela)
 **executa no computador remoto**. A pessoa do outro lado só clica em **Aceitar**, acompanha tudo ao
 vivo e pode encerrar quando quiser.
 
 - **Conexão por ID de 9 dígitos**, direta e criptografada (QUIC), sem servidor intermediário.
-- **Claude Code CLI** com a sua conta do Claude, ou a **API da Anthropic** ou a **API da OpenAI** com a
-  sua chave.
-- **Interface nativa em Rust** ([GPUI](https://gpui.rs)): thread do Claude, editor com os arquivos
+- **Claude Code CLI** com a sua conta do Claude, **Codex CLI** com a sua conta ChatGPT (experimental),
+  ou a **API da Anthropic** ou a **API da OpenAI** com a sua chave.
+- **Interface nativa em Rust** ([GPUI](https://gpui.rs)): thread da conversa, editor com os arquivos
   remotos, árvore de arquivos e terminal remoto interativo.
 - **Aceite em um clique**, que já inclui arquivos, comandos e tela, e registro de atividade ao vivo.
   **Modos de acesso** mais restritos ficam à escolha de quem controla.
@@ -77,11 +77,20 @@ O app do macOS é assinado com um certificado próprio do projeto
   `RCD_CLAUDE_PATH`.
 - **Uma chave da API da Anthropic** ([console.anthropic.com](https://console.anthropic.com)),
   cobrada por token.
+- **Codex CLI** 0.180.0 ou mais novo, com uma conta ChatGPT (experimental):
+
+  ```sh
+  npm install -g @openai/codex    # ou veja developers.openai.com/codex/cli
+  ```
+
+  Não precisa entrar na conta pelo terminal: escolha **Codex CLI** no app e clique em **Entrar com o
+  ChatGPT**. O app procura o `codex` no `PATH` do seu shell de login e nos locais dos instaladores. Num
+  lugar incomum, informe o caminho em `RCD_CODEX_PATH`.
 - **Uma chave da API da OpenAI** ([platform.openai.com/api-keys](https://platform.openai.com/api-keys)),
   cobrada por token na conta da chave. A assinatura do ChatGPT não cobre esse uso.
 
-**No computador remoto:** só o RemoteAgentDesk aberto. Ele não precisa de Claude, Office ou
-Python.
+**No computador remoto:** só o RemoteAgentDesk aberto. Ele não precisa de IA instalada, conta,
+Office ou Python.
 
 **Permissões do sistema**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com
 instruções ou um botão para solicitar a permissão. Nenhuma é exigida para aceitar uma conexão.
@@ -89,7 +98,7 @@ instruções ou um botão para solicitar a permissão. Nenhuma é exigida para a
 - **macOS:** Rede Local e as pastas Mesa, Documentos e Transferências. Para o controle da tela,
   também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
   app depois de ativar). O macOS não deixa dispensá-las: sem elas a sessão começa e o resto funciona,
-  e quem controla vê na conversa qual permissão falta quando o Claude tenta usar a tela.
+  e quem controla vê na conversa qual permissão falta quando a IA tenta usar a tela.
 - **Windows:** a regra de entrada no firewall pede confirmação de administrador e libera UDP para
   o app em todas as redes, inclusive públicas. Se regras locais bloquearem toda a
   entrada de UDP do app, o mesmo pedido remove só essas regras. Bloqueios restritos (por endereço,
@@ -101,16 +110,16 @@ instruções ou um botão para solicitar a permissão. Nenhuma é exigida para a
 1. **No computador remoto**, abra o app e informe o **ID de 9 dígitos** da tela inicial a quem vai
    acessar.
 2. **No seu computador**, escolha o serviço de IA na tela inicial: **Claude Code CLI**, **API da
-   Anthropic** ou **API da OpenAI**. O cartão deve mostrar "Claude Code *x.y.z* pronto" ou, com uma
-   API, "chave aceita".
+   Anthropic**, **Codex CLI** ou **API da OpenAI**. O cartão deve mostrar "Claude Code *x.y.z* pronto",
+   "Codex CLI *x.y.z* pronto" ou, com uma API, "chave aceita".
 3. Digite o ID em **Conectar a outro computador** e clique em **Conectar**.
 4. **No remoto**, a pessoa clica em **Aceitar**. Não há mais nada a marcar, conferir ou confirmar: o
    aceite vale para arquivos, comandos, tela, mouse e teclado, até a sessão ser encerrada.
-5. **Converse com o Claude.** Peça, por exemplo, "liste os arquivos grandes da pasta Downloads" ou
+5. **Converse com a IA.** Peça, por exemplo, "liste os arquivos grandes da pasta Downloads" ou
    "corrija a fórmula da coluna C de vendas.xlsx". Cada ferramenta aparece na thread com o
    resultado, e o host vê tudo no registro de atividade.
 6. Escolha **modelo** e **esforço** na barra abaixo do campo de mensagem. O **modo de acesso** começa
-   em **Acesso total**; mude só se quiser limitar o Claude. A escolha vale até você mudar de novo ou
+   em **Acesso total**; mude só se quiser limitar a IA. A escolha vale até você mudar de novo ou
    fechar o app. O remoto pode **Encerrar** a sessão a qualquer momento.
 
 **Parar** interrompe o turno e, com os dois lados atualizados, pede ao host que interrompa também
@@ -122,6 +131,7 @@ a operação em andamento. Mudanças já feitas permanecem e processos externos 
 flowchart TB
     subgraph Sua["Seu computador (controlador)"]
         APP["RemoteAgentDesk"] <-->|"stream-json (stdin/stdout)<br>ferramentas via MCP"| CLI["Claude Code CLI<br>(claude -p)"]
+        APP <-.->|"ou JSON-RPC (stdin/stdout)"| CODEX["Codex CLI<br>(codex app-server)"]
         APP -.->|"ou HTTPS"| API["API da Anthropic<br>ou API da OpenAI"]
     end
     subgraph Remota["Computador remoto (host)"]
@@ -148,13 +158,13 @@ flowchart TB
    inicial é **Recusar**. Para que ninguém aceite sem querer, digitar devolve o foco a **Recusar**, e
    Tab, Enter e espaço só valem 1 segundo depois da última tecla digitada. Um **código** aparece igual
    nas duas telas, para quem quiser comparar.
-4. **O Claude trabalha.** Ele roda no controlador, e cada ferramenta que chama (`read`, `write`,
+4. **A IA trabalha.** A conversa roda no controlador, e cada ferramenta que a IA chama (`read`, `write`,
    `edit`, `bash`, `list`, `grep`, `glob`, as de Office e as de tela) executa no host. O host vê
    tudo ao vivo e pode **encerrar a sessão** a qualquer momento.
 
 ### Onde a IA roda
 
-Você escolhe entre três serviços, na tela inicial ou no menu abaixo do campo de mensagem. A escolha
+Você escolhe entre quatro serviços, na tela inicial ou no menu abaixo do campo de mensagem. A escolha
 vale a partir da próxima mensagem. Cada mensagem vai só para o serviço escolhido: se ele não estiver
 disponível, o app mostra o motivo e não envia nada a outro.
 
@@ -193,6 +203,23 @@ seu usuário. Para gastar menos, o app:
   o cache se refazer uma vez por lote e não a cada captura;
 - em falhas transitórias (429, 500, 502, 503, 504 ou 529), tenta de novo até 3 vezes.
 
+**Codex CLI** (experimental) usa o `codex` instalado no seu computador, com a sua conta ChatGPT. O uso
+conta nos limites do plano da conta, não numa chave de API.
+
+- **Login próprio do app:** **Entrar com o ChatGPT** abre a página da OpenAI no navegador, e o app espera
+  você terminar ou cancelar. O login fica com o Codex, em `codex/` na pasta de configuração do app, separado
+  do seu `~/.codex`, que o app não lê nem altera. **Trocar de conta** repete o login. Quem recebe a conexão
+  não faz nada.
+- **Processo:** o app inicia `codex app-server`. Ele não recebe do ambiente chaves de API nem configurações
+  de outros serviços, só o que qualquer programa precisa e as variáveis de proxy e certificado.
+- **Ferramentas:** a IA só vê as do RemoteAgentDesk, que executam no host. O app exige que o Codex confirme
+  esse isolamento antes de enviar qualquer mensagem; sem a confirmação, nada é enviado. Se ele tentar agir no
+  seu computador, o pedido é recusado e o turno termina.
+- **Modelos e esforço:** a lista é a da sua conta e começa pelo modelo que o Codex recomenda, com o esforço
+  padrão dele.
+- **Sessão:** o Codex não guarda a conversa. Ao retomar, ou depois de **Parar**, ele recebe o texto
+  mais recente da conversa salva, sem as imagens.
+
 **API da OpenAI** faz chamadas diretas à Responses API, em `api.openai.com`.
 
 - **Cobrança:** por token, na conta da chave, separada da assinatura do ChatGPT. O app mostra os
@@ -208,19 +235,19 @@ seu usuário. Para gastar menos, o app:
   esforço começa em **padrão do modelo**, e alguns modelos aceitam `none`, sem raciocínio.
 - **Falhas:** quando a API pede para esperar ou está sobrecarregada, o app tenta de novo até 2 vezes.
 
-Nos três serviços:
+Nos quatro serviços:
 
 - cada turno termina com uma linha de consumo: tokens de entrada (com a parte lida do cache), de
   saída e o total da conversa;
 - cada resposta mostra quem respondeu, com o modelo;
-- com o Claude, o esforço padrão é `medium`. Com `high` ou mais, a IA pensa mais a cada pedido, e o
-  raciocínio conta como saída.
+- com o Claude, o esforço padrão é `medium`; com a OpenAI, é o do modelo. Com `high` ou mais, a IA
+  pensa mais a cada pedido, e o raciocínio conta como saída.
 
 ## Recursos em detalhe
 
 ### Modos de acesso
 
-Quem controla escolhe, no menu ao lado do campo de mensagem, o que o Claude pode fazer, como nos
+Quem controla escolhe, no menu ao lado do campo de mensagem, o que a IA pode fazer, como nos
 *harnesses* (Codex, opencode). O modo vai em cada pedido e **o host aplica**, porque só ele
 resolve caminhos no próprio disco. Vale a partir da próxima ferramenta, mesmo no meio de um turno.
 O app abre em **Acesso total**; os outros modos são uma escolha voluntária de quem controla. A escolha
@@ -235,8 +262,8 @@ selo na barra de título.
 
 O *sandbox* do macOS é o Seatbelt (`sandbox-exec`), o mesmo que o Codex usa. O perfil do shell do
 usuário roda uma vez fora dele só para ler o `PATH`. Em "Somente leitura" as ações na tela
-(`screen_act`) também são recusadas. O terminal interativo e o editor são da pessoa, não do
-Claude, e não passam pelo modo.
+(`screen_act`) também são recusadas. O terminal interativo e o editor são da pessoa, não da
+IA, e não passam pelo modo.
 
 ### Busca e documentos do Office
 
@@ -252,14 +279,14 @@ Claude, e não passam pelo modo.
 - `docx_write`: cria um documento, acrescenta parágrafos (nos estilos de título do próprio
   documento, inclusive os em português) ou troca um texto dentro de um parágrafo. Só o
   `word/document.xml` muda: tabelas, imagens e o resto do arquivo são copiados como estão.
-- `todo`: uma lista de tarefas que o Claude mantém em trabalhos longos e que aparece na conversa.
+- `todo`: uma lista de tarefas que a IA mantém em trabalhos longos e que aparece na conversa.
 
 Nada disso precisa de Office ou Python no host. Gravações vão para um arquivo ao lado e são
 renomeadas por cima, então uma falha nunca deixa meio arquivo.
 
 ### Imagens
 
-O Claude vê imagens de duas formas, as duas tratadas em Rust (`rcd_core::images`), sem outro
+A IA vê imagens de duas formas, as duas tratadas em Rust (`rcd_core::images`), sem outro
 programa:
 
 - **`read` de uma imagem** no host (PNG, JPEG, GIF, WebP, BMP ou TIFF, reconhecida pelo conteúdo e
@@ -274,8 +301,8 @@ está, byte a byte. Maior que isso, é reduzida para caber (com a orientação E
 recodificada: JPEG continua JPEG, o resto vira PNG; ainda pesada, vira JPEG com qualidade 80, 60, 40
 e 20, e por fim com 1000 px de largura. Depois, o que passar de 512 KB ganha a melhor qualidade JPEG
 que caiba em 512 KB, achada em 5 passos. Os tokens de uma imagem dependem só dos pixels (cerca de
-`⌈largura/28⌉ × ⌈altura/28⌉`), então isso reduz o envio sem mudar o custo. Quando o tamanho muda, o
-Claude recebe a nota `[Image: original WxH, displayed at wxh. Multiply coordinates by N…]` para
+`⌈largura/28⌉ × ⌈altura/28⌉`), então isso reduz o envio sem mudar o custo. Quando o tamanho muda, a
+IA recebe a nota `[Image: original WxH, displayed at wxh. Multiply coordinates by N…]` para
 converter coordenadas.
 
 ### Baixar e enviar arquivos
@@ -286,11 +313,11 @@ As pastas mostram também um botão para **enviar** arquivos para elas. Também 
 arquivos e pastas do Finder ou do Explorer para uma pasta da árvore (soltos fora de uma pasta, vão
 para a pasta da sessão), ou usar o botão de envio no topo da árvore.
 
-Cada arquivo viaja num stream QUIC próprio, com os bytes como estão: o Claude e o terminal não
+Cada arquivo viaja num stream QUIC próprio, com os bytes como estão: a IA e o terminal não
 esperam atrás de um arquivo grande, e até 4 arquivos de uma pasta vão ao mesmo tempo. Os dois lados
 gravam num arquivo oculto ao lado e só o renomeiam no fim, então um envio cancelado ou interrompido
-não deixa meio arquivo com o nome certo. Envios obedecem ao modo de acesso, como as gravações do
-Claude; o host vê cada arquivo no registro de atividade, e encerrar a sessão interrompe tudo. O
+não deixa meio arquivo com o nome certo. Envios obedecem ao modo de acesso, como as gravações da
+IA; o host vê cada arquivo no registro de atividade, e encerrar a sessão interrompe tudo. O
 progresso aparece embaixo da árvore, com botão de cancelar; um download concluído abre a pasta ao
 clicar.
 
@@ -305,14 +332,15 @@ conversa nova e mantém a antiga.
 
 Na tela inicial, **Conversas salvas** lista as mais recentes. Clicar abre a conversa para leitura,
 sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, a IA continua de onde
-parou, com o histórico salvo. Se o serviço escolhido for outro, ela continua em uma cópia. O CLI
-retoma a mesma sessão quando disponível. Sem ela, recebe o contexto recente em texto, sem as imagens.
+parou, com o histórico salvo. Se o serviço escolhido for outro, ela continua em uma cópia. O Claude
+Code CLI retoma a mesma sessão quando disponível. Sem ela, e sempre no Codex CLI, a IA recebe o contexto
+recente em texto, sem as imagens.
 Se a pasta de trabalho do computador remoto mudou, a próxima mensagem começa uma conversa nova. O
 ícone de lixeira apaga a conversa.
 
 ### Controle da tela
 
-O aceite já inclui a tela. O Claude recebe três ferramentas a mais, para programas sem linha de
+O aceite já inclui a tela. A IA recebe três ferramentas a mais, para programas sem linha de
 comando (instaladores, Office, ajustes):
 
 - `screen_state`: lista as janelas abertas e os elementos numerados da janela em foco (botões, campos,
@@ -333,7 +361,7 @@ e o botão **"Retirar controle da tela"**, que desliga o recurso na hora (inclus
 sequência de ações) sem encerrar a sessão. O pedido de administrador do Windows (UAC) e a tela
 bloqueada não podem ser controlados: quem está no host precisa clicar.
 
-Com os dois lados atualizados, a janela do controlador reflete a retirada da tela e o Claude
+Com os dois lados atualizados, a janela do controlador reflete a retirada da tela e a IA
 deixa de receber essas ferramentas no turno seguinte.
 
 A leitura das janelas segue o [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) e o
@@ -358,7 +386,7 @@ conectar de novo.
 chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o mesmo ID é recusada.
 Quem controla pode ainda comparar o código mostrado nas duas telas, por exemplo por telefone.
 
-**O que o aceite permite:** quem recebe dá a quem pediu, e ao Claude, acesso a arquivos, comandos, tela,
+**O que o aceite permite:** quem recebe dá a quem pediu, e à IA, acesso a arquivos, comandos, tela,
 mouse e teclado, com as permissões do próprio usuário. O nome no pedido é informado por quem pede (o
 app só o limpa e encurta) e não prova identidade, então aceite só pedidos que você está esperando.
 Durante a sessão, o aviso de acesso ativo, o registro de atividade e os botões **Retirar controle da
@@ -388,16 +416,17 @@ prevalecem sobre a interface.
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `RCD_BACKEND` | o escolhido no app | `cli`, `anthropic` ou `openai`. Com outro valor, nada é enviado e o app mostra o motivo |
+| `RCD_BACKEND` | o escolhido no app | `cli`, `anthropic`, `codex` ou `openai`. Com outro valor, nada é enviado e o app mostra o motivo |
 | `RCD_CLAUDE_PATH` | procurado no `PATH` | Caminho do executável `claude` |
+| `RCD_CODEX_PATH` | procurado no `PATH` | Caminho do executável `codex` |
 | `ANTHROPIC_API_KEY` | nenhum | Chave da API da Anthropic, quando nenhuma foi salva no app |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API da Anthropic. O da OpenAI é fixo |
 | `OPENAI_API_KEY` | nenhum | Chave da API da OpenAI, quando nenhuma foi salva no app |
-| `RCD_MODEL` | `claude-opus-5-5`; na OpenAI, `gpt-6.2-sol` | ID do modelo inicial, que precisa ser do serviço em uso. A lista no app vem do próprio serviço |
-| `RCD_EFFORT` | `medium`; na OpenAI, o padrão do modelo | Esforço inicial: `low`, `medium`, `high`, `xhigh` ou `max`. Alguns modelos da OpenAI aceitam `none` |
+| `RCD_MODEL` | `claude-opus-5-5`; na API da OpenAI, `gpt-6.2-sol`; no Codex, o que ele recomenda | ID do modelo inicial, que precisa ser do serviço em uso. A lista no app vem do próprio serviço |
+| `RCD_EFFORT` | `medium`; na OpenAI e no Codex, o padrão do modelo | Esforço inicial: `low`, `medium`, `high`, `xhigh` ou `max`. Alguns modelos da OpenAI aceitam `none` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
-| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), o serviço de IA escolhido e a chave da Anthropic (`claude.json`), as conversas salvas (`sessions/`) e a pasta de trabalho do CLI (`claude-code/`) |
+| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), o serviço de IA escolhido e a chave da Anthropic (`claude.json`), as conversas salvas (`sessions/`) e as pastas dos CLIs (`claude-code/` e `codex/`, esta com o login do Codex) |
 | `RCD_NO_UPDATE` | — | Desliga a atualização automática |
 
 ## Desenvolvimento
@@ -410,12 +439,13 @@ cargo run -p rcd-app                            # o app
 
 | Crate | Conteúdo |
 |---|---|
-| `crates/rcd-core` | Tudo o que não é janela, testado sem GPUI. Inclui protocolo, ID e rede (`net`: STUN, DHT, hole punching, mapeamento de porta, QUIC). Também descoberta na rede local, host (aceite, ferramentas, PTY) e controlador. E ainda o agente (`agent`: API da Anthropic; `agent/cli`: Claude Code CLI; `agent/openai`: API da OpenAI), a conversa e a troca de serviço (`chat`), o histórico (`history`), permissões e atualizador. |
+| `crates/rcd-core` | Tudo o que não é janela, testado sem GPUI. Inclui protocolo, ID e rede (`net`: STUN, DHT, hole punching, mapeamento de porta, QUIC). Também descoberta na rede local, host (aceite, ferramentas, PTY) e controlador. E ainda o agente (`agent`: API da Anthropic; `agent/cli`: Claude Code CLI; `agent/codex`: Codex CLI; `agent/openai`: API da OpenAI), a conversa e a troca de serviço (`chat`), o histórico (`history`), permissões e atualizador. |
 | `crates/rcd-app` | A interface em GPUI: thread, editor, árvore, terminal, transferências e diálogo de aceite. |
 
 Os testes de ponta a ponta (`crates/rcd-core/tests/e2e.rs`) sobem host e controlador reais na
 mesma máquina. Eles também exercitam o agente contra uma Messages API falsa e contra um `claude`
-falso que fala o `stream-json` do CLI.
+falso que fala o `stream-json` do CLI. Os do Codex (`codex_*.rs`) usam um `codex` falso, sem rede e sem
+conta.
 
 No macOS, o build usa a feature `runtime_shaders` do GPUI e precisa só das Command Line Tools. No
 Windows, precisa do Windows SDK (o `fxc.exe`). Se o GPUI não o encontrar, defina `GPUI_FXC_PATH`.

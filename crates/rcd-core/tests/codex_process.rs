@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use rcd_core::agent::codex::{located, Codex, Refusal};
+use rcd_core::agent::{self, AgentConfig, Backend};
 use serde_json::{json, Value};
 
 #[path = "fixtures/codex/fake.rs"]
@@ -65,6 +66,7 @@ fn it_gets_only_what_it_needs_from_the_environment() {
             .env(DRIVER, "1")
             .env(PROGRAM, program)
             .env("RCD_CONFIG_DIR", dir.path())
+            .env("RCD_BACKEND", "codex")
             .env("PATH", &path)
             .envs(network())
             .env("SHELL", "/bin/sh");
@@ -91,12 +93,20 @@ async fn driver() {
         return;
     }
     let program = PathBuf::from(std::env::var_os(PROGRAM).unwrap());
+    let config = AgentConfig::from_env();
+    assert_eq!((config.backend, config.problem()), (Backend::CodexCli, None));
     if !program.exists() {
         assert_eq!(refusal(Codex::find().await), Refusal::NotInstalled);
+        assert_eq!(refusal(agent::check(&config).await), Refusal::NotInstalled);
+        assert_eq!(refusal(agent::models::list(&config).await), Refusal::NotInstalled);
         return;
     }
     let found = Codex::find().await.unwrap();
-    assert_eq!(located().unwrap().program, program);
+    assert_eq!(located().as_ref(), Some(&found));
+    assert_eq!(found.program(), program.display().to_string());
+    // Found once, it is where the next prompt goes.
+    assert_eq!(AgentConfig::from_env().address(), found.program());
+    assert_eq!(config.codex().await.unwrap(), found, "searched for by whoever asked before that");
     assert!(found.home().starts_with(std::env::var_os("RCD_CONFIG_DIR").unwrap()));
 
     let fake = Fake::new(json!({}));

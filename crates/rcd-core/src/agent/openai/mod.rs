@@ -24,6 +24,6 @@ pub(super) use transcript::messages;
 pub(super) fn client(config: &AgentConfig) -> Result<Client> {
     match (config.api(), config.problem()) {
         (Some((base_url, key)), None) => Client::at(base_url, key),
-        (_, problem) => bail!("{}", problem.unwrap_or_else(|| config.backend.unavailable())),
+        (_, problem) => bail!("{}", problem.unwrap_or_else(|| "o serviço escolhido não é a API da OpenAI".into())),
     }
 }

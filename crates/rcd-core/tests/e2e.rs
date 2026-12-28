@@ -738,7 +738,7 @@ fn api_config(base_url: String) -> AgentConfig {
 async fn checking_the_api_only_lists_models() {
     for (status, accepted) in [(200, true), (401, false)] {
         let (url, mut requests) = fake_api(vec![(status, "{}".into())]).await;
-        assert_eq!(agent::check(&api_config(url)).await.is_some(), accepted);
+        assert_eq!(agent::check(&api_config(url)).await.is_ok(), accepted);
         let (head, body) = requests.recv().await.unwrap();
         assert!(head.starts_with("get /v1/models?limit=1 "), "{head}");
         assert!(head.contains("x-api-key: sk-ant-test"), "{head}");

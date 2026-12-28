@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use crate::history::snapshot::LOST_PART;
 use crate::history::{self, Entry};
 use crate::tools;
 
@@ -50,6 +51,13 @@ pub(super) fn earlier_conversation(messages: &[Value]) -> Option<String> {
         "<earlier_conversation>\nThis conversation began before this session. What was said and done so far, \
          for context (the remote computer may have changed since):\n\n{text}\n</earlier_conversation>"
     ))
+}
+
+/// Whether this user message carries the note of `Agent::resume`, which `earlier_conversation`
+/// leaves out.
+pub(super) fn has_note(message: &Value) -> bool {
+    let mut blocks = message["content"].as_array().into_iter().flatten();
+    message["role"] == "user" && blocks.any(|block| block["text"] == LOST_PART)
 }
 
 #[cfg(test)]

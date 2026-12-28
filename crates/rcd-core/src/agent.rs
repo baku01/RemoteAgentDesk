@@ -7,6 +7,8 @@
 //! - `Backend::Anthropic`: `round` calls the Messages API directly (see `anthropic`), billed per
 //!   token to the user's API key. We request automatic prompt caching and a thinking summary,
 //!   cap tool results and drop old screenshots from the history.
+//! - `Backend::CodexCli`: the CLI drives the conversation on the user's ChatGPT account, with our
+//!   tools as its only ones (see `codex`).
 //! - `Backend::OpenAi`: `round` calls the Responses API (see `openai`), billed per token to the
 //!   user's OpenAI key.
 //!
@@ -16,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -115,30 +117,44 @@ impl Usage {
     }
 }
 
-/// Whether the service can be reached as configured, without spending tokens: the CLI is
-/// installed and runs (its version), or the API accepts the key (an empty string; listing
-/// models is free).
-pub async fn check(config: &AgentConfig) -> Option<String> {
-    if config.blocked().is_some() {
-        return None;
+/// What a service that can be used told of itself (see `check`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ready {
+    /// A CLI's.
+    pub version: Option<String>,
+    /// `Backend::CodexCli`: who is signed in.
+    pub account: Option<codex::Account>,
+    /// `Backend::CodexCli`: what `models::list` would say, asked of the same process.
+    pub models: Vec<models::ModelInfo>,
+}
+
+/// Whether the service can be used as configured, without spending tokens: the CLI is installed
+/// and runs, or the API accepts the key (listing models is free). The error is why not; for the
+/// Codex CLI it can be a `codex::Refusal`.
+pub async fn check(config: &AgentConfig) -> Result<Ready> {
+    if let Some(problem) = config.problem() {
+        bail!("{problem}");
     }
     match config.backend {
-        Backend::ClaudeCode => cli::version().await,
-        Backend::Anthropic => {
-            let (base_url, key) = config.api()?;
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().ok()?;
-            let url = format!("{}/v1/models?limit=1", base_url.trim_end_matches('/'));
-            let answer = client
-                .get(url)
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .send()
-                .await
-                .ok()?;
-            answer.status().is_success().then(String::new)
+        Backend::ClaudeCode => {
+            let version = cli::version().await;
+            let version = version.context("o Claude Code CLI não foi encontrado ou não respondeu")?;
+            Ok(Ready {
+                version: Some(version),
+                ..Ready::default()
+            })
         }
-        Backend::OpenAi => models::list(config).await.is_ok().then(String::new),
-        Backend::CodexCli => None,
+        Backend::Anthropic => {
+            let (base_url, key) = config.api().context("o serviço escolhido não é uma API")?;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+            let url = format!("{}/v1/models?limit=1", base_url.trim_end_matches('/'));
+            let request = client.get(url).header("x-api-key", key);
+            let answer = request.header("anthropic-version", "2023-06-01").send().await?;
+            answer.error_for_status()?;
+            Ok(Ready::default())
+        }
+        Backend::CodexCli => config.codex().await?.ready().await,
+        Backend::OpenAi => models::list(config).await.map(|_| Ready::default()),
     }
 }
 
@@ -173,6 +189,8 @@ pub struct Agent {
     cli: Option<cli::Process>,
     /// `Backend::ClaudeCode`: the CLI's session holding this conversation.
     cli_session: Option<String>,
+    /// `Backend::CodexCli`: its side of the conversation, once a prompt was meant for it.
+    codex: Option<codex::Conversation>,
     /// `Backend::OpenAi`: the conversation, once a prompt was sent with this key.
     openai: Option<openai::Conversation>,
     /// `Backend::OpenAi`: the items the next `openai` starts from.
@@ -189,6 +207,7 @@ impl Agent {
             messages: Arc::default(),
             cli: None,
             cli_session: None,
+            codex: None,
             openai: None,
             items: Vec::new(),
         }
@@ -214,6 +233,23 @@ impl Agent {
         Ok(())
     }
 
+    /// The model in use: the chosen one, or the one the Codex CLI used when it was left to it.
+    /// Empty while it is not known.
+    pub fn model(&self) -> &str {
+        if !self.config.model.is_empty() {
+            return &self.config.model;
+        }
+        let used = self.codex.as_ref().and_then(codex::Conversation::sent_to);
+        used.unwrap_or_default()
+    }
+
+    /// Whether the last turn ended before its prompt went anywhere, or into the conversation. The
+    /// Codex CLI checks the installation and the account first; the others are just asked.
+    pub fn unsent(&self) -> bool {
+        let sent = self.codex.as_ref().is_some_and(|codex| codex.sent_to().is_some());
+        self.config.backend == Backend::CodexCli && !sent
+    }
+
     /// Model and effort can change between turns (the CLI is restarted with them, continuing
     /// its session).
     pub fn set_model(&mut self, model: String, effort: Option<String>) {
@@ -236,8 +272,16 @@ impl Agent {
         self.messages = Arc::default();
         self.cli = None;
         self.cli_session = None;
+        self.forget_thread();
         self.openai = None;
         self.items = Vec::new();
+    }
+
+    /// The Codex CLI's thread knows a conversation that is no longer this one.
+    fn forget_thread(&mut self) {
+        if let Some(codex) = &mut self.codex {
+            codex.reset();
+        }
     }
 
     /// The conversation so far, to save or to copy to another service: in the terms
@@ -300,6 +344,7 @@ impl Agent {
         self.messages = Arc::new(messages);
         self.cli = None;
         self.cli_session = None;
+        self.forget_thread();
     }
 
     /// `Backend::ClaudeCode`: the CLI session that holds this conversation (saved with it, see
@@ -356,8 +401,24 @@ impl Agent {
                 openai.set_model(model, effort);
                 openai.run_turn(prompt, images, runner, events).await
             }
-            // Here goes `codex::Conversation`, with `messages` as its record of what was said.
-            Backend::CodexCli => bail!("{}", self.config.backend.unavailable()),
+            Backend::CodexCli => {
+                self.close_dangling_tool_calls();
+                let current = self.codex.take();
+                let codex = self.config.codex().await?;
+                let conversation = match current {
+                    Some(current) if *current.codex() == codex => current,
+                    // The first turn, or another program than before: a new thread is told it all.
+                    _ => codex::Conversation::new(codex, &self.host),
+                };
+                let prompt = codex::Prompt {
+                    text: prompt,
+                    images,
+                    model: &self.config.model,
+                    effort: self.config.effort.as_deref(),
+                };
+                let messages = Arc::make_mut(&mut self.messages);
+                self.codex.insert(conversation).run_turn(prompt, messages, runner, events).await
+            }
         }
     }
 
@@ -877,7 +938,7 @@ mod tests {
         use crate::history::snapshot::{Index, LOST_PART};
         use crate::history::{transcript, SessionMeta};
 
-        for backend in [Backend::Anthropic, Backend::ClaudeCode] {
+        for backend in [Backend::Anthropic, Backend::ClaudeCode, Backend::CodexCli] {
             let mut agent = agent(backend);
             let meta = SessionMeta::new(&agent.host, "oi", 0, "m");
             let native = Some(agent.conversation().1);
@@ -1025,7 +1086,7 @@ mod tests {
             agent.set_cli_session(Some("session".into()));
             let error = agent.run_turn("oi", &[], &NoTools, &tx).await.unwrap_err();
             assert_eq!(error.to_string(), "motivo");
-            assert!(check(&agent.config).await.is_none());
+            assert_eq!(check(&agent.config).await.unwrap_err().to_string(), "motivo");
             assert_eq!(models::list(&agent.config).await.unwrap_err().to_string(), "motivo");
             assert!(agent.messages().is_empty() && rx.try_recv().is_err());
             assert_eq!(agent.cli_session(), Some("session"));

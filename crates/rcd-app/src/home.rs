@@ -538,12 +538,13 @@ impl Workspace {
             )
     }
 
-    /// The AI service: the Claude Code CLI on this computer (the user's Claude login), or an API
+    /// The AI service: a CLI on this computer (the user's Claude or ChatGPT account), or an API
     /// (per-token billing on the user's key), and whether it is ready.
     fn render_service_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.agent_config();
         let name = config.backend.name();
         let openai = config.backend == Backend::OpenAi;
+        let codex = config.backend == Backend::CodexCli;
         let reading = self.reading_key();
         let blocked = config.blocked().filter(|_| !reading).map(String::from);
         let api = openai || config.backend == Backend::Anthropic;
@@ -551,6 +552,10 @@ impl Workspace {
         let (dot_color, status_text): (_, SharedString) = match (api, has_key, self.service_online) {
             _ if reading => (theme::YELLOW, "Lendo a chave salva…".into()),
             _ if blocked.is_some() => (theme::RED, format!("{name}: indisponível").into()),
+            _ if codex => {
+                let (dot, text) = self.codex_state();
+                (dot, text.into())
+            }
             (true, false, _) => (theme::YELLOW, format!("{name}: falta a chave").into()),
             (_, _, None) => (
                 theme::YELLOW,
@@ -579,6 +584,8 @@ impl Workspace {
         let model = format!("{} ({})", self.model_name(), effort_label(self.effort()));
         let about: SharedString = if let Some(reason) = &blocked {
             format!("{reason} Nada é enviado enquanto o serviço escolhido estiver indisponível.").into()
+        } else if codex {
+            "Experimental. Usa a sua conta ChatGPT, dentro dos limites do plano. O login é só do RemoteAgentDesk, separado do Codex que você usa no terminal. As ferramentas locais do CLI ficam desligadas.".into()
         } else if openai {
             "Cobrança por token na conta da chave, separada da assinatura do ChatGPT. A leitura do cache custa menos que a entrada comum. O app corta resultados grandes em cerca de 12 mil tokens, e cada pedido leva a conversa inteira. Em alguns modelos, pedidos com mais de 272 mil tokens de entrada custam mais.".into()
         } else if api {
@@ -586,14 +593,20 @@ impl Workspace {
         } else {
             "Usa o login ou provedor configurado no Claude Code deste computador. Confira a cobrança no provedor. As ferramentas locais do CLI ficam desligadas.".into()
         };
+        let recheck = match config.backend {
+            Backend::ClaudeCode => "Procurar o Claude Code novamente",
+            Backend::CodexCli => "Verificar o Codex CLI novamente",
+            Backend::Anthropic | Backend::OpenAi => "Testar a chave novamente",
+        };
         let choices = Backend::OFFERED.into_iter().enumerate().map(|(ix, backend)| {
             let on = config.backend == backend;
             let label = backend.name();
+            let experimental = backend.experimental();
             div()
                 .id(("backend", ix))
                 .flex()
                 .flex_1()
-                .min_w(px(132.))
+                .min_w(px(if experimental { 172. } else { 132. }))
                 .overflow_hidden()
                 .items_center()
                 .justify_center()
@@ -618,6 +631,7 @@ impl Workspace {
                 .tooltip(tooltip(label))
                 .child(icon(service_icon(backend), color(if on { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
                 .child(div().min_w_0().ellipsis().child(label))
+                .when(experimental, |d| d.child(experimental_mark()))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_backend(backend, cx)))
         });
         card()
@@ -654,7 +668,7 @@ impl Workspace {
                     )
                     .child(
                         icon_button("recheck-claude", Icon::Refresh, false)
-                            .tooltip(tooltip(if api { "Testar a chave novamente" } else { "Procurar o Claude Code novamente" }))
+                            .tooltip(tooltip(recheck))
                             .on_click(cx.listener(|this, _, _, cx| this.check_service(cx))),
                     ),
             )
@@ -675,6 +689,7 @@ impl Workspace {
                 d.child(hint("Escolhido pela variável de ambiente RCD_BACKEND, que prevalece sobre estes botões."))
             })
             .when(api && !reading, |d| d.child(self.render_api_key(window, cx)))
+            .when(codex && blocked.is_none(), |d| d.child(self.render_codex_account(cx)))
             .when_some(refusal, |d, reason| d.child(hint(reason)))
             .child(
                 div()
@@ -684,18 +699,18 @@ impl Workspace {
                     .gap(px(8.))
                     .text_size(px(12.))
                     .text_color(color(theme::MUTED))
-                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.address().to_string()))
+                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.address()))
                     .child("·")
                     .child(div().min_w_0().ellipsis().child(model)),
             )
             .child(hint(about))
-            .when(!api && blocked.is_none() && self.service_online == Some(false), |d| {
+            .when(!api && !codex && blocked.is_none() && self.service_online == Some(false), |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(color(theme::DIM))
-                        .child("Para controlar outro computador, instale o Claude Code (claude.com/claude-code) e entre na sua conta rodando `claude` num terminal, ou use uma das APIs. Para apenas receber acesso, nada disso é necessário."),
+                        .child("Para controlar outro computador, instale o Claude Code (claude.com/claude-code) e entre na sua conta rodando `claude` num terminal, ou escolha outro serviço. Para apenas receber acesso, nada disso é necessário."),
                 )
             })
     }
@@ -960,7 +975,7 @@ fn section_title(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-fn hint(text: impl Into<SharedString>) -> impl IntoElement {
+pub fn hint(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(theme::UI_SMALL)
         .line_height(px(18.))
@@ -968,8 +983,17 @@ fn hint(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
+/// Next to a service that may still change or fail (see `Backend::experimental`).
+pub fn experimental_mark() -> impl IntoElement {
+    div()
+        .flex_none()
+        .text_size(px(10.5))
+        .text_color(color(theme::DIM))
+        .child("experimental")
+}
+
 /// An error under the control it belongs to, wrapping instead of running off the card.
-fn error_line(text: String) -> AnyElement {
+pub fn error_line(text: String) -> AnyElement {
     div()
         .flex()
         .items_start()

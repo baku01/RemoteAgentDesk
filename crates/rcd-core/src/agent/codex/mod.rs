@@ -1,5 +1,4 @@
-//! `Backend::CodexCli`: the Codex CLI on the user's ChatGPT account. Until the app uses it,
-//! `AgentConfig` blocks this service.
+//! `Backend::CodexCli`: the Codex CLI on the user's ChatGPT account.
 //!
 //! We run `codex app-server` and speak its protocol, one JSON object per line over stdin and
 //! stdout (see `transport`). As of 0.180.0:
@@ -27,6 +26,7 @@ use serde_json::json;
 use tokio::process::Command;
 
 use super::process::Program;
+use super::Ready;
 
 mod account;
 mod context;
@@ -129,9 +129,9 @@ static CODEX: Program = Program {
     found: Mutex::new(None),
 };
 
-/// Where the CLI was last found, if it was.
-pub fn located() -> Option<Executable> {
-    CODEX.located()
+/// The CLI where it was last found, if it was. Does not search.
+pub fn located() -> Option<Codex> {
+    Codex::installed(CODEX.located()?).ok()
 }
 
 /// Why this service cannot be used, for the app to offer a way out. The `anyhow` errors of this
@@ -189,7 +189,7 @@ impl std::fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 /// How long to wait for the CLI.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// For the answer to a request.
     pub reply: Duration,
@@ -215,7 +215,7 @@ impl Default for Limits {
 
 /// The installed CLI and the app's folder for it. Each operation runs a process of its own; a
 /// `Conversation` keeps one between turns.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Codex {
     exe: Executable,
     root: PathBuf,
@@ -223,12 +223,13 @@ pub struct Codex {
 }
 
 impl Codex {
-    /// The CLI installed on this machine, with its data in the app's config directory.
+    /// Searches this machine for the CLI, again each time: it may have been installed or updated.
     pub async fn find() -> Result<Self> {
-        let exe = match located() {
-            Some(exe) => exe,
-            None => CODEX.search().await.ok_or(Refusal::NotInstalled)?,
-        };
+        Self::installed(CODEX.search().await.ok_or(Refusal::NotInstalled)?)
+    }
+
+    /// With its data in the app's config directory.
+    fn installed(exe: Executable) -> Result<Self> {
         Ok(Self::new(exe, crate::identity::config_dir()?.join("codex")))
     }
 
@@ -239,6 +240,11 @@ impl Codex {
             root,
             limits: Limits::default(),
         }
+    }
+
+    /// Where the program is, for showing.
+    pub fn program(&self) -> String {
+        self.exe.display()
     }
 
     /// Its `CODEX_HOME`.
@@ -302,6 +308,23 @@ impl Codex {
         }
     }
 
+    /// Everything the app shows of it, asked at once. Nothing is generated.
+    pub async fn ready(&self) -> Result<Ready> {
+        let (mut conn, version) = self.start().await?;
+        let asked = async {
+            let account = account::signed_in(&mut conn).await?;
+            anyhow::Ok((account, models::list(&mut conn).await?))
+        };
+        let asked = asked.await;
+        conn.close().await;
+        let (account, models) = asked?;
+        Ok(Ready {
+            version: Some(version),
+            account: Some(account),
+            models: super::models::from_codex(models),
+        })
+    }
+
     /// Who is signed in with ChatGPT, if anyone.
     pub async fn account(&self) -> Result<Option<Account>> {
         let mut conn = self.connect().await?;
@@ -329,7 +352,12 @@ impl Codex {
 
     /// A running app-server, past its handshake. It has been told nothing about the user.
     async fn connect(&self) -> Result<Connection> {
-        self.version().await?;
+        self.start().await.map(|(conn, _)| conn)
+    }
+
+    /// `connect`, with the version.
+    async fn start(&self) -> Result<(Connection, String)> {
+        let version = self.version().await?;
         let mut cmd = self.command()?;
         cmd.args(ARGUMENTS);
         let mut conn = Connection::spawn(cmd, self.limits).with_context(|| self.not_started())?;
@@ -343,7 +371,7 @@ impl Codex {
             return Err(Refusal::WrongHome.into());
         }
         conn.send(json!({ "method": "initialized" }))?;
-        Ok(conn)
+        Ok((conn, version))
     }
 }
 

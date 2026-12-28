@@ -15,8 +15,11 @@ use tokio::sync::Notify;
 
 #[path = "fixtures/codex/fake.rs"]
 mod fake;
+#[path = "fixtures/codex/steps.rs"]
+mod steps;
 
 use fake::{notify, usual, Fake};
+use steps::{call, done, ended, item, list, said, saying, started, tool, turn, usage};
 
 const MODEL: &str = "test-codex";
 const SECRET: &str = "o segredo da pessoa";
@@ -171,70 +174,9 @@ impl Session {
     }
 }
 
-/// The start of a turn, as the app-server announces it.
-fn started(turn: &str) -> Vec<Value> {
-    let turn = json!({ "id": turn, "status": "inProgress", "items": [], "error": null });
-    vec![
-        json!({ "result": { "turn": turn } }),
-        notify("turn/started", json!({ "threadId": "thread-1", "turn": turn })),
-    ]
-}
-
-fn ended(turn: &str, status: &str, error: Value) -> Value {
-    let turn = json!({ "id": turn, "status": status, "items": [], "error": error });
-    notify("turn/completed", json!({ "threadId": "thread-1", "turn": turn }))
-}
-
-fn done(turn: &str) -> Value {
-    ended(turn, "completed", Value::Null)
-}
-
 fn delta(turn: &str, method: &str, item: &str, delta: &str) -> Value {
     let params = json!({ "threadId": "thread-1", "turnId": turn, "itemId": item, "delta": delta, "summaryIndex": 0 });
     notify(method, params)
-}
-
-fn item(turn: &str, stage: &str, item: Value) -> Value {
-    notify(stage, json!({ "threadId": "thread-1", "turnId": turn, "item": item }))
-}
-
-fn said(turn: &str, id: &str, text: &str) -> Value {
-    item(turn, "item/completed", json!({ "type": "agentMessage", "id": id, "text": text }))
-}
-
-/// The thread's totals so far.
-fn usage(turn: &str, input: u64, cached: u64, output: u64) -> Value {
-    let total = json!({
-        "totalTokens": input + output, "inputTokens": input, "cachedInputTokens": cached,
-        "outputTokens": output, "reasoningOutputTokens": 0,
-    });
-    let params = json!({ "threadId": "thread-1", "turnId": turn, "tokenUsage": { "total": total, "last": total } });
-    notify("thread/tokenUsage/updated", params)
-}
-
-fn call(id: &str, params: Value) -> Value {
-    json!({ "send": { "id": id, "method": "item/tool/call", "params": params } })
-}
-
-fn tool(call_id: &str, tool: &str, path: &str) -> Value {
-    json!({
-        "threadId": "thread-1", "turnId": "turn-1", "callId": call_id, "namespace": null,
-        "tool": tool, "arguments": { "path": path },
-    })
-}
-
-fn list(id: &str, call_id: &str, path: &str) -> Value {
-    call(id, tool(call_id, "rcd_list", path))
-}
-
-/// The usual start of a turn, and these steps.
-fn turn(steps: Vec<Value>) -> Vec<Value> {
-    [started("turn-1"), steps].concat()
-}
-
-/// A turn that only says this.
-fn saying(id: &str, text: &str) -> Vec<Value> {
-    [started(id), vec![said(id, "message", text), done(id)]].concat()
 }
 
 #[tokio::test]
@@ -387,6 +329,22 @@ async fn nothing_is_sent_that_the_model_does_not_take() {
         assert!(session.send(refused).await.is_err());
         session.assert_nothing_sent();
     }
+}
+
+#[tokio::test]
+async fn a_model_left_to_the_cli_is_the_recommended_one() {
+    let mut session = Session::new(json!({ "turn/start": [saying("turn-1", "Olá."), saying("turn-2", "Olá.")] }));
+    let left = Prompt { model: "", ..prompt("oi") };
+    session.send(left).await.unwrap();
+    assert_eq!(session.conversation.sent_to(), Some(MODEL));
+    assert_eq!(session.fake.received("thread/start")[0]["model"], MODEL);
+    let turn = &session.fake.received("turn/start")[0];
+    assert_eq!((&turn["model"], &turn["effort"]), (&json!(MODEL), &json!("medium")));
+    assert!(session.send(Prompt { model: "other", ..left }).await.is_err());
+    assert_eq!(session.conversation.sent_to(), None, "that one went nowhere");
+    session.send(left).await.unwrap();
+    session.conversation.reset();
+    assert_eq!(session.conversation.sent_to(), None);
 }
 
 #[tokio::test]
