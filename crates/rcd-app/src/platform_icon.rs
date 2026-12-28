@@ -168,7 +168,14 @@ mod macos {
 
     #[test]
     fn bundle_keeps_the_permission_id_and_restart_target() {
-        assert!(INFO_PLIST_TEMPLATE.contains("<string>dev.remoteclaudedesk.app</string>"));
-        assert!(INFO_PLIST_TEMPLATE.contains("<string>remote-claude-desk</string>"));
+        fn string_value(key: &str) -> Option<&'static str> {
+            let (_, rest) = INFO_PLIST_TEMPLATE.split_once(&format!("<key>{key}</key>"))?;
+            let content = rest.trim_start().strip_prefix("<string>")?;
+            let (value, _) = content.split_once("</string>")?;
+            Some(value)
+        }
+
+        assert_eq!(string_value("CFBundleIdentifier"), Some("dev.remoteclaudedesk.app"));
+        assert_eq!(string_value("CFBundleExecutable"), Some("remote-claude-desk"));
     }
 }
