@@ -92,14 +92,14 @@ O app do macOS é assinado com um certificado próprio do projeto
 **No computador remoto:** só o RemoteAgentDesk aberto. Ele não precisa de Claude, Office ou
 Python.
 
-**Permissões**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com o botão que
-resolve:
+**Permissões**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com instruções
+ou um botão para solicitar a permissão.
 
 - **macOS:** Rede Local e as pastas Mesa, Documentos e Transferências. Para o controle da tela,
   também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
   app depois de ativar).
-- **Windows:** a regra de entrada no firewall, que pede confirmação de administrador. O controle da
-  tela não pede permissão extra.
+- **Windows:** a regra de entrada no firewall pede confirmação de administrador e libera UDP para
+  o app em todas as redes, inclusive públicas. O controle da tela não pede permissão extra.
 
 ## Primeiros passos
 
@@ -108,13 +108,16 @@ resolve:
 2. **No seu computador**, confira o cartão **Claude** da tela inicial. Ele deve mostrar
    "Claude Code *x.y.z* pronto" ou, no modo API, "chave aceita".
 3. Digite o ID em **Conectar a outro computador** e clique em **Conectar**.
-4. **No remoto**, confira se o **código de verificação** é igual nas duas telas e clique em
-   **Aceitar acesso**. Se quiser, marque também "permitir controlar a tela".
+4. **No remoto**, confira se o **código de verificação** é igual nas duas telas. O foco inicial é
+   **Recusar**. Se quiser, marque **Também permitir controlar a tela** antes de clicar em **Aceitar acesso**.
 5. **Converse com o Claude.** Peça, por exemplo, "liste os arquivos grandes da pasta Downloads" ou
    "corrija a fórmula da coluna C de vendas.xlsx". Cada ferramenta aparece na thread com o
    resultado, e o host vê tudo no registro de atividade.
 6. Escolha **modelo**, **esforço** e **modo de acesso** na barra abaixo do campo de mensagem. O
    remoto pode **Encerrar a sessão** a qualquer momento.
+
+**Parar** interrompe o turno e, com os dois lados atualizados, pede ao host que interrompa também
+a operação em andamento. Mudanças já feitas permanecem e processos externos podem continuar.
 
 ## Como funciona
 
@@ -154,8 +157,8 @@ flowchart TB
 No cartão **Claude** da tela inicial você escolhe entre duas opções. A escolha vale a partir da
 próxima conexão.
 
-**Claude Code CLI** (padrão) usa o `claude` instalado no seu computador, com a sua conta e a sua
-assinatura do Claude. A integração segue a do Claude Agent SDK e do T3 Code:
+**Claude Code CLI** (padrão) usa o `claude` instalado no seu computador, com o login ou provedor
+configurado no CLI. A integração segue a do Claude Agent SDK e do T3 Code:
 
 - **Processo:** o app inicia `claude -p` no modo `stream-json`, com um processo por conversa.
 - **Ferramentas:** o app as oferece como um **servidor MCP dentro do próprio processo**. O CLI
@@ -166,7 +169,12 @@ assinatura do Claude. A integração segue a do Claude Agent SDK e do T3 Code:
 - **Streaming:** texto, raciocínio e consumo chegam à thread enquanto o modelo escreve.
 - **Sessão:** o CLI guarda a conversa numa sessão própria. O ID dessa sessão é salvo com a
   conversa, então **Retomar** continua de onde parou.
-- **Cancelar** encerra o processo. A próxima mensagem continua a mesma sessão (`--resume`).
+- **Parar** encerra o processo. A próxima mensagem tenta continuar a mesma sessão (`--resume`).
+
+O CLI deixa de herdar `ANTHROPIC_API_KEY`, `ANTHROPIC_PROFILE`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` e `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`. Só herda
+`ANTHROPIC_AUTH_TOKEN` e `ANTHROPIC_CUSTOM_HEADERS` se `ANTHROPIC_BASE_URL` usar HTTP(S) com host diferente de
+`api.anthropic.com`. Credenciais específicas de Bedrock, Vertex e Foundry continuam valendo, com cobrança pelo provedor.
 
 **API da Anthropic** faz chamadas diretas à Messages API, cobradas por token na sua chave. A chave
 fica só neste computador, em `claude.json` na pasta de configuração, com permissão de leitura só do
@@ -174,11 +182,11 @@ seu usuário. Para gastar menos, o app:
 
 - pede *cache automático*: o histórico já enviado é relido a 10% do preço a cada pedido, enquanto a
   conversa não fica parada mais de 5 minutos;
-- corta resultados de ferramentas em 50 mil caracteres (~12 mil tokens) e orienta o Claude a ler
+- corta o texto dos resultados em 50 mil unidades UTF-16 (~12 mil tokens) e orienta o Claude a ler
   arquivos em partes;
-- mantém só as 3 imagens mais recentes no histórico. As antigas viram uma nota, em lotes de 5, para
+- preserva as 3 imagens de ferramentas mais recentes. As antigas viram uma nota, em lotes de 5, para
   o cache se refazer uma vez por lote e não a cada captura;
-- em sobrecarga (429/529), tenta de novo até 3 vezes.
+- em falhas transitórias (429, 500, 502, 503, 504 ou 529), tenta de novo até 3 vezes.
 
 Nos dois modos:
 
@@ -271,7 +279,9 @@ gravados ao lado e renomeados por cima, com permissão só do seu usuário.
 
 Na tela inicial, **Conversas salvas** lista as mais recentes. Clicar abre a conversa para leitura,
 sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, o Claude continua de onde
-parou, com o histórico inteiro (no Claude Code CLI, na mesma sessão do CLI). O ícone de lixeira apaga a conversa.
+parou, com o histórico salvo. O CLI retoma a mesma sessão quando disponível. Após um turno pela
+API, o app descarta o ID anterior do CLI. Sem ID ou se a sessão não for encontrada, o CLI recebe
+o contexto recente em texto, sem as imagens. O ícone de lixeira apaga a conversa.
 
 ### Controle da tela (opcional)
 
@@ -296,6 +306,9 @@ e o botão **"Retirar controle da tela"**, que desliga o recurso na hora (inclus
 sequência de ações) sem encerrar a sessão. O pedido de administrador do Windows (UAC) e a tela
 bloqueada não podem ser controlados: quem está no host precisa clicar.
 
+Com os dois lados atualizados, a janela do controlador reflete a retirada da tela e o Claude
+deixa de receber essas ferramentas no turno seguinte.
+
 A leitura das janelas segue o [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) e o
 [MacosUseSDK](https://github.com/mediar-ai/MacosUseSDK); as ações por elemento e as respostas só
 com o que mudou seguem o [cua-driver](https://github.com/trycua/cua); a redução das capturas segue
@@ -305,9 +318,9 @@ o computer-use-demo da Anthropic. Todos MIT; os trechos adaptados citam a origem
 
 **Sem relay.** Os dados da sessão só andam diretamente entre os dois computadores, por QUIC (TLS 1.3
 com as chaves dos dois aparelhos). A DHT e os servidores STUN só veem uns poucos bytes de endereços.
-O custo disso: quando os **dois** lados estão atrás de NAT simétrico, ou numa rede que bloqueia UDP,
-não existe caminho direto, e o app diz isso em vez de conectar. O indicador na barra de status mostra
-o tipo de rede deste computador.
+Quando os **dois** lados estão atrás de NAT simétrico, o *hole punching* IPv4 pode falhar.
+Uma rede que bloqueia todo o tráfego UDP impede a conexão direta. A barra de status mostra a
+publicação na DHT e, nos detalhes, o tipo de NAT e o mapeamento de porta.
 
 **Starlink:** funciona por IPv6 direto ou por *hole punching* (o CGNAT dela costuma ser "NAT fácil").
 Quedas de poucos segundos na troca de satélite não mudam o que o app publica nem derrubam a sessão,
