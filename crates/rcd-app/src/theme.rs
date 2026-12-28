@@ -38,7 +38,8 @@ pub fn color(hex: u32) -> Hsla {
 pub const BG: u32 = 0x24272d; // panes, editor, status bar
 pub const BAR: u32 = 0x282a30; // tab bars and pane headers
 pub const BORDER: u32 = 0x2c2f37;
-pub const BORDER_STRONG: u32 = 0x3b404b;
+pub const BORDER_STRONG: u32 = 0x8c94a2;
+pub const BORDER_SUBTLE: u32 = 0x3b404b;
 pub const ACTIVE_LINE: u32 = 0x292c34;
 pub const SELECTED: u32 = 0x3d414b; // selected tree row
 pub const HOVER: u32 = 0x30333b;
@@ -47,36 +48,41 @@ pub const ELEVATED: u32 = 0x2b2e35; // dialogs, input boxes
 pub const CARD: u32 = 0x262930; // subtle cards (user messages, code blocks)
 pub const THINKING_BG: u32 = 0x21242b; // model reasoning block surface
 pub const INLINE_CODE_BG: u32 = 0x323640; // inline `code` chip
-pub const FOCUS_BORDER: u32 = 0x4d6f94; // the input that has the keyboard
+pub const FOCUS_BORDER: u32 = 0x79ace2; // the input that has the keyboard
 pub const ADDED_BG: u32 = 0x232e2a; // added lines in diffs
 pub const REMOVED_BG: u32 = 0x33272b;
 pub const WARNING_BG: u32 = 0x322d22;
 pub const ACCENT_BG: u32 = 0x243040; // subtle accent pill/card surface
-pub const SELECTION_BG: u32 = 0x3a5273; // text selection highlight
+pub const SELECTION_BG: u32 = 0x30405e; // text selection highlight
 pub const MATCH_BG: u32 = 0x4b4228; // find-in-file match
 pub const MATCH_ACTIVE_BG: u32 = 0x6f5b28; // current find-in-file match
 
 // Text
 pub const TEXT: u32 = 0xc8ccd4;
 pub const TEXT_BRIGHT: u32 = 0xdce0e5;
-pub const MUTED: u32 = 0x878a98;
-pub const DIM: u32 = 0x5d626b;
-pub const LINE_NUMBER: u32 = 0x4e525a;
+pub const MUTED: u32 = 0xb2b7c3;
+pub const DIM: u32 = 0xa9afbb;
+pub const LINE_NUMBER: u32 = 0x9096a2;
 pub const LINE_NUMBER_ACTIVE: u32 = 0xa1a5ab;
 
 // Accents and syntax
-pub const ACCENT: u32 = 0x74ade8;
-pub const GREEN: u32 = 0x98b577;
-pub const RED: u32 = 0xc66f6f;
+pub const ACCENT: u32 = 0x7eb6f0;
+pub const ACCENT_HOVER: u32 = 0x99c7f8;
+pub const ACCENT_PRESSED: u32 = 0x679edb;
+pub const GREEN: u32 = 0x9bb97b;
+pub const RED: u32 = 0xf29797;
+pub const RED_HOVER: u32 = 0xffabab;
+pub const RED_PRESSED: u32 = 0xda7f7f;
+pub const BUTTON_INK: u32 = 0x1b1d22;
 pub const YELLOW: u32 = 0xdec184;
-pub const PURPLE: u32 = 0xb477cf;
-pub const KEYWORD: u32 = 0xb477cf;
-pub const FUNCTION: u32 = 0x73ade9;
-pub const TYPE: u32 = 0x6eb4bf;
-pub const NUMBER: u32 = 0xbf956a;
+pub const PURPLE: u32 = 0xcf9be6;
+pub const KEYWORD: u32 = PURPLE;
+pub const FUNCTION: u32 = 0x7eb6f1;
+pub const TYPE: u32 = 0x7cbdc9;
+pub const NUMBER: u32 = 0xd3a676;
 pub const STRING: u32 = 0xa1c181;
-pub const COMMENT: u32 = 0x6b7079;
-pub const PROPERTY: u32 = 0x74ade8;
+pub const COMMENT: u32 = 0xa6afbb;
+pub const PROPERTY: u32 = ACCENT;
 
 pub const BAR_HEIGHT: Pixels = px(32.);
 pub const TITLE_BAR_HEIGHT: Pixels = px(38.);
@@ -121,5 +127,94 @@ pub fn ui_font() -> &'static str {
         "Segoe UI"
     } else {
         ".SystemUIFont"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Rgb = [f64; 3];
+
+    fn channels(hex: u32) -> Rgb {
+        let [_, r, g, b] = hex.to_be_bytes();
+        [r, g, b].map(|c| f64::from(c) / 255.)
+    }
+
+    fn over(fg: u32, bg: Rgb, alpha: f64) -> Rgb {
+        let rgb = channels(fg);
+        std::array::from_fn(|i| alpha * rgb[i] + (1. - alpha) * bg[i])
+    }
+
+    fn luminance(rgb: Rgb) -> f64 {
+        let [r, g, b] = rgb.map(|c| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn check(fg: Rgb, bg: Rgb, minimum: f64) {
+        let a = luminance(fg);
+        let b = luminance(bg);
+        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        assert!(ratio >= minimum, "{fg:?} / {bg:?} = {ratio}");
+    }
+
+    #[test]
+    fn informative_text_and_controls_on_dark_surfaces() {
+        let surfaces = [BG, BAR, CARD, ELEVATED, THINKING_BG, ACCENT_BG, WARNING_BG];
+        let states = [ADDED_BG, REMOVED_BG, HOVER, HOVER_STRONG, SELECTED, INLINE_CODE_BG, SELECTION_BG];
+        for bg in surfaces.into_iter().chain(states).map(channels) {
+            for fg in [TEXT, TEXT_BRIGHT, MUTED, DIM, ACCENT, RED, GREEN, YELLOW, PURPLE] {
+                check(channels(fg), bg, 4.5);
+            }
+            for fg in [FOCUS_BORDER, BORDER_STRONG, ACCENT_HOVER] {
+                check(channels(fg), bg, 3.);
+            }
+        }
+        check(channels(LINE_NUMBER), channels(BG), 4.5);
+        check(channels(LINE_NUMBER_ACTIVE), channels(ACTIVE_LINE), 4.5);
+        check(channels(ACCENT), channels(BORDER), 3.);
+    }
+
+    #[test]
+    fn syntax_selection_and_search_results() {
+        for bg in [BG, ACTIVE_LINE, CARD, ADDED_BG, REMOVED_BG, SELECTION_BG].map(channels) {
+            for fg in [TEXT, KEYWORD, FUNCTION, TYPE, NUMBER, STRING, COMMENT, PROPERTY] {
+                check(channels(fg), bg, 4.5);
+                check(channels(fg), over(SELECTION_BG, bg, 0.8), 4.5);
+            }
+        }
+        for bg in [MATCH_BG, MATCH_ACTIVE_BG].map(channels) {
+            for surface in [bg, over(SELECTION_BG, bg, 0.8)] {
+                check(channels(TEXT_BRIGHT), surface, 4.5);
+                check(channels(YELLOW), surface, 3.);
+                check(channels(ACCENT_HOVER), surface, 3.);
+            }
+        }
+    }
+
+    #[test]
+    fn buttons_consent_and_pulse_at_minimum_opacity() {
+        for bg in [ACCENT, ACCENT_HOVER, ACCENT_PRESSED, RED, RED_HOVER, RED_PRESSED].map(channels) {
+            check(channels(BUTTON_INK), bg, 4.5);
+            check(channels(BG), bg, 3.);
+            check(channels(HOVER), bg, 3.);
+        }
+        for surface in [BG, HOVER, WARNING_BG] {
+            let bg = over(surface, channels(ELEVATED), 0.92);
+            check(over(MUTED, bg, 0.92), bg, 4.5);
+            check(over(BORDER_STRONG, bg, 0.92), bg, 3.);
+            let checked = over(YELLOW, bg, 0.92);
+            check(over(BUTTON_INK, checked, 0.92), checked, 3.);
+        }
+        for (dot, surface) in [(GREEN, BAR), (YELLOW, WARNING_BG), (ACCENT, ACCENT_BG)] {
+            let bg = channels(surface);
+            check(over(dot, bg, 0.75), bg, 3.);
+        }
     }
 }
