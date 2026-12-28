@@ -65,6 +65,11 @@ static MODELS: [Model; 15] = [
     model("gpt-5.2", "GPT-5.2", 400_000, NONE_TO_XHIGH),
 ];
 
+/// All of them, for when the account's list is not there.
+pub(in crate::agent) fn all() -> Vec<ModelInfo> {
+    MODELS.iter().map(info).collect()
+}
+
 pub fn known(id: &str) -> Option<&'static Model> {
     MODELS.iter().find(|m| m.id == id)
 }

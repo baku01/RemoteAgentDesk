@@ -286,7 +286,7 @@ mod macos {
         if !denied.is_empty() {
             issues.push(Issue {
                 title: format!("Sem acesso a: {}", denied.join(", ")),
-                detail: "O Claude não vai conseguir ler nem editar arquivos nessas pastas quando alguém acessar \
+                detail: "A IA não vai conseguir ler nem editar arquivos nessas pastas quando alguém acessar \
                          este computador. Ative o RemoteAgentDesk em Privacidade e Segurança → Arquivos e Pastas."
                     .into(),
                 action: Some(Action::OpenSettings(FILES_SETTINGS)),

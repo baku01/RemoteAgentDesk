@@ -7,6 +7,7 @@ use crate::menus::{access_color, access_icon};
 use crate::theme::{self, color};
 use crate::ui::{badge, pulse_dot, shortcut, spinner, status_item, tooltip, Ellipsis as _};
 use crate::workspace::{header_button, ConnectState, UpdateState, Workspace};
+use rcd_core::agent::Backend;
 use rcd_core::protocol::Access;
 
 /// Room for the traffic lights, which macOS draws over the start of the bar.
@@ -180,7 +181,7 @@ impl Workspace {
     pub fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (machine, state): (String, &str) = match &self.connect {
             ConnectState::Connected(r) if r.closed.is_some() => (r.info.name.clone(), "Sessão encerrada"),
-            ConnectState::Connected(r) if r.running => (r.info.name.clone(), "Claude trabalhando"),
+            ConnectState::Connected(r) if r.running => (r.info.name.clone(), "IA trabalhando"),
             ConnectState::Connected(r) if self.saving() => (r.info.name.clone(), "Salvando…"),
             ConnectState::Connected(r) => (r.info.name.clone(), "Conectado"),
             ConnectState::Connecting { .. } => (rcd_core::identity::machine_name(), "Conectando"),
@@ -250,7 +251,7 @@ impl Workspace {
             })
             .child(self.status_details())
             .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
-            .child(self.render_claude_status(cx))
+            .child(self.render_service_status(cx))
             .child(self.render_network_status())
             .child(self.render_update_status(cx))
     }
@@ -319,31 +320,30 @@ impl Workspace {
             })
     }
 
-    fn render_claude_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.claude_config();
-        let api = config.backend == rcd_core::agent::Backend::Anthropic;
-        let checking = self.claude_online.is_none() && (!api || config.api().is_some());
-        let (dot, label) = match (api, self.claude_online) {
-            _ if config.blocked().is_some() => (theme::RED, "IA indisponível"),
-            (false, Some(true)) => (theme::GREEN, "Claude Code"),
-            (false, Some(false)) => (theme::RED, "Sem Claude Code"),
-            (false, None) => (theme::YELLOW, "Claude Code…"),
-            (true, _) if config.api().is_none() => (theme::YELLOW, "API sem chave"),
-            (true, Some(true)) => (theme::GREEN, "API"),
-            (true, Some(false)) => (theme::RED, "API indisponível"),
-            (true, None) => (theme::YELLOW, "API…"),
+    fn render_service_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let config = self.agent_config();
+        let name = config.backend.name();
+        let api = matches!(config.backend, Backend::Anthropic | Backend::OpenAi);
+        let checking = self.reading_key() || (self.service_online.is_none() && config.problem().is_none());
+        let (dot, label): (u32, SharedString) = match (api, self.service_online) {
+            _ if self.reading_key() => (theme::YELLOW, format!("{name}…").into()),
+            _ if config.blocked().is_some() => (theme::RED, "IA indisponível".into()),
+            (false, Some(true)) => (theme::GREEN, "Claude Code".into()),
+            (false, Some(false)) => (theme::RED, "Sem Claude Code".into()),
+            (false, None) => (theme::YELLOW, "Claude Code…".into()),
+            (true, _) if config.api().is_none() => (theme::YELLOW, format!("{name} sem chave").into()),
+            (true, Some(true)) => (theme::GREEN, name.into()),
+            (true, Some(false)) => (theme::RED, format!("{name} indisponível").into()),
+            (true, None) => (theme::YELLOW, format!("{name}…").into()),
         };
         let tip = if let Some(reason) = config.blocked() {
             reason.to_string()
         } else if api {
-            format!(
-                "API da Anthropic em {} (cobrança por token). Clique para testar a chave.",
-                config.address()
-            )
-        } else if self.claude_online == Some(false) {
+            format!("{name} em {} (cobrança por token). Clique para testar a chave.", config.address())
+        } else if self.service_online == Some(false) {
             "Claude Code CLI (`claude`) não encontrado. Instale-o e entre na sua conta; clique para procurar de novo.".to_string()
         } else {
-            let version = self.claude_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+            let version = self.service_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
             format!(
                 "Claude Code CLI{version} em {}. Clique para verificar a instalação de novo.",
                 config.address()
@@ -357,7 +357,7 @@ impl Workspace {
                 div().size(px(7.)).rounded_full().bg(color(dot)).into_any_element()
             })
             .child(label)
-            .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.check_service(cx)))
     }
 
     /// Publication of this computer's ID and the network observations behind it.

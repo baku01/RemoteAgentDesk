@@ -1,4 +1,4 @@
-//! The window: thread pane (Claude, or the home dashboard), editor pane (remote files and the
+//! The window: thread pane (the conversation, or the home dashboard), editor pane (remote files and the
 //! terminal), and the remote file tree, with resizable split panes. This module owns the state
 //! and the bridge between the Tokio side (host, session, agent) and GPUI.
 
@@ -10,8 +10,11 @@ use gpui::{
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use rcd_core::agent::models::{self, ModelInfo};
-use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings, Usage};
+use rcd_core::agent::secrets::{OpenAiKey, SystemVault, Vault, VaultError};
+use rcd_core::agent::{self, AgentConfig, AgentEvent, Backend, ClaudeSettings, Target, Usage};
+use rcd_core::chat::Chat;
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
+use rcd_core::history::snapshot::{Conversation, Resume};
 use rcd_core::history::{self, SessionMeta};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
 use rcd_core::identity::{self, recent_hosts, Identity};
@@ -44,10 +47,6 @@ pub enum UpdateState {
 
 const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-/// `medium`: the index of `agent::DEFAULT_EFFORT`.
-pub const DEFAULT_EFFORT: usize = 1;
-
 /// `models` with `id` among them.
 fn with_model(mut models: Vec<ModelInfo>, id: &str) -> Vec<ModelInfo> {
     if !models.iter().any(|m| m.id == id) {
@@ -66,7 +65,7 @@ const SAVE_WAIT: Duration = Duration::from_secs(3);
 /// key is typed: they were probably meant for the field the person was typing in.
 const APPROVAL_GUARD: Duration = Duration::from_secs(1);
 /// What accepting allows. The click is the only thing asked of the person, so it says everything.
-const APPROVAL_TERMS: &str = "Se você aceitar, essa pessoa e o Claude poderão ver e alterar arquivos, executar comandos, ver a tela \
+const APPROVAL_TERMS: &str = "Se você aceitar, essa pessoa e a IA poderão ver e alterar arquivos, executar comandos, ver a tela \
                               e usar o mouse e o teclado, até a sessão ser encerrada. Você pode encerrar quando quiser.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,6 +172,10 @@ pub struct Remote {
     agent: mpsc::UnboundedSender<AgentCommand>,
     pub running: bool,
     pub thread: Thread,
+    /// Who answers the turn running now (see `thread::author_label`).
+    author: SharedString,
+    /// The service that has the conversation, once one does.
+    service: Option<Backend>,
     pub tree: Tree,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<usize>,
@@ -190,22 +193,29 @@ pub struct Remote {
     pub transfers: Vec<crate::transfers::TransferView>,
 }
 
+impl Remote {
+    /// Whether the next prompt, with `backend`, leaves the conversation where it is and goes on
+    /// in a copy (see `Chat::prepare`).
+    fn goes_to_a_copy(&self, backend: Backend) -> bool {
+        self.thread.has_conversation() && self.service.is_some_and(|service| service != backend)
+    }
+}
+
 enum AgentCommand {
     Prompt {
         conversation: Generation,
         text: String,
         /// Attached to the prompt, ready for the API (see `rcd_core::images`).
         images: Vec<Image>,
-        model: String,
-        effort: Option<String>,
+        /// The service it goes to, and no other.
+        config: AgentConfig,
     },
     Cancel,
     Reset,
     /// Continue a saved conversation.
     Restore {
         conversation: Generation,
-        meta: SessionMeta,
-        messages: Vec<serde_json::Value>,
+        saved: Box<Conversation>,
     },
 }
 
@@ -213,6 +223,9 @@ enum AgentCommand {
 enum Update {
     Host(HostEvent),
     Net(NetStatus),
+    /// A turn begins, in a conversation that has spent this so far. With what the user should
+    /// know when it does not simply go on (see `Chat::prepare`).
+    Started(Generation, Usage, Option<String>),
     Agent(Generation, AgentEvent),
     TurnDone(Generation, Option<String>),
     Restored(Generation),
@@ -244,15 +257,19 @@ pub struct Workspace {
     pub host_log: Vec<Activity>,
     pub host_error: Option<String>,
     pub recent_hosts: Vec<recent_hosts::RecentHost>,
-    /// Where Claude runs (the Claude Code CLI or the API) and the API key, as saved in
-    /// `claude.json`.
+    /// The AI service and the Anthropic API key, as saved in `claude.json`.
     pub claude: ClaudeSettings,
+    /// The OpenAI API key; `None` until the credential store was asked for it, which is only
+    /// done when that service is chosen.
+    pub openai_key: Option<OpenAiKey>,
+    /// The credential store is working on something, or waiting for the user.
+    pub vault_busy: bool,
     /// Whether that service answered the last check; `None` while checking.
-    pub claude_online: Option<bool>,
+    pub service_online: Option<bool>,
     /// The Claude Code CLI's version, when the last check found it.
-    pub claude_version: Option<String>,
+    pub service_version: Option<String>,
     /// Ignores a check that finishes after the settings changed.
-    claude_check: u64,
+    service_check: u64,
     pub api_key_field: Entity<TextField>,
     /// The key field is open although a key is saved ("Trocar").
     pub editing_api_key: bool,
@@ -277,9 +294,9 @@ pub struct Workspace {
     pub models_error: Option<SharedString>,
     /// The chosen model's ID.
     pub model: String,
-    /// The chosen effort; `effort` is the one in use.
-    pub effort_ix: usize,
-    /// What Claude may do on the host (the access menu). A choice lasts while the app is open,
+    /// The chosen effort, `None` for the default; `effort` is the one in use.
+    pub chosen_effort: Option<String>,
+    /// What the AI may do on the host (the access menu). A choice lasts while the app is open,
     /// across connections too; the title bar shows a narrower mode.
     pub access: Access,
     pub id_copied: bool,
@@ -333,7 +350,7 @@ impl Workspace {
                 .mono()
                 .only(|c| c.is_ascii_digit() || c == ' ' || c == '-')
         });
-        let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx).accepts_images());
+        let composer = cx.new(|cx| TextField::new("Peça algo à IA na máquina remota…", true, cx).accepts_images());
         let tree_filter = cx.new(|cx| TextField::new("Filtrar arquivos…", false, cx));
         let api_key_field = cx.new(|cx| TextField::new("sk-ant-…", false, cx).mono().masked());
         let selection = cx.new(TextSelection::new);
@@ -385,12 +402,7 @@ impl Workspace {
         let identity = identity::load_or_create().unwrap_or_else(|_| Identity::generate());
         let my_id = identity.id.clone();
         let claude = ClaudeSettings::load();
-        let config = AgentConfig::from_settings(&claude);
-        let effort_ix = config
-            .effort
-            .as_deref()
-            .and_then(|e| EFFORTS.iter().position(|x| *x == e))
-            .unwrap_or(DEFAULT_EFFORT);
+        let config = AgentConfig::from_settings(&claude, &OpenAiKey::default());
         let menus = crate::menus::MenuState::new(window, cx);
 
         let mut this = Self {
@@ -414,9 +426,11 @@ impl Workspace {
             host_error: None,
             recent_hosts: Vec::new(),
             claude,
-            claude_online: None,
-            claude_version: None,
-            claude_check: 0,
+            openai_key: None,
+            vault_busy: false,
+            service_online: None,
+            service_version: None,
+            service_check: 0,
             api_key_field,
             editing_api_key: false,
             id_field,
@@ -431,10 +445,10 @@ impl Workspace {
             connection: Generation::default(),
             conversation: Generation::default(),
             history_request: Generation::default(),
-            models: with_model(models::fallback(), &config.model),
+            models: with_model(models::fallback(config.backend), &config.model),
             models_error: None,
             model: config.model,
-            effort_ix,
+            chosen_effort: config.effort,
             access: Access::default(),
             id_copied: false,
             _id_copied_reset: None,
@@ -476,7 +490,7 @@ impl Workspace {
         this.list_recent_hosts(cx);
         this.start_host(window, cx);
         this.check_permissions(None, cx);
-        this.check_claude_status(cx);
+        this.check_service(cx);
         this.start_update_checks(cx);
         this.id_field.update(cx, |f, _| f.focus(window));
         this
@@ -513,6 +527,14 @@ impl Workspace {
         match update {
             Update::Host(ev) => self.on_host_event(ev, window, cx),
             Update::Net(status) => self.net = status,
+            Update::Started(id, usage, notice) if current(id) => {
+                if let Some(remote) = self.remote_mut() {
+                    remote.conversation_usage = usage;
+                    if let Some(text) = notice {
+                        remote.thread.push(ThreadItem::Notice { text, error: false });
+                    }
+                }
+            }
             Update::Agent(id, ev) if current(id) => self.on_agent_event(ev, window, cx),
             Update::Restored(id) if current(id) => {
                 if let Some(remote) = self.remote_mut() {
@@ -562,11 +584,32 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Claude check, permissions & self-update
+    // AI service, permissions & self-update
 
     /// The settings in effect: the saved ones, with environment overrides (`RCD_BACKEND`...).
-    pub fn claude_config(&self) -> AgentConfig {
-        AgentConfig::from_settings(&self.claude)
+    pub fn agent_config(&self) -> AgentConfig {
+        let Some(key) = &self.openai_key else {
+            let mut config = AgentConfig::from_settings(&self.claude, &OpenAiKey::default());
+            if config.backend == Backend::OpenAi {
+                config.target = Target::Blocked("Ainda estou lendo a chave da OpenAI salva neste computador.".into());
+            }
+            return config;
+        };
+        AgentConfig::from_settings(&self.claude, key)
+    }
+
+    /// The OpenAI service is in use, and its key is not known yet.
+    pub fn reading_key(&self) -> bool {
+        self.openai_key.is_none() && self.agent_config().backend == Backend::OpenAi
+    }
+
+    /// What the next prompt goes out with: one service, its model and effort.
+    pub fn prompt_config(&self) -> AgentConfig {
+        AgentConfig {
+            model: self.model.clone(),
+            effort: self.effort().map(String::from),
+            ..self.agent_config()
+        }
     }
 
     /// A fresh list from the service. The chosen model stays, unless the service does not have
@@ -578,7 +621,7 @@ impl Workspace {
                 if env {
                     listed = with_model(listed, &self.model);
                 } else if !listed.iter().any(|m| m.id == self.model) {
-                    if let Some(model) = models::preferred(&listed) {
+                    if let Some(model) = models::preferred(self.agent_config().backend, &listed) {
                         self.model.clone_from(&model.id);
                     }
                 }
@@ -594,33 +637,44 @@ impl Workspace {
         known.map_or(&self.model, |m| &m.name).clone().into()
     }
 
-    pub fn accepts_effort(&self, ix: usize) -> bool {
-        let model = self.models.iter().find(|m| m.id == self.model);
-        model.is_none_or(|m| m.accepts_effort(EFFORTS[ix]))
+    fn chosen_model(&self) -> ModelInfo {
+        let known = self.models.iter().find(|m| m.id == self.model);
+        known.cloned().unwrap_or_else(|| ModelInfo::unlisted(&self.model))
     }
 
-    /// The effort in use, as an index into `EFFORTS`: the chosen one, or the nearest below (else
-    /// above) that the model accepts.
-    pub fn effort(&self) -> usize {
-        let below = (0..=self.effort_ix).rev();
-        let above = self.effort_ix + 1..EFFORTS.len();
-        below.chain(above).find(|&ix| self.accepts_effort(ix)).unwrap_or(self.effort_ix)
+    /// The efforts to choose from, the default first (see `models::efforts`).
+    pub fn efforts(&self) -> Vec<Option<&'static str>> {
+        models::efforts(self.agent_config().backend, &self.chosen_model())
+    }
+
+    /// The effort in use: the chosen one, or the nearest that the model accepts.
+    pub fn effort(&self) -> Option<&'static str> {
+        let backend = self.agent_config().backend;
+        models::effort(backend, &self.chosen_model(), self.chosen_effort.as_deref())
     }
 
     /// Looks for the Claude Code CLI (and asks its version), or checks the API key against the
     /// API (free), and refreshes the list of models.
-    pub fn check_claude_status(&mut self, cx: &mut Context<Self>) {
-        self.claude_online = None;
-        self.claude_check += 1;
-        let seq = self.claude_check;
-        let config = self.claude_config();
+    pub fn check_service(&mut self, cx: &mut Context<Self>) {
+        self.service_online = None;
+        self.service_check += 1;
+        let seq = self.service_check;
+        let config = self.agent_config();
+        let openai = config.backend == Backend::OpenAi;
+        let placeholder = if openai { "sk-…" } else { "sk-ant-…" };
+        self.api_key_field.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
+        if openai && self.openai_key.is_none() {
+            // With the key at hand, or without one, it comes back here.
+            self.use_vault(|vault| Ok(OpenAiKey::read(vault)), None, cx);
+            return;
+        }
         let check = self.rt.spawn(async move { agent::check(&config).await });
-        let config = self.claude_config();
+        let config = self.agent_config();
         let listing = self.rt.spawn(async move { models::list(&config).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let Ok(listed) = listing.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.claude_check == seq {
+                if this.service_check == seq {
                     this.set_models(listed);
                     cx.notify();
                 }
@@ -630,9 +684,9 @@ impl Workspace {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let found = check.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
-                if this.claude_check == seq {
-                    this.claude_online = Some(found.is_some());
-                    this.claude_version = found.filter(|v| !v.is_empty());
+                if this.service_check == seq {
+                    this.service_online = Some(found.is_some());
+                    this.service_version = found.filter(|v| !v.is_empty());
                     cx.notify();
                 }
             });
@@ -641,20 +695,34 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Applies to the next connection; a session keeps the service it started with.
+    /// Applies to the next prompt. A conversation under way goes on in a copy (see `Chat`).
     pub fn set_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
         if self.claude.backend == backend {
             return;
         }
-        let msg = match backend {
-            Backend::ClaudeCode => "Usando o Claude Code CLI",
-            Backend::Anthropic => "Usando API da Anthropic",
-            // Not offered until they work.
-            Backend::CodexCli | Backend::OpenAi => return,
-        };
+        let before = self.agent_config().backend;
         self.claude.backend = backend;
         self.editing_api_key = false;
-        self.save_claude_settings(Some((msg, theme::ACCENT)), cx);
+        // One typed for the other service.
+        self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+        let config = self.agent_config();
+        let claude = |backend| matches!(backend, Backend::ClaudeCode | Backend::Anthropic);
+        if config.backend != before && !(claude(before) && claude(config.backend)) {
+            // The models and efforts are other ones.
+            self.models = with_model(models::fallback(config.backend), &config.model);
+            self.models_error = None;
+            self.model = config.model;
+            self.chosen_effort = config.effort;
+        }
+        let service = backend.service();
+        let feedback = if config.backend != backend {
+            ("A variável RCD_BACKEND prevalece sobre esta escolha".into(), theme::YELLOW)
+        } else if self.remote().is_some_and(|r| r.goes_to_a_copy(backend)) {
+            (format!("A próxima mensagem continua n{service}, em uma cópia"), theme::ACCENT)
+        } else {
+            (format!("Usando {service}"), theme::ACCENT)
+        };
+        self.save_settings(Some(feedback), cx);
     }
 
     pub fn save_api_key(&mut self, cx: &mut Context<Self>) {
@@ -662,16 +730,74 @@ impl Workspace {
         if key.is_empty() {
             return;
         }
+        if self.agent_config().backend == Backend::OpenAi {
+            let feedback = ("Chave da OpenAI salva", "A chave vale só até fechar o app");
+            self.use_vault(move |vault| OpenAiKey::save(vault, &key), Some(feedback), cx);
+            return;
+        }
         self.claude.api_key = Some(key);
         self.editing_api_key = false;
         self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
-        self.save_claude_settings(Some(("Chave da API salva", theme::GREEN)), cx);
+        self.save_settings(Some(("Chave da API salva".into(), theme::GREEN)), cx);
     }
 
     pub fn remove_api_key(&mut self, cx: &mut Context<Self>) {
+        if self.agent_config().backend == Backend::OpenAi {
+            let feedback = ("Chave da OpenAI removida", "A chave saiu do app, mas pode continuar salva");
+            self.use_vault(|vault| Ok(OpenAiKey::remove(vault)), Some(feedback), cx);
+            return;
+        }
         self.claude.api_key = None;
         self.editing_api_key = false;
-        self.save_claude_settings(Some(("Chave da API removida", theme::YELLOW)), cx);
+        self.save_settings(Some(("Chave da API removida".into(), theme::YELLOW)), cx);
+    }
+
+    /// Reads or changes the OpenAI key, one operation at a time and off the window's thread: the
+    /// system may ask the user something first. `feedback` is for when the store did it, and
+    /// for when it failed.
+    fn use_vault(
+        &mut self,
+        work: impl FnOnce(&dyn Vault) -> Result<OpenAiKey, VaultError> + Send + 'static,
+        feedback: Option<(&'static str, &'static str)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_busy {
+            return;
+        }
+        self.vault_busy = true;
+        let work = self.rt.spawn_blocking(move || work(&SystemVault));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.vault_busy = false;
+                match result {
+                    Ok(Ok(key)) => {
+                        if let Some((done, failed)) = feedback {
+                            this.editing_api_key = false;
+                            this.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+                            match key.failure() {
+                                Some(e) => this.show_toast(format!("{failed}: {e}"), theme::YELLOW, cx),
+                                None => this.show_toast(done, theme::GREEN, cx),
+                            }
+                        }
+                        this.openai_key = Some(key);
+                        this.check_service(cx);
+                    }
+                    // What was typed is no key: it stays in the field.
+                    Ok(Err(e)) => this.show_toast(e.to_string(), theme::RED, cx),
+                    Err(e) => {
+                        // Not asked again and again.
+                        if this.openai_key.is_none() {
+                            this.openai_key = Some(OpenAiKey::default());
+                        }
+                        this.show_toast(format!("Falha ao usar a chave da OpenAI. {e}"), theme::RED, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn edit_api_key(&mut self, editing: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,13 +809,13 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save_claude_settings(&mut self, feedback: Option<(&'static str, u32)>, cx: &mut Context<Self>) {
+    fn save_settings(&mut self, feedback: Option<(String, u32)>, cx: &mut Context<Self>) {
         if let Err(e) = self.claude.save() {
             self.show_toast(format!("Não foi possível salvar: {e:#}"), theme::RED, cx);
         } else if let Some((msg, accent)) = feedback {
             self.show_toast(msg, accent, cx);
         }
-        self.check_claude_status(cx);
+        self.check_service(cx);
     }
 
     pub fn check_permissions(&mut self, action: Option<rcd_core::permissions::Action>, cx: &mut Context<Self>) {
@@ -853,7 +979,7 @@ impl Workspace {
                 self.hosting_screen = screen;
                 self.log_host(format!("{client_name} conectou de {} ({})", peer.ip().to_canonical(), path.label()));
                 if screen {
-                    self.log_host("o Claude pode ver a tela e usar o mouse e o teclado".into());
+                    self.log_host("a IA pode ver a tela e usar o mouse e o teclado".into());
                 }
             }
             HostEvent::ScreenStopped => self.hosting_screen = false,
@@ -1013,7 +1139,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Takes the screen back from Claude for the rest of the session.
+    /// Takes the screen back from the AI for the rest of the session.
     pub fn stop_screen_control(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = &self.host {
             host.stop_screen();
@@ -1217,12 +1343,8 @@ impl Workspace {
         });
         session.set_access(self.access);
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
-        let mut config = self.claude_config();
-        config.model.clone_from(&self.model);
-        config.effort = Some(EFFORTS[self.effort()].into());
-        let agent = Agent::new(config, &info);
-        self.rt
-            .spawn(agent_loop(agent, info.clone(), session.clone(), self.saves.clone(), agent_rx, tx));
+        let chat = Chat::new(info.clone());
+        self.rt.spawn(agent_loop(chat, session.clone(), self.saves.clone(), agent_rx, tx));
         self.pump(rx, Some(connection), window, cx);
 
         let remote = Box::new(Remote {
@@ -1234,6 +1356,8 @@ impl Workspace {
             agent: agent_tx,
             running: false,
             thread: Thread::default(),
+            author: SharedString::default(),
+            service: None,
             tabs: Vec::new(),
             active_tab: None,
             terminal: None,
@@ -1255,7 +1379,7 @@ impl Workspace {
         self.find.open = false;
         self.find.clear();
         self.load_dir(root, cx);
-        self.check_claude_status(cx);
+        self.check_service(cx);
         if self.modal() {
             self.previous_focus = Some(self.composer.focus_handle(cx));
         } else {
@@ -1263,17 +1387,22 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn restore_agent(&mut self, meta: SessionMeta, messages: Vec<serde_json::Value>, thread: Thread, cx: &mut Context<Self>) {
+    pub(crate) fn restore_agent(&mut self, saved: Box<Conversation>, thread: Thread, cx: &mut Context<Self>) {
         let conversation = self.conversation;
+        let backend = self.agent_config().backend;
         let Some(remote) = self.remote_mut() else { return };
-        let text = format!("Conversa retomada: {}", meta.title);
+        let meta = &saved.index.meta;
+        let mut text = format!("Conversa retomada: {}", meta.title);
+        if saved.recovered {
+            text.push_str(". A última parte salva não pôde ser lida: ela continua do trecho anterior.");
+        }
+        if let Resume::Copy { clean: false } = saved.resume(backend, &remote.info) {
+            text.push_str(&format!(". A próxima mensagem continua n{}, em uma cópia.", backend.service()));
+        }
+        let service = saved.index.backend.unwrap_or(Backend::ClaudeCode);
         let usage = meta.usage;
         let id = meta.id.clone();
-        let command = AgentCommand::Restore {
-            conversation,
-            meta,
-            messages,
-        };
+        let command = AgentCommand::Restore { conversation, saved };
         if remote.agent.send(command).is_err() {
             remote.running = false;
             remote.restoring = false;
@@ -1281,6 +1410,7 @@ impl Workspace {
             return;
         }
         remote.thread = thread;
+        remote.service = Some(service);
         remote.conversation_usage = usage;
         remote.session_id = Some(id);
         remote.thread.push(ThreadItem::Notice { text, error: false });
@@ -1391,7 +1521,6 @@ impl Workspace {
             return;
         }
         let text = self.composer.read(cx).text().trim().to_string();
-        let (model, effort) = (self.model.clone(), EFFORTS[self.effort()].to_string());
         // Not while an attachment is still being prepared: it would go with the next prompt.
         let attaching = self.attaching > 0;
         let has_images = !self.attachments.is_empty();
@@ -1399,9 +1528,18 @@ impl Workspace {
         if (text.is_empty() && !has_images) || attaching || remote.running || remote.closed.is_some() {
             return;
         }
+        let config = self.prompt_config();
+        if let Some(problem) = config.problem() {
+            // The message stays in its box, for when this is solved.
+            self.show_toast(problem, theme::RED, cx);
+            return;
+        }
+        let author = crate::thread::author_label(Some(config.backend), &self.model_name());
         let conversation = self.conversation;
         let attachments = std::mem::take(&mut self.attachments);
         let Some(remote) = self.remote_mut() else { return };
+        remote.author = author;
+        remote.service = Some(config.backend);
         remote.thread.push(ThreadItem::User {
             text: text.clone(),
             images: attachments.iter().map(|a| a.preview.clone()).collect(),
@@ -1414,8 +1552,7 @@ impl Workspace {
             conversation,
             text: text.clone(),
             images: attachments.into_iter().map(|a| a.image).collect(),
-            model,
-            effort: Some(effort),
+            config,
         });
         if text.is_empty() {
             self.composer.update(cx, |f, _| f.focus(window));
@@ -1514,15 +1651,18 @@ impl Workspace {
                 }
             }
             AgentEvent::TextDelta(text) => match remote.thread.last() {
-                Some(ThreadItem::Assistant(_)) => {
+                Some(ThreadItem::Assistant { .. }) => {
                     let last = remote.thread.len() - 1;
                     remote.thread.update(last, |item| {
-                        if let ThreadItem::Assistant(s) = item {
-                            s.push_str(&text);
+                        if let ThreadItem::Assistant { text: shown, .. } = item {
+                            shown.push_str(&text);
                         }
                     });
                 }
-                _ => remote.thread.push(ThreadItem::Assistant(text)),
+                _ => {
+                    let author = remote.author.clone();
+                    remote.thread.push(ThreadItem::Assistant { text, author });
+                }
             },
             AgentEvent::ToolStarted { id, name, input } => {
                 if name == "read" {
@@ -1842,47 +1982,40 @@ impl Drop for Saving {
     }
 }
 
-/// Runs the agent for one remote session, and saves the conversation after every turn (see
-/// `history`), whatever way the turn ended.
+/// Runs the conversations of one remote session, and saves after every turn, whatever way the
+/// turn ended.
 async fn agent_loop(
-    mut agent: Agent,
-    info: HostInfo,
+    mut chat: Chat,
     session: RemoteSession,
     saves: Saves,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
-    // The saved conversation; `None` until the first prompt of a new one.
-    let mut record: Option<SessionMeta> = None;
     while let Some(command) = commands.recv().await {
         match command {
-            AgentCommand::Reset => {
-                agent.clear_history();
-                record = None;
-                continue;
-            }
-            AgentCommand::Restore {
-                conversation,
-                meta,
-                messages,
-            } => {
-                agent.restore(messages);
-                agent.set_cli_session(meta.cli_session.clone());
-                record = Some(meta);
+            AgentCommand::Reset => chat.clear(),
+            AgentCommand::Restore { conversation, saved } => {
+                chat.open(*saved);
                 let _ = updates.send(Update::Restored(conversation));
-                continue;
             }
-            AgentCommand::Cancel => continue,
+            AgentCommand::Cancel => {}
             AgentCommand::Prompt {
                 conversation,
                 text,
                 images,
-                model,
-                effort,
+                config,
             } => {
-                let meta = record.get_or_insert_with(|| SessionMeta::new(&info, &text, images.len(), &model));
-                meta.model.clone_from(&model);
-                agent.set_model(model, effort);
+                let started = match chat.prepare(config, &text, images.len()) {
+                    Ok(notice) => {
+                        let spent = chat.meta().map(|meta| meta.usage).unwrap_or_default();
+                        Update::Started(conversation, spent, notice)
+                    }
+                    Err(e) => {
+                        let _ = updates.send(Update::TurnDone(conversation, Some(format!("{e:#}"))));
+                        continue;
+                    }
+                };
+                let _ = updates.send(started);
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let forward = {
                     let updates = updates.clone();
@@ -1899,7 +2032,7 @@ async fn agent_loop(
                 };
                 let mut reset_after = false;
                 let error = tokio::select! {
-                    result = agent.run_turn(&text, &images, &session, &tx) => result.err().map(|e| format!("{e:#}")),
+                    result = chat.run_turn(&text, &images, &session, &tx) => result.err().map(|e| format!("{e:#}")),
                     _ = async {
                         loop {
                             match commands.recv().await {
@@ -1917,38 +2050,26 @@ async fn agent_loop(
                 let usage = forward.await.unwrap_or_default();
                 // Before the turn looks finished: whoever quits right then waits for this save.
                 let saving = saves.begin();
+                let completed = error.is_none();
                 // Let the UI finish the turn now. Keep saves ordered before the next command.
                 let closed = updates.send(Update::TurnDone(conversation, error)).is_err();
-                if let Some(meta) = record.as_mut() {
-                    meta.turns += 1;
-                    meta.usage.add(&usage);
-                    meta.updated_at = history::now();
-                    meta.cli_session = agent.cli_session().map(str::to_owned);
-                    let saved = save_conversation(meta.clone(), agent.shared_messages()).await;
-                    drop(saving);
-                    let _ = updates.send(Update::Saved(conversation, meta.title.clone(), Box::new(saved)));
+                let saved = match history::dir() {
+                    Ok(root) => chat.save(&root, &usage, completed).await,
+                    Err(e) => Err(e),
+                };
+                drop(saving);
+                if let Some(saved) = saved.map_err(|e| format!("{e:#}")).transpose() {
+                    let title = chat.meta().map(|meta| meta.title.clone()).unwrap_or_default();
+                    let _ = updates.send(Update::Saved(conversation, title, Box::new(saved)));
                 }
                 if reset_after {
-                    agent.clear_history();
-                    record = None;
+                    chat.clear();
                 }
                 if closed {
                     break;
                 }
             }
         }
-    }
-}
-
-/// Off the async threads: a conversation with images is megabytes of JSON.
-async fn save_conversation(meta: SessionMeta, messages: Arc<Vec<serde_json::Value>>) -> Result<SessionMeta, String> {
-    if messages.is_empty() {
-        return Err("a conversa ainda não tem mensagens".into());
-    }
-    match tokio::task::spawn_blocking(move || history::save(&meta, &messages).map(|()| meta)).await {
-        Ok(Ok(meta)) => Ok(meta),
-        Ok(Err(e)) => Err(format!("{e:#}")),
-        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -2249,7 +2370,7 @@ impl Workspace {
 
     fn render_approval(&self, req: &ConnectionRequest, cx: &mut Context<Self>) -> impl IntoElement {
         let who = format!(
-            "{} ({}, {}) quer acessar este computador com o Claude.",
+            "{} ({}, {}) quer acessar este computador com uma IA.",
             req.client_name,
             req.client_os,
             req.path.label()
@@ -2575,14 +2696,10 @@ mod tests {
     }
 
     #[test]
-    fn effort_menu_default_is_the_agents() {
-        assert_eq!(EFFORTS[DEFAULT_EFFORT], agent::DEFAULT_EFFORT);
-    }
-
-    #[test]
     fn a_model_asked_for_is_always_listed() {
-        let listed = with_model(models::fallback(), agent::DEFAULT_MODEL);
-        assert_eq!(listed, models::fallback());
+        let fallback = || models::fallback(Backend::ClaudeCode);
+        let listed = with_model(fallback(), agent::DEFAULT_MODEL);
+        assert_eq!(listed, fallback());
         let listed = with_model(listed, "claude-novo");
         assert_eq!(listed[0], ModelInfo::unlisted("claude-novo"));
     }

@@ -217,7 +217,7 @@ fn within_hard_limits(bytes: &[u8], budget: Budget) -> Result<Prepared> {
     let data = jpeg(&small, *JPEG_QUALITIES.last().unwrap_or(&20))?;
     if data.len() > budget.max_bytes {
         bail!(
-            "the image is still too large for Claude after compressing it ({})",
+            "the image is still too large for the AI after compressing it ({})",
             size_label(data.len())
         );
     }

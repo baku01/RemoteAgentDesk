@@ -4,8 +4,8 @@
 
 # RemoteAgentDesk
 
-**Acesso remoto por ID, como o AnyDesk, mas operado pelo Claude.**<br>
-Você conversa com o Claude na sua máquina, e ele lê, edita e executa comandos na máquina remota.
+**Acesso remoto por ID, como o AnyDesk, mas operado por uma IA.**<br>
+Você conversa com o Claude ou com um modelo da OpenAI na sua máquina, e a IA lê, edita e executa comandos na máquina remota.
 
 [![CI/CD](https://github.com/baku01/RemoteAgentDesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baku01/RemoteAgentDesk/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/baku01/RemoteAgentDesk?label=release&color=d97757)](https://github.com/baku01/RemoteAgentDesk/releases/latest)
@@ -28,7 +28,8 @@ controla conversa com o **Claude, rodando na própria máquina**, e cada ferrame
 vivo e pode encerrar quando quiser.
 
 - **Conexão por ID de 9 dígitos**, direta e criptografada (QUIC), sem servidor intermediário.
-- **Claude Code CLI** com a sua conta do Claude, ou a **API da Anthropic** com a sua chave.
+- **Claude Code CLI** com a sua conta do Claude, ou a **API da Anthropic** ou a **API da OpenAI** com a
+  sua chave.
 - **Interface nativa em Rust** ([GPUI](https://gpui.rs)): thread do Claude, editor com os arquivos
   remotos, árvore de arquivos e terminal remoto interativo.
 - **Aceite em um clique**, que já inclui arquivos, comandos e tela, e registro de atividade ao vivo.
@@ -76,6 +77,8 @@ O app do macOS é assinado com um certificado próprio do projeto
   `RCD_CLAUDE_PATH`.
 - **Uma chave da API da Anthropic** ([console.anthropic.com](https://console.anthropic.com)),
   cobrada por token.
+- **Uma chave da API da OpenAI** ([platform.openai.com/api-keys](https://platform.openai.com/api-keys)),
+  cobrada por token na conta da chave. A assinatura do ChatGPT não cobre esse uso.
 
 **No computador remoto:** só o RemoteAgentDesk aberto. Ele não precisa de Claude, Office ou
 Python.
@@ -97,8 +100,9 @@ instruções ou um botão para solicitar a permissão. Nenhuma é exigida para a
 
 1. **No computador remoto**, abra o app e informe o **ID de 9 dígitos** da tela inicial a quem vai
    acessar.
-2. **No seu computador**, confira o cartão **Claude** da tela inicial. Ele deve mostrar
-   "Claude Code *x.y.z* pronto" ou, no modo API, "chave aceita".
+2. **No seu computador**, escolha o serviço de IA na tela inicial: **Claude Code CLI**, **API da
+   Anthropic** ou **API da OpenAI**. O cartão deve mostrar "Claude Code *x.y.z* pronto" ou, com uma
+   API, "chave aceita".
 3. Digite o ID em **Conectar a outro computador** e clique em **Conectar**.
 4. **No remoto**, a pessoa clica em **Aceitar**. Não há mais nada a marcar, conferir ou confirmar: o
    aceite vale para arquivos, comandos, tela, mouse e teclado, até a sessão ser encerrada.
@@ -118,7 +122,7 @@ a operação em andamento. Mudanças já feitas permanecem e processos externos 
 flowchart TB
     subgraph Sua["Seu computador (controlador)"]
         APP["RemoteAgentDesk"] <-->|"stream-json (stdin/stdout)<br>ferramentas via MCP"| CLI["Claude Code CLI<br>(claude -p)"]
-        APP -.->|"ou HTTPS"| API["API da Anthropic"]
+        APP -.->|"ou HTTPS"| API["API da Anthropic<br>ou API da OpenAI"]
     end
     subgraph Remota["Computador remoto (host)"]
         HOST["RemoteAgentDesk"] --> FS["Arquivos, comandos, Office e tela"]
@@ -148,10 +152,15 @@ flowchart TB
    `edit`, `bash`, `list`, `grep`, `glob`, as de Office e as de tela) executa no host. O host vê
    tudo ao vivo e pode **encerrar a sessão** a qualquer momento.
 
-### Onde o Claude roda
+### Onde a IA roda
 
-No cartão **Claude** da tela inicial você escolhe entre duas opções. A escolha vale a partir da
-próxima conexão.
+Você escolhe entre três serviços, na tela inicial ou no menu abaixo do campo de mensagem. A escolha
+vale a partir da próxima mensagem. Cada mensagem vai só para o serviço escolhido: se ele não estiver
+disponível, o app mostra o motivo e não envia nada a outro.
+
+Trocar de serviço no meio de uma conversa a continua em uma **cópia**, sem perguntar. O novo serviço
+recebe o texto anterior, sem as imagens, e a conversa original fica salva como estava. Entre o Claude
+Code CLI e a API da Anthropic também é assim.
 
 **Claude Code CLI** (padrão) usa o `claude` instalado no seu computador, com o login ou provedor
 configurado no CLI. A integração segue a do Claude Agent SDK e do T3 Code:
@@ -184,11 +193,27 @@ seu usuário. Para gastar menos, o app:
   o cache se refazer uma vez por lote e não a cada captura;
 - em falhas transitórias (429, 500, 502, 503, 504 ou 529), tenta de novo até 3 vezes.
 
-Nos dois modos:
+**API da OpenAI** faz chamadas diretas à Responses API, em `api.openai.com`.
+
+- **Cobrança:** por token, na conta da chave, separada da assinatura do ChatGPT. O app mostra os
+  tokens, não o preço. Cada pedido leva a conversa inteira, então conversas longas gastam mais, e em
+  alguns modelos um pedido com mais de 272 mil tokens de entrada tem preço maior. Os resultados de
+  ferramentas têm o mesmo corte de 50 mil unidades, mas as imagens antigas não são removidas.
+- **Chave:** cole-a na tela inicial. Ela fica no cofre do sistema (app Chaves no macOS, Gerenciador
+  de Credenciais no Windows), nunca num arquivo do app. Se o cofre não estiver disponível, a chave
+  vale só até fechar o app, e a tela inicial avisa. Sem chave salva, vale `OPENAI_API_KEY`.
+- **Dados:** os pedidos usam `store: false`. O estado da conversa, com o raciocínio cifrado pela
+  OpenAI, fica no seu computador e volta a cada pedido.
+- **Modelos e esforço:** a lista mostra os modelos que o app conhece e que a sua chave acessa. O
+  esforço começa em **padrão do modelo**, e alguns modelos aceitam `none`, sem raciocínio.
+- **Falhas:** quando a API pede para esperar ou está sobrecarregada, o app tenta de novo até 2 vezes.
+
+Nos três serviços:
 
 - cada turno termina com uma linha de consumo: tokens de entrada (com a parte lida do cache), de
   saída e o total da conversa;
-- o esforço padrão é `medium`. Com `high` ou mais, o Claude pensa mais a cada pedido, e o
+- cada resposta mostra quem respondeu, com o modelo;
+- com o Claude, o esforço padrão é `medium`. Com `high` ou mais, a IA pensa mais a cada pedido, e o
   raciocínio conta como saída.
 
 ## Recursos em detalhe
@@ -272,15 +297,18 @@ clicar.
 ### Conversas salvas
 
 Toda conversa é salva ao fim de cada turno, mesmo interrompido ou com erro, em
-`sessions/<id>/` na pasta de configuração: `session.json` (título, computador, datas, mensagens,
-tokens) e `messages.json` (o histórico no formato da Messages API, com as imagens). Os arquivos são
-gravados ao lado e renomeados por cima, com permissão só do seu usuário.
+`sessions/<id>/` na pasta de configuração: `session.json` (título, computador, datas, serviço,
+tokens) e `snapshot-<revisão>.json` (as mensagens, com as imagens, e o estado próprio do serviço). Os
+arquivos são gravados ao lado e renomeados por cima, com permissão só do seu usuário. Conversas de
+versões anteriores (`messages.json`) continuam abrindo. Ao continuar uma delas, o app grava uma
+conversa nova e mantém a antiga.
 
 Na tela inicial, **Conversas salvas** lista as mais recentes. Clicar abre a conversa para leitura,
-sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, o Claude continua de onde
-parou, com o histórico salvo. O CLI retoma a mesma sessão quando disponível. Após um turno pela
-API, o app descarta o ID anterior do CLI. Sem ID ou se a sessão não for encontrada, o CLI recebe
-o contexto recente em texto, sem as imagens. O ícone de lixeira apaga a conversa.
+sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, a IA continua de onde
+parou, com o histórico salvo. Se o serviço escolhido for outro, ela continua em uma cópia. O CLI
+retoma a mesma sessão quando disponível. Sem ela, recebe o contexto recente em texto, sem as imagens.
+Se a pasta de trabalho do computador remoto mudou, a próxima mensagem começa uma conversa nova. O
+ícone de lixeira apaga a conversa.
 
 ### Controle da tela
 
@@ -360,15 +388,16 @@ prevalecem sobre a interface.
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `RCD_BACKEND` | o escolhido no app | `cli` ou `anthropic`. Com outro valor, nada é enviado e o app mostra o motivo |
+| `RCD_BACKEND` | o escolhido no app | `cli`, `anthropic` ou `openai`. Com outro valor, nada é enviado e o app mostra o motivo |
 | `RCD_CLAUDE_PATH` | procurado no `PATH` | Caminho do executável `claude` |
-| `ANTHROPIC_API_KEY` | nenhum | Chave da API, quando nenhuma foi salva no app |
-| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API |
-| `RCD_MODEL` | `claude-opus-5-5` | ID do modelo inicial. A lista no app vem do próprio Claude Code CLI ou da API |
-| `RCD_EFFORT` | `medium` | Esforço inicial: `low`, `medium`, `high`, `xhigh` ou `max` |
+| `ANTHROPIC_API_KEY` | nenhum | Chave da API da Anthropic, quando nenhuma foi salva no app |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API da Anthropic. O da OpenAI é fixo |
+| `OPENAI_API_KEY` | nenhum | Chave da API da OpenAI, quando nenhuma foi salva no app |
+| `RCD_MODEL` | `claude-opus-5-5`; na OpenAI, `gpt-6.2-sol` | ID do modelo inicial, que precisa ser do serviço em uso. A lista no app vem do próprio serviço |
+| `RCD_EFFORT` | `medium`; na OpenAI, o padrão do modelo | Esforço inicial: `low`, `medium`, `high`, `xhigh` ou `max`. Alguns modelos da OpenAI aceitam `none` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
-| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), a escolha do Claude (`claude.json`), as conversas salvas (`sessions/`) e a pasta de trabalho do CLI (`claude-code/`) |
+| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), o serviço de IA escolhido e a chave da Anthropic (`claude.json`), as conversas salvas (`sessions/`) e a pasta de trabalho do CLI (`claude-code/`) |
 | `RCD_NO_UPDATE` | — | Desliga a atualização automática |
 
 ## Desenvolvimento
@@ -381,7 +410,7 @@ cargo run -p rcd-app                            # o app
 
 | Crate | Conteúdo |
 |---|---|
-| `crates/rcd-core` | Tudo o que não é janela, testado sem GPUI. Inclui protocolo, ID e rede (`net`: STUN, DHT, hole punching, mapeamento de porta, QUIC). Também descoberta na rede local, host (aceite, ferramentas, PTY) e controlador. E ainda o agente (`agent`: API da Anthropic; `agent/cli`: Claude Code CLI), permissões e atualizador. |
+| `crates/rcd-core` | Tudo o que não é janela, testado sem GPUI. Inclui protocolo, ID e rede (`net`: STUN, DHT, hole punching, mapeamento de porta, QUIC). Também descoberta na rede local, host (aceite, ferramentas, PTY) e controlador. E ainda o agente (`agent`: API da Anthropic; `agent/cli`: Claude Code CLI; `agent/openai`: API da OpenAI), a conversa e a troca de serviço (`chat`), o histórico (`history`), permissões e atualizador. |
 | `crates/rcd-app` | A interface em GPUI: thread, editor, árvore, terminal, transferências e diálogo de aceite. |
 
 Os testes de ponta a ponta (`crates/rcd-core/tests/e2e.rs`) sobem host e controlador reais na

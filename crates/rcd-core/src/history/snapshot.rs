@@ -31,10 +31,10 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const ACTION_CHARS: usize = 400;
 
 /// Answers a call whose result was never saved.
-const UNKNOWN_EFFECT: &str = "[Interrupted: the result of this call was not saved. It may or may not have taken effect on the \
+pub(crate) const UNKNOWN_EFFECT: &str = "[Interrupted: the result of this call was not saved. It may or may not have taken effect on the \
      remote computer. Check the current state before deciding what to do, and do not simply repeat it.]";
-const LOST_PART: &str = "[The app could not read the last saved part of this conversation. Actions that are not listed above may \
-     already have been executed on the remote computer. Check the current state before acting.]";
+pub(crate) const LOST_PART: &str = "[The app could not read the last saved part of this conversation. Actions that are not listed above \
+     may already have been executed on the remote computer. Check the current state before acting.]";
 
 /// One save at a time: each reads the last revision and publishes the next.
 static SAVING: Mutex<()> = Mutex::new(());
@@ -66,6 +66,22 @@ pub struct Index {
     /// Which model answered, from which turn on. Kept by `save_in`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelUse>,
+    /// Who answers from which message on, in order. Kept by `chat`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<Author>,
+}
+
+/// Who wrote the answers in a stretch of a conversation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Author {
+    /// The first message of the stretch, which ends where the next one starts.
+    pub from: usize,
+    /// `None` when there was more than one, before a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Backend>,
+    /// Empty when it is not known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -124,7 +140,7 @@ pub enum Resume {
     Continue { note: Option<&'static str> },
     /// In a new thread that starts from `context`. `note` as above.
     Reconstruct { note: Option<&'static str> },
-    /// Version 1: ask which Claude service made it, then `Conversation::upgrade`.
+    /// Version 1, with a Claude service: goes on in a `Conversation::upgrade`.
     ConfirmLegacy,
     /// Read only here; it can go on in an `Index::copy`. `clean` when the remote computer or
     /// folder is another one, where the copy starts empty unless the user chooses otherwise.
@@ -163,7 +179,44 @@ impl Index {
             interrupted: false,
             reconstructed: false,
             models: Vec::new(),
+            authors: Vec::new(),
         }
+    }
+
+    /// The model `backend` answers with, from message `from` on.
+    pub fn answered_by(&mut self, from: usize, backend: Backend, model: &str) {
+        self.authors.retain(|author| author.from < from);
+        let same = |last: &Author| last.backend == Some(backend) && last.model == model;
+        if !self.authors.last().is_some_and(same) {
+            self.authors.push(Author {
+                from,
+                backend: Some(backend),
+                model: model.into(),
+            });
+        }
+    }
+
+    /// Everything in this conversation, as the first stretch of one that starts from it.
+    fn earlier_author(&self) -> Author {
+        let mut earlier = match self.authors.first() {
+            Some(first) => first.clone(),
+            // Version 1 was only made with Claude, and does not say with which models.
+            None => Author {
+                from: 0,
+                backend: Some(self.backend.unwrap_or(Backend::ClaudeCode)),
+                model: String::new(),
+            },
+        };
+        earlier.from = 0;
+        for author in &self.authors {
+            if author.backend != earlier.backend {
+                earlier.backend = None;
+            }
+            if author.model != earlier.model {
+                earlier.model.clear();
+            }
+        }
+        earlier
     }
 
     /// A new conversation after this one, with no usage and none of the service's state.
@@ -180,6 +233,7 @@ impl Index {
         };
         Self {
             parent_id: Some(self.meta.id.clone()),
+            authors: vec![self.earlier_author()],
             ..Self::new(meta, backend, effort)
         }
     }
@@ -236,6 +290,27 @@ impl Index {
 }
 
 impl Conversation {
+    /// The conversation as the thread showed it, in stretches with who answered in each.
+    pub fn stretches(&self) -> Vec<(Author, Vec<Entry>)> {
+        let only = [self.index.earlier_author()];
+        let authors = match self.index.authors.as_slice() {
+            [] => only.as_slice(),
+            authors => authors,
+        };
+        let ends = authors.iter().skip(1).map(|next| next.from).chain([self.messages.len()]);
+        let mut start = 0;
+        authors
+            .iter()
+            .zip(ends)
+            .map(|(author, end)| {
+                let end = end.clamp(start, self.messages.len());
+                let entries = transcript(&self.messages[start..end]);
+                start = end;
+                (author.clone(), entries)
+            })
+            .collect()
+    }
+
     /// What opening this conversation with `backend` on `host` allows.
     pub fn resume(&self, backend: Backend, host: &HostInfo) -> Resume {
         let meta = &self.index.meta;
@@ -256,9 +331,9 @@ impl Conversation {
         }
     }
 
-    /// A version 1 conversation as a new one, with all its messages, for the Claude service the
-    /// user confirmed. Its CLI session is left behind: it may have missed turns made through
-    /// the API. The CLI is given the messages as text instead.
+    /// A version 1 conversation as a new one, with all its messages, for the Claude service in
+    /// use. Its CLI session is left behind: it may have missed turns made through the API. The
+    /// CLI is given the messages as text instead.
     pub fn upgrade(self, backend: Backend, effort: Option<String>) -> Result<Self> {
         if self.index.schema_version >= SCHEMA_VERSION {
             bail!("esta conversa já está no formato atual");
@@ -269,6 +344,7 @@ impl Conversation {
             Backend::CodexCli | Backend::OpenAi => bail!("esta conversa foi feita com o Claude: continue em uma cópia"),
         };
         let mut index = self.index.child(backend, effort);
+        index.meta.turns = self.index.meta.turns;
         index.reconstructed = backend == Backend::ClaudeCode;
         Ok(Self {
             index,

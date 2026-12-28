@@ -1,14 +1,17 @@
-//! The agent loop. RemoteAgentDesk is the *harness*: Claude runs on this machine, and every
-//! tool it calls is executed on the remote host through the accepted session.
+//! The agent loop. RemoteAgentDesk is the *harness*: the model is driven from this machine, and
+//! every tool it calls is executed on the remote host through the accepted session.
 //!
-//! Claude runs one of two ways (`service` says which, and where its requests go):
+//! It runs one of these ways (`service` says which, and where its requests go):
 //! - `Backend::ClaudeCode` (the default): the CLI uses its configured login or provider.
 //!   It drives the conversation and calls our tools through an in-process MCP server (see `cli`).
 //! - `Backend::Anthropic`: `round` calls the Messages API directly (see `anthropic`), billed per
 //!   token to the user's API key. We request automatic prompt caching and a thinking summary,
 //!   cap tool results and drop old screenshots from the history.
+//! - `Backend::OpenAi`: `round` calls the Responses API (see `openai`), billed per token to the
+//!   user's OpenAI key.
 //!
-//! Either way `dispatch` turns the calls into remote operations.
+//! Every way, `dispatch` turns the calls into remote operations. `Agent` holds one conversation
+//! with one service; `chat` is what changes service and saves.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +23,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::controller::RemoteSession;
+use crate::history::snapshot::{Conversation, Native};
 use crate::protocol::{HostInfo, Image, Op};
 use crate::tools::Outcome;
 
@@ -47,11 +51,11 @@ const INTERRUPTED: &str = "[Request interrupted by user for tool use]";
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     TextDelta(String),
-    /// Claude started a thinking block.
+    /// The model started a thinking block (or the summary of one).
     ThinkingStarted,
-    /// A streamed chunk of Claude's thinking text.
+    /// A streamed chunk of its text.
     ThinkingDelta(String),
-    /// Claude finished the current thinking block.
+    /// It finished the current thinking block.
     ThinkingFinished,
     ToolStarted {
         id: String,
@@ -62,7 +66,7 @@ pub enum AgentEvent {
         id: String,
         ok: bool,
         output: String,
-        /// The screenshot Claude was given, if any.
+        /// The screenshot the model was given, if any.
         image: Option<crate::protocol::Image>,
     },
     /// Tokens of one request (one per tool round), as the API reported them.
@@ -133,7 +137,8 @@ pub async fn check(config: &AgentConfig) -> Option<String> {
                 .ok()?;
             answer.status().is_success().then(String::new)
         }
-        Backend::CodexCli | Backend::OpenAi => None,
+        Backend::OpenAi => models::list(config).await.is_ok().then(String::new),
+        Backend::CodexCli => None,
     }
 }
 
@@ -162,11 +167,16 @@ pub struct Agent {
     client: reqwest::Client,
     host: HostInfo,
     tools: Value,
+    /// The conversation, unless the service keeps it in terms of its own (`openai`).
     messages: Arc<Vec<Value>>,
     /// `Backend::ClaudeCode`: the running CLI, between turns.
     cli: Option<cli::Process>,
     /// `Backend::ClaudeCode`: the CLI's session holding this conversation.
     cli_session: Option<String>,
+    /// `Backend::OpenAi`: the conversation, once a prompt was sent with this key.
+    openai: Option<openai::Conversation>,
+    /// `Backend::OpenAi`: the items the next `openai` starts from.
+    items: Vec<Value>,
 }
 
 impl Agent {
@@ -179,11 +189,29 @@ impl Agent {
             messages: Arc::default(),
             cli: None,
             cli_session: None,
+            openai: None,
+            items: Vec::new(),
         }
     }
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// Between turns: what the next one runs with. The service stays the same, since the
+    /// conversation is in its terms.
+    pub fn set_config(&mut self, config: AgentConfig) -> Result<()> {
+        if config.backend != self.config.backend {
+            bail!("a conversa é de outro serviço: continue em uma cópia");
+        }
+        if config.target != self.config.target {
+            // Another key: the next prompt makes another client.
+            if let Some(openai) = self.openai.take() {
+                self.items = openai.items().to_vec();
+            }
+        }
+        self.config = config;
+        Ok(())
     }
 
     /// Model and effort can change between turns (the CLI is restarted with them, continuing
@@ -208,9 +236,50 @@ impl Agent {
         self.messages = Arc::default();
         self.cli = None;
         self.cli_session = None;
+        self.openai = None;
+        self.items = Vec::new();
     }
 
-    /// The conversation so far, in the Messages API's terms (what `history` saves).
+    /// The conversation so far, to save or to copy to another service: in the terms
+    /// `history::transcript` reads, and in the service's own.
+    pub fn conversation(&self) -> (Arc<Vec<Value>>, Native) {
+        match self.config.backend {
+            Backend::ClaudeCode => (self.shared_messages(), Native::ClaudeCode),
+            Backend::Anthropic => (self.shared_messages(), Native::Anthropic),
+            Backend::CodexCli => (self.shared_messages(), Native::CodexCli),
+            Backend::OpenAi => {
+                let items = self.openai.as_ref().map_or(self.items.as_slice(), openai::Conversation::items);
+                (Arc::new(openai::messages(items)), Native::OpenAi { input: items.to_vec() })
+            }
+        }
+    }
+
+    /// Continues a saved conversation of this same service, from its own state. `note` goes to
+    /// the model before the next prompt, and `history::transcript` leaves it out.
+    pub fn resume(&mut self, conversation: Conversation, note: Option<&str>) -> Result<()> {
+        if conversation.native.as_ref().map(Native::backend) != Some(self.config.backend) {
+            bail!("a conversa é de outro serviço: continue em uma cópia");
+        }
+        self.clear_history();
+        if let Some(Native::OpenAi { input }) = conversation.native {
+            self.items = input;
+            self.items.extend(note.map(openai::note));
+            return Ok(());
+        }
+        self.messages = Arc::new(conversation.messages);
+        if self.config.backend == Backend::ClaudeCode {
+            self.cli_session = conversation.index.meta.cli_session;
+        }
+        if let Some(note) = note {
+            // After the results: the Messages API wants them first.
+            self.close_dangling_tool_calls();
+            self.push_user_blocks(vec![json!({ "type": "text", "text": note })]);
+        }
+        Ok(())
+    }
+
+    /// The conversation so far with a Claude service, in the Messages API's terms (see
+    /// `conversation`).
     pub fn messages(&self) -> &[Value] {
         &self.messages
     }
@@ -247,11 +316,11 @@ impl Agent {
         self.cli_session = session;
     }
 
-    /// One user prompt, with the images attached to it, through every tool round, until Claude
-    /// ends its turn.
+    /// One user prompt, with the images attached to it, through every tool round, until the
+    /// model ends its turn.
     ///
-    /// Cancelling (dropping the future) is safe: `messages` only grows at points where the
-    /// history is valid, and `close_dangling_tool_calls` repairs an interrupted tool round.
+    /// Cancelling (dropping the future) is safe: the conversation only grows at points where it
+    /// is valid, and an interrupted tool round is repaired before the next prompt.
     pub async fn run_turn(
         &mut self,
         prompt: &str,
@@ -273,7 +342,22 @@ impl Agent {
                 self.push_user_blocks(prompt_blocks(prompt, images));
                 round::run(&mut anthropic::Messages(self), anthropic::MAX_RESULT_CHARS, runner, events).await
             }
-            Backend::CodexCli | Backend::OpenAi => bail!("{}", self.config.backend.unavailable()),
+            Backend::OpenAi => {
+                let (model, effort) = (self.config.model.clone(), self.config.effort.clone());
+                let openai = match &mut self.openai {
+                    Some(openai) => openai,
+                    none => {
+                        let client = openai::client(&self.config)?;
+                        let mut new = openai::Conversation::new(client, &self.host, model.clone(), effort.clone());
+                        new.restore(std::mem::take(&mut self.items));
+                        none.insert(new)
+                    }
+                };
+                openai.set_model(model, effort);
+                openai.run_turn(prompt, images, runner, events).await
+            }
+            // Here goes `codex::Conversation`, with `messages` as its record of what was said.
+            Backend::CodexCli => bail!("{}", self.config.backend.unavailable()),
         }
     }
 
@@ -441,7 +525,7 @@ const SCREEN_PROMPT: &str = "\n\n\
       to click Yes or unlock, and wait.\n\
     - The owner may be using the computer too; do not fight for the mouse, and stop if asked.";
 
-/// The tools offered to Claude: the screen ones only when the host allowed them. Names and
+/// The tools offered to the model: the screen ones only when the host allowed them. Names and
 /// formats follow DeepSeek Harness's (see `tools.rs`).
 pub fn tool_definitions(screen: bool) -> Value {
     let mut tools = file_tool_definitions();
@@ -786,6 +870,38 @@ mod tests {
         // The tool call that never got its result is closed before the next prompt.
         second.close_dangling_tool_calls();
         assert_eq!(second.messages().last().unwrap()["content"][0]["tool_use_id"], "t1");
+    }
+
+    #[test]
+    fn a_note_reaches_the_model_and_not_the_thread() {
+        use crate::history::snapshot::{Index, LOST_PART};
+        use crate::history::{transcript, SessionMeta};
+
+        for backend in [Backend::Anthropic, Backend::ClaudeCode] {
+            let mut agent = agent(backend);
+            let meta = SessionMeta::new(&agent.host, "oi", 0, "m");
+            let native = Some(agent.conversation().1);
+            let saved = Conversation {
+                index: Index::new(meta, backend, None),
+                messages: vec![
+                    json!({ "role": "user", "content": "oi" }),
+                    json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] }),
+                ],
+                native,
+                recovered: true,
+            };
+            let other = Conversation {
+                native: Some(Native::OpenAi { input: Vec::new() }),
+                ..saved.clone()
+            };
+            assert!(agent.resume(other, None).is_err());
+            let shown = transcript(&saved.messages).len();
+            agent.resume(saved, Some(LOST_PART)).unwrap();
+            let last = &agent.messages()[2]["content"];
+            assert_eq!(last[0]["tool_use_id"], "t1", "the results come first");
+            assert_eq!(last[1]["text"], LOST_PART);
+            assert_eq!(transcript(agent.messages()).len(), shown);
+        }
     }
 
     fn screenshot_round(agent: &mut Agent, n: usize) {

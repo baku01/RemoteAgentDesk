@@ -6,10 +6,11 @@
 //! - `messages.json`: the conversation in the Messages API's terms, which is both what the
 //!   agent continues from and what the thread is rebuilt from (`transcript`).
 //!
-//! Saved after every turn, by writing a new file and renaming it over the old one, so a crash
-//! never leaves half a file. Only this user can read them: they hold whatever was said and read.
+//! Each is written to a new file, renamed over the old one, so a crash never leaves half a file.
+//! Only this user can read them: they hold whatever was said and read.
 //!
-//! `snapshot` is the format that replaces this one, with each service's own state.
+//! That is the first format, which the app still opens. `snapshot` is the one it saves in after
+//! every turn, with each service's own state (see `chat`).
 
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -287,6 +288,8 @@ pub fn transcript(messages: &[Value]) -> Vec<Entry> {
                         *slot = Some(result);
                     }
                 }
+                // The app's words to the model, not the user's.
+                Some("text") if block["text"] == snapshot::LOST_PART => {}
                 Some("text") => {
                     if !text.is_empty() {
                         text.push('\n');

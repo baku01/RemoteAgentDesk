@@ -1150,7 +1150,7 @@ impl Workspace {
                     .text_size(theme::UI_SMALL)
                     .line_height(px(18.))
                     .text_color(color(theme::MUTED))
-                    .child("Os arquivos que o Claude ler ou editar aparecem aqui automaticamente. Você também pode abrir qualquer arquivo pela árvore à direita."),
+                    .child("Os arquivos que a IA ler ou editar aparecem aqui automaticamente. Você também pode abrir qualquer arquivo pela árvore à direita."),
             )
             .when(!closed, |d| {
                 d.child(

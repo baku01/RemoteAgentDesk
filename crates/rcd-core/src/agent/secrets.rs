@@ -105,6 +105,77 @@ pub fn save(vault: &dyn Vault, entry: &str, text: &str) -> Result<Secret, VaultE
     }
 }
 
+/// The OpenAI key as the app has it: from the store or, when the store fails, only here until
+/// the app closes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenAiKey {
+    key: Option<Secret>,
+    /// Why the store could not be used, the last time.
+    failure: Option<VaultError>,
+}
+
+/// Where the key in use comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Vault,
+    /// Only this run of the app has it.
+    Memory,
+    /// `OPENAI_API_KEY`.
+    Environment,
+}
+
+impl OpenAiKey {
+    pub fn read(vault: &dyn Vault) -> Self {
+        match vault.read(OPENAI_KEY) {
+            Ok(key) => Self { key, failure: None },
+            Err(e) => Self {
+                key: None,
+                failure: Some(e),
+            },
+        }
+    }
+
+    /// What the user typed, from now on. When the store fails it is kept here (see `failure`);
+    /// the only error is a text that cannot be a key.
+    pub fn save(vault: &dyn Vault, text: &str) -> Result<Self, VaultError> {
+        let key = Some(Secret::new(text)?);
+        let failure = save(vault, OPENAI_KEY, text).err();
+        Ok(Self { key, failure })
+    }
+
+    /// Out of the store and of the app. After a `failure` it may still be in the store.
+    pub fn remove(vault: &dyn Vault) -> Self {
+        Self {
+            key: None,
+            failure: vault.remove(OPENAI_KEY).err(),
+        }
+    }
+
+    pub fn failure(&self) -> Option<VaultError> {
+        self.failure
+    }
+
+    /// The key to use and where it comes from. `OPENAI_API_KEY` is for when there is no other.
+    pub fn in_use(&self) -> Result<Option<(Secret, KeySource)>, VaultError> {
+        self.resolve(|name| std::env::var(name).ok())
+    }
+
+    pub(super) fn resolve(&self, var: impl Fn(&str) -> Option<String>) -> Result<Option<(Secret, KeySource)>, VaultError> {
+        if let Some(key) = &self.key {
+            let source = match self.failure {
+                Some(_) => KeySource::Memory,
+                None => KeySource::Vault,
+            };
+            return Ok(Some((key.clone(), source)));
+        }
+        match (var("OPENAI_API_KEY").filter(|v| !v.trim().is_empty()), self.failure) {
+            (Some(key), _) => Secret::new(&key).map(|key| Some((key, KeySource::Environment))),
+            (None, Some(failure)) => Err(failure),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 /// This user's credential store on this machine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemVault;

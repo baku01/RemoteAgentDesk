@@ -1,0 +1,172 @@
+//! One conversation with a remote computer, as the app keeps it: the `Agent` that runs it and its
+//! record in `history::snapshot`.
+//!
+//! Every prompt brings the service it goes to, and goes to no other. When that is not the one
+//! the conversation was with, it goes on in a copy there, made here without asking: the original
+//! stays as it was, and the user is told in one line.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::agent::{Agent, AgentConfig, AgentEvent, Backend, ToolRunner, Usage};
+use crate::history::snapshot::{self, Conversation, Index, Resume};
+use crate::history::{now, title_from, transcript, SessionMeta};
+use crate::protocol::{HostInfo, Image};
+
+pub struct Chat {
+    host: HostInfo,
+    /// `None` until the first prompt says which service runs it.
+    agent: Option<Agent>,
+    /// The record of what `agent` has; `None` until there is an agent.
+    index: Option<Index>,
+    /// A saved conversation that the next prompt continues.
+    opened: Option<Conversation>,
+}
+
+impl Chat {
+    pub fn new(host: HostInfo) -> Self {
+        Self {
+            host,
+            agent: None,
+            index: None,
+            opened: None,
+        }
+    }
+
+    /// Starts over with the same computer.
+    pub fn clear(&mut self) {
+        *self = Self::new(self.host.clone());
+    }
+
+    /// Goes on with a saved conversation. Nothing is sent or saved until the next prompt.
+    pub fn open(&mut self, conversation: Conversation) {
+        self.clear();
+        self.opened = Some(conversation);
+    }
+
+    /// The record of the conversation, once it has one.
+    pub fn meta(&self) -> Option<&SessionMeta> {
+        self.index.as_ref().map(|index| &index.meta)
+    }
+
+    /// Readies the conversation for a prompt with this service. Returns what the user should
+    /// know when it does not simply go on. A service that cannot be used is refused before anything
+    /// changes.
+    pub fn prepare(&mut self, config: AgentConfig, prompt: &str, images: usize) -> Result<Option<String>> {
+        if let Some(problem) = config.problem() {
+            bail!("{problem}");
+        }
+        let mut notice = None;
+        if let Some(current) = self.leave(config.backend) {
+            let (next, note) = match current.resume(config.backend, &self.host) {
+                Resume::Continue { note } | Resume::Reconstruct { note } => (current, note),
+                Resume::ConfirmLegacy => (current.upgrade(config.backend, config.effort.clone())?, None),
+                Resume::Copy { clean } => {
+                    let (copy, told) = self.copy(&current, &config, clean, title_from(prompt, images));
+                    notice = Some(told);
+                    (copy, None)
+                }
+            };
+            let index = next.index.clone();
+            let mut agent = Agent::new(config.clone(), &self.host);
+            agent.resume(next, note)?;
+            self.agent = Some(agent);
+            self.index = Some(index);
+        }
+        let agent = match &mut self.agent {
+            Some(agent) => {
+                agent.set_config(config.clone())?;
+                agent
+            }
+            none => none.insert(Agent::new(config.clone(), &self.host)),
+        };
+        let AgentConfig { backend, model, effort, .. } = config;
+        let index = self.index.get_or_insert_with(|| {
+            let meta = SessionMeta::new(&self.host, prompt, images, &model);
+            Index::new(meta, backend, effort.clone())
+        });
+        index.answered_by(agent.conversation().0.len(), backend, &model);
+        index.meta.model = model;
+        index.effort = effort;
+        Ok(notice)
+    }
+
+    /// The conversation, if it must be taken up again to go on with `backend`: it was just
+    /// opened, or another service had it.
+    fn leave(&mut self, backend: Backend) -> Option<Conversation> {
+        if let Some(opened) = self.opened.take() {
+            return Some(opened);
+        }
+        if self.agent.as_ref()?.config().backend == backend {
+            return None;
+        }
+        let (messages, native) = self.agent.take()?.conversation();
+        let index = self.index.take()?;
+        // One that never got to say anything is no conversation to continue.
+        (!messages.is_empty()).then(|| Conversation {
+            index,
+            messages: Arc::unwrap_or_clone(messages),
+            native: Some(native),
+            recovered: false,
+        })
+    }
+
+    /// The copy that goes on in place of `current`, and what the user is told of it.
+    fn copy(&self, current: &Conversation, config: &AgentConfig, clean: bool, title: String) -> (Conversation, String) {
+        let entries = if clean { Vec::new() } else { transcript(&current.messages) };
+        let effort = config.effort.clone();
+        let index = &current.index;
+        let mut copy = index.copy(&self.host, config.backend, &config.model, effort, &entries, false);
+        if clean {
+            copy.index.meta.title = title;
+            let told = "A pasta de trabalho do computador remoto mudou: a conversa anterior ficou como estava e esta começa do zero.";
+            return (copy, told.into());
+        }
+        let service = config.backend.service();
+        let told = format!("A conversa continua em uma cópia n{service}, que recebe o texto anterior.");
+        (copy, told)
+    }
+
+    /// One prompt through every tool round, after `prepare`. Dropping the future interrupts it.
+    /// Either way, `save` comes next.
+    pub async fn run_turn(
+        &mut self,
+        prompt: &str,
+        images: &[Image],
+        runner: &dyn ToolRunner,
+        events: &UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        match &mut self.agent {
+            Some(agent) => agent.run_turn(prompt, images, runner, events).await,
+            None => bail!("a conversa não foi preparada"),
+        }
+    }
+
+    /// Ends the turn, `completed` or not, which spent `usage`, and saves the conversation with
+    /// the service's own state. `None` when there is nothing to save yet.
+    pub async fn save(&mut self, root: &Path, usage: &Usage, completed: bool) -> Result<Option<SessionMeta>> {
+        let (Some(agent), Some(index)) = (&self.agent, &mut self.index) else {
+            return Ok(None);
+        };
+        let (messages, native) = agent.conversation();
+        if messages.is_empty() {
+            return Ok(None);
+        }
+        index.meta.turns += 1;
+        index.meta.usage.add(usage);
+        index.meta.updated_at = now();
+        index.meta.cli_session = agent.cli_session().map(String::from);
+        index.interrupted = !completed;
+        // Off the async threads: a conversation with images is megabytes of JSON.
+        let (mut next, root) = (index.clone(), root.to_path_buf());
+        let saving = tokio::task::spawn_blocking(move || {
+            snapshot::save_in(&root, &mut next, &messages, &native)?;
+            anyhow::Ok(next)
+        });
+        *index = saving.await??;
+        Ok(Some(index.meta.clone()))
+    }
+}
