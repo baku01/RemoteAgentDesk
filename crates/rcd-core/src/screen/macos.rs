@@ -11,6 +11,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -267,6 +269,7 @@ fn as_element(value: &CFType) -> Option<Element> {
 }
 
 pub struct Tree {
+    allowed: Arc<AtomicBool>,
     attributes: CFArray<CFString>,
     /// The app and the elements of the last read, in the order of the nodes it returned.
     last_app: Option<Element>,
@@ -276,7 +279,7 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn new() -> Result<Self> {
+    pub fn new(allowed: Arc<AtomicBool>) -> Result<Self> {
         if !crate::permissions::accessibility_allowed() {
             bail!(
                 "this Mac has not given RemoteAgentDesk the Accessibility permission (System Settings → \
@@ -285,6 +288,7 @@ impl Tree {
         }
         let names: Vec<CFString> = ATTRIBUTES.iter().map(|a| CFString::new(a)).collect();
         Ok(Self {
+            allowed,
             attributes: CFArray::from_CFTypes(&names),
             last_app: None,
             last: Vec::new(),
@@ -343,6 +347,7 @@ impl Tree {
         let mut queue = VecDeque::from([root]);
         let (mut nodes, mut visited, mut truncated) = (Vec::new(), 0usize, false);
         while let Some(element) = queue.pop_front() {
+            super::check(&self.allowed)?;
             if visited >= MAX_VISITED || started.elapsed() > MAX_WALK_TIME {
                 truncated = true;
                 break;
@@ -425,6 +430,7 @@ impl Tree {
     /// `Ok(false)` when the element offers no such action.
     pub fn press(&mut self, index: usize) -> Result<bool> {
         let Some(element) = self.last.get(index) else { return Ok(false) };
+        super::check(&self.allowed)?;
         if element.perform("AXPress") {
             return Ok(true);
         }
@@ -440,19 +446,24 @@ impl Tree {
     /// typing reaches it.
     pub fn focus_element(&mut self, index: usize) -> Result<bool> {
         let Some(element) = self.last.get(index) else { return Ok(false) };
+        super::check(&self.allowed)?;
         if let Some(app) = &self.last_app {
             app.set("AXFrontmost", &CFBoolean::true_value().as_CFType());
         }
+        super::check(&self.allowed)?;
         Ok(element.set("AXFocused", &CFBoolean::true_value().as_CFType()))
     }
 
     /// Makes the app frontmost and raises the window.
     pub fn focus(&mut self, window: &WindowInfo) -> Result<()> {
         let (app, win) = self.window(window)?;
+        super::check(&self.allowed)?;
         app.set("AXFrontmost", &CFBoolean::true_value().as_CFType());
         if window.minimized {
+            super::check(&self.allowed)?;
             win.set("AXMinimized", &CFBoolean::false_value().as_CFType());
         }
+        super::check(&self.allowed)?;
         win.perform("AXRaise");
         std::thread::sleep(Duration::from_millis(250));
         Ok(())

@@ -102,7 +102,7 @@ pub fn pick_window<'a>(windows: &'a [WindowInfo], wanted: Option<&str>) -> Optio
 #[derive(Debug, Clone, Default)]
 struct Seen {
     window: u32,
-    elements: HashSet<u32>,
+    elements: HashMap<u32, (bool, bool)>,
     texts: HashSet<u64>,
 }
 
@@ -232,14 +232,15 @@ impl Registry {
         let mut new_lines = Vec::new();
         for (number, node) in &read.items {
             let is_new = match number {
-                Some(n) => !previous.elements.contains(n),
+                Some(n) => previous.elements.get(n) != Some(&(node.focused, node.selected)),
                 None => !previous.texts.contains(&text_key(node)),
             };
             if is_new {
                 new_lines.push(line(*number, node));
             }
         }
-        let gone = previous.elements.difference(&now.elements).count() + previous.texts.difference(&now.texts).count();
+        let removed = previous.elements.keys().filter(|n| !now.elements.contains_key(*n)).count();
+        let gone = removed + previous.texts.difference(&now.texts).count();
         self.last = Some(now);
         if new_lines.is_empty() && gone == 0 {
             return format!(
@@ -263,7 +264,11 @@ impl Registry {
 fn seen(read: &Read) -> Seen {
     Seen {
         window: read.window.id,
-        elements: read.items.iter().filter_map(|(n, _)| *n).collect(),
+        elements: read
+            .items
+            .iter()
+            .filter_map(|(n, node)| n.map(|id| (id, (node.focused, node.selected))))
+            .collect(),
         texts: read
             .items
             .iter()
@@ -292,6 +297,8 @@ fn text_key(node: &Node) -> u64 {
     let mut h = DefaultHasher::new();
     node.name.hash(&mut h);
     node.value.hash(&mut h);
+    node.focused.hash(&mut h);
+    node.selected.hash(&mut h);
     h.finish()
 }
 
@@ -407,6 +414,35 @@ mod tests {
         let _ = reg.changes(&third);
         let fourth = reg.read(&w, vec![button("Back", 121, true), button("Next", 300, true)], false);
         assert!(reg.changes(&fourth).starts_with("No change"));
+    }
+
+    #[test]
+    fn changing_focus_or_selection_keeps_the_number() {
+        let mut registry = Registry::default();
+        let mut node = button("Next", 300, true);
+        let first = registry.read(&window(), vec![node.clone()], false);
+        registry.listing(&first, None);
+        let states = [(true, false, " focused"), (true, true, " selected focused"), (false, false, "")];
+        for (focused, selected, suffix) in states {
+            node.focused = focused;
+            node.selected = selected;
+            let read = registry.read(&window(), vec![node.clone()], false);
+            let changes = registry.changes(&read);
+            assert!(changes.contains("1 new or changed, 0 gone"), "{changes}");
+            assert!(changes.contains(&format!("[1] button \"Next\"{suffix}\n")), "{changes}");
+        }
+    }
+
+    #[test]
+    fn plain_text_selection_is_also_visible() {
+        let mut registry = Registry::default();
+        let mut node = button("Next", 300, true);
+        node.interactive = false;
+        let first = registry.read(&window(), vec![node.clone()], false);
+        registry.listing(&first, None);
+        node.selected = true;
+        let next = registry.read(&window(), vec![node], false);
+        assert!(registry.changes(&next).contains("selected"));
     }
 
     #[test]

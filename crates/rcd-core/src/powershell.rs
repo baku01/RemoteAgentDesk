@@ -41,7 +41,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     if ($__rcdSize.Width -lt 240) { $__rcdSize.Width = 240; $Host.UI.RawUI.BufferSize = $__rcdSize }
   } catch { }
   if ($PSVersionTable.PSVersion.Major -lt 6) {
-    foreach ($__rcdName in 'Out-File', 'Set-Content', 'Add-Content', 'Get-Content') {
+    foreach ($__rcdName in 'Out-File', 'Set-Content', 'Get-Content') {
       $PSDefaultParameterValues[$__rcdName + ':Encoding'] = 'utf8'
     }
   } elseif ($PSStyle) {
@@ -63,16 +63,31 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
   }
   $global:__rcdOk = $true
   $global:LASTEXITCODE = 0
-  if ($__rcdAst.EndBlock -and $__rcdAst.EndBlock.Unnamed) {
-    $__rcdCode += [Environment]::NewLine + '$global:__rcdOk = $?'
+  $__rcdLast = $null
+  foreach ($__rcdBlock in $__rcdAst.EndBlock, $__rcdAst.ProcessBlock, $__rcdAst.BeginBlock) {
+    if ($__rcdBlock.Statements.Count -gt 0) {
+      $__rcdLast = $__rcdBlock.Statements[-1]
+      $__rcdAt = if ($__rcdBlock.Unnamed) { $__rcdCode.Length } else { $__rcdBlock.Extent.EndOffset - 1 }
+      $__rcdCapture = [Environment]::NewLine + '$global:__rcdOk = $?' + [Environment]::NewLine
+      $__rcdCode = $__rcdCode.Insert($__rcdAt, $__rcdCapture)
+      break
+    }
   }
   . ([ScriptBlock]::Create($__rcdCode))
   $__rcdExit = 0
   if (-not $global:__rcdOk) {
-    $__rcdExit = $global:LASTEXITCODE
-    if ($__rcdExit -eq 0) {
-      $__rcdExit = 1
-      if ($Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { $__rcdExit = 0 }
+    $__rcdExit = 1
+    if ($__rcdLast -is [Management.Automation.Language.PipelineAst]) {
+      $__rcdCommand = $__rcdLast.PipelineElements[-1]
+      if ($__rcdCommand -is [Management.Automation.Language.CommandAst]) {
+        $__rcdName = $__rcdCommand.GetCommandName()
+        if ($__rcdName) {
+          $__rcdInfo = $ExecutionContext.InvokeCommand.GetCommand($__rcdName, 'All')
+          if ($__rcdInfo.CommandType -eq 'Application' -and $global:LASTEXITCODE -ne 0) {
+            $__rcdExit = $global:LASTEXITCODE
+          }
+        }
+      }
     }
   }
   [IO.File]::WriteAllText($__rcdFile + '.exit', [string]$__rcdExit)
@@ -293,6 +308,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             for (command, code) in [
                 ("cmd /c exit 7", 7),
+                ("end { cmd /c exit 7 }", 7),
+                ("begin { Write-Output ok } end { Get-Item nao-existe.txt }", 1),
+                ("end { cmd /c exit 7; Write-Output ok }", 0),
+                ("cmd /c exit 7; Get-Item nao-existe.txt", 1),
+                ("cmd /c exit 7; exit $LASTEXITCODE", 7),
                 ("cmd /c exit 7; Write-Output ok", 0),
                 ("exit 5", 5),
                 ("throw 'x'", 1),
@@ -304,6 +324,49 @@ mod tests {
                     assert!(!r.err.contains('\u{1b}'), "{command}\n{context}");
                 })
                 .await;
+            }
+        }
+
+        #[tokio::test]
+        async fn append_uses_the_provider_encoding_unless_explicit() {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path();
+            let mut shells = vec![Shell::windows()];
+            shells.extend(find_pwsh().map(|program| Shell { program, core: true }));
+            for shell in shells {
+                for file in ["native", "implicit", "forced", "explicit"] {
+                    std::fs::write(cwd.join(file), [0xe9]).unwrap();
+                }
+                let append = "Add-Content native ([string][char]233) -NoNewline";
+                let baseline = Command::new(&shell.program)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", append])
+                    .current_dir(cwd)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(baseline.status.success());
+                let encoding = if shell.core { "1252" } else { "Default" };
+                let script = Script::new(&format!(
+                    "Add-Content implicit 'é' -NoNewline\n\
+                     $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'\n\
+                     Add-Content forced 'é' -NoNewline\n\
+                     Add-Content explicit 'é' -NoNewline -Encoding {encoding}"
+                ))
+                .unwrap();
+                let output = script.command(&shell).current_dir(cwd).output().await.unwrap();
+                assert_eq!(script.exit_code(), Some(0), "{output:?}");
+                let bytes = |file: &str| std::fs::read(cwd.join(file)).unwrap();
+                let (native, implicit) = (bytes("native"), bytes("implicit"));
+                let (forced, explicit) = (bytes("forced"), bytes("explicit"));
+                let name = shell.name();
+                eprintln!("{name}: native={native:02X?} implicit={implicit:02X?} forced={forced:02X?} explicit={explicit:02X?}");
+                assert_eq!(native, implicit);
+                assert_eq!(forced, [0xe9, 0xc3, 0xa9]);
+                if shell.core {
+                    assert_eq!(explicit, [0xe9, 0xe9]);
+                } else {
+                    assert_eq!(explicit, native);
+                }
             }
         }
 
