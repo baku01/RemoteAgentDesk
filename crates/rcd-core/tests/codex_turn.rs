@@ -397,7 +397,10 @@ async fn requests_to_act_here_are_refused_and_end_the_turn() {
         ("item/fileChange/requestApproval", approval),
         ("item/permissions/requestApproval", json!({ "permissions": {}, "scope": "turn" })),
         ("item/tool/requestUserInput", json!({ "answers": {} })),
-        ("mcpServer/elicitation/request", json!({ "action": "cancel", "content": null, "_meta": null })),
+        (
+            "mcpServer/elicitation/request",
+            json!({ "action": "cancel", "content": null, "_meta": null }),
+        ),
         ("execCommandApproval", Value::Null),
         ("applyPatchApproval", Value::Null),
     ];
@@ -598,7 +601,9 @@ async fn a_conversation_stays_with_its_account() {
     assert_eq!(session.refused(SECRET).await, Refusal::AccountChanged);
     assert_eq!(session.fake.received("turn/start").len(), 1);
     // Another conversation may be the other account's.
-    session.fake.script(json!({ "account/read": [[{ "result": other }]], "turn/start": [saying("turn-1", "Olá.")] }));
+    session
+        .fake
+        .script(json!({ "account/read": [[{ "result": other }]], "turn/start": [saying("turn-1", "Olá.")] }));
     assert_eq!(session.refused(SECRET).await, Refusal::AccountChanged);
     session.conversation.reset();
     session.messages.clear();

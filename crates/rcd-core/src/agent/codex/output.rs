@@ -143,7 +143,10 @@ impl<'a> Output<'a> {
             "agentMessage" => (Kind::Text, item["text"].as_str().unwrap_or_default().to_string()),
             "reasoning" => {
                 let parts = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str);
-                (Kind::Thinking, parts.filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n"))
+                (
+                    Kind::Thinking,
+                    parts.filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n"),
+                )
             }
             _ => return None,
         };
@@ -288,9 +291,7 @@ mod tests {
 
     #[test]
     fn totals_count_what_they_grew_by() {
-        let total = |input: u64, cached: u64, output: u64| {
-            json!({ "inputTokens": input, "cachedInputTokens": cached, "outputTokens": output, "reasoningOutputTokens": 1 })
-        };
+        let total = |input: u64, cached: u64, output: u64| json!({ "inputTokens": input, "cachedInputTokens": cached, "outputTokens": output, "reasoningOutputTokens": 1 });
         let mut totals = Totals::default();
         let first = Usage {
             input: 60,
