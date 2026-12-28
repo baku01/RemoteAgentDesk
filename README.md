@@ -47,8 +47,10 @@ suas configurações. Quem usa a v0.1.2 ou posterior mantém o ID. Quem vem da v
 v0.1.1 recebe um novo ID. Para se conectarem, os dois computadores precisam da v0.1.13 ou
 posterior. Se algum estiver numa versão anterior, atualize pelo próprio app nesse computador.
 
-Você pode manter o nome antigo do `.app` ou `.exe` após a atualização. No Windows, renomear
-ou mover o `.exe` pode exigir nova autorização do firewall.
+No macOS, um app instalado como `RemoteClaudeDesk.app` passa a se chamar `RemoteAgentDesk.app`
+sozinho ao abrir, se a pasta permitir e não houver outro com esse nome nem outra janela do app
+aberta. Atalho, script ou item de início com o caminho antigo precisa ser refeito. No Windows, você
+pode manter o nome antigo do `.exe`: renomeá-lo ou movê-lo pode exigir nova autorização do firewall.
 
 Baixe o `.zip` da sua plataforma na [última release](https://github.com/baku01/RemoteAgentDesk/releases/latest).
 
