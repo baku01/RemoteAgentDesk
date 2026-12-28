@@ -1,5 +1,5 @@
-//! `Backend::ClaudeCode`: Claude through the Claude Code CLI on this machine (`claude -p`), on
-//! the user's own Claude login, the way the Claude Agent SDK and T3 Code drive it.
+//! `Backend::ClaudeCode`: Claude through the local CLI (`claude -p`) with its configured
+//! login or provider. See `Executable::command` for the environment filter.
 //!
 //! The CLI runs as one long-lived process per conversation, in its streaming JSON mode:
 //! - stdin and stdout carry one JSON object per line. We write `control_request`s and `user`
@@ -15,7 +15,7 @@
 //! - The system prompt goes in `initialize` (the CLI replaces `--system-prompt` with it).
 //! - The CLI keeps the conversation itself (`~/.claude/projects/`), under a session ID we give
 //!   it. A new process continues it with `--resume`, which is how a cancelled turn (the process
-//!   is killed), a model change and a reopened saved conversation carry on.
+//!   is killed), a model change, screen revocation and a reopened saved conversation carry on.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -648,7 +648,8 @@ impl Agent {
                     Some(id) => Session::Resume(id.clone()),
                     None => Session::New(new_session_id()),
                 };
-                let p = Process::spawn(&self.system, model, effort, &session, &self.tools).await?;
+                let prompt = super::system_prompt(&self.host);
+                let p = Process::spawn(&prompt, model, effort, &session, &self.tools).await?;
                 let (Session::New(id) | Session::Resume(id)) = session;
                 self.cli_session = Some(id);
                 p

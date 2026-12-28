@@ -214,7 +214,9 @@ pub fn xlsx_read(path: &Path, sheet: Option<&str>, range: Option<&str>, query: O
     match cut_at {
         Some((col, row)) => {
             let from = string_from_column_index(col);
-            out.push_str(&format!("\n(Stopped at {MAX_CELLS} cells. Continue with range {from}{row}:{to}{row}."));
+            out.push_str(&format!(
+                "\n(Stopped at {MAX_CELLS} cells. Continue with range {from}{row}:{to}{row}."
+            ));
             if row < r2 {
                 out.push_str(&format!(" Then read {}{}:{to}{r2}.", string_from_column_index(c1), row + 1));
             }

@@ -813,7 +813,7 @@ printf '%s\n' "$@" > "$here/args.txt"
 read -r init; printf '%s\n' "$init" > "$here/init.txt"
 read -r user; printf '%s\n' "$user" > "$here/user1.txt"
 echo '{"type":"system","subtype":"init","session_id":"S1","tools":["mcp__rcd__edit"]}'
-echo '{"type":"control_request","request_id":"c0","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}}}'
+echo '{"type":"control_request","request_id":"c0","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"fake-claude","version":"1"},"capabilities":{}}}}}'
 read -r r; printf '%s\n' "$r" > "$here/initialize.txt"
 echo '{"type":"control_request","request_id":"c1","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","method":"notifications/initialized"}}}'
 read -r r
@@ -915,7 +915,10 @@ async fn agent_drives_the_claude_code_cli() {
     let user = json_log("user1.txt");
     assert_eq!(user["type"], "user");
     assert_eq!(user["message"]["content"][0]["text"], "troque dois por 2");
-    assert_eq!(json_log("initialize.txt")["response"]["response"]["mcp_response"]["id"], 0);
+    let initialized = json_log("initialize.txt");
+    let rpc = &initialized["response"]["response"]["mcp_response"];
+    assert_eq!(rpc["id"], 0);
+    assert_eq!(rpc["result"]["protocolVersion"], "2025-11-25");
     let list = json_log("list.txt");
     assert_eq!(list["response"]["request_id"], "c2");
     let tools = list["response"]["response"]["mcp_response"]["result"]["tools"].as_array().unwrap();

@@ -163,9 +163,10 @@ async fn driver() {
     assert_eq!(config.backend, Backend::ClaudeCode);
     assert!(config.api_key.is_none());
     assert_eq!(crate::agent::models::list(&config).await.unwrap()[0].id, "test-model");
-    let host = host();
+    let mut host = host();
+    host.screen = true;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let runner = Runner::default();
+    let mut runner = Runner::default();
     let mut agent = Agent::new(config.clone(), &host);
     let turn = agent.run_turn("first", &[], &runner, &tx);
     tokio::time::timeout(Duration::from_secs(15), turn).await.unwrap().unwrap();
@@ -208,6 +209,9 @@ async fn driver() {
     .await
     .unwrap();
     agent.run_turn("restart", &[], &runner, &tx).await.unwrap();
+    assert_eq!(agent.cli_session(), Some("old"));
+    runner.revoked = true;
+    agent.run_turn("revoked", &[], &runner, &tx).await.unwrap();
     assert_eq!(agent.cli_session(), Some("old"));
 
     let mut meta = SessionMeta::new(&host, "first", 0, "test-model");
@@ -255,6 +259,7 @@ async fn driver() {
 #[derive(Default)]
 struct Runner {
     log: Mutex<Vec<String>>,
+    revoked: bool,
 }
 
 struct InFlight<'a>(&'a Runner, String);
@@ -266,6 +271,10 @@ impl Drop for InFlight<'_> {
 }
 
 impl ToolRunner for Runner {
+    fn screen_revoked(&self) -> bool {
+        self.revoked
+    }
+
     fn run(&self, op: Op) -> BoxFuture<'_, Result<Outcome>> {
         Box::pin(async move {
             let name = match op {
@@ -377,8 +386,23 @@ fn fake_cli() {
         return;
     }
     let text = user["message"]["content"][0]["text"].as_str().unwrap();
+    let prompt = init["request"]["systemPrompt"].as_str().unwrap();
     if text == "restart" {
         assert!(arg("--resume=old"));
+        assert!(prompt.contains("screen_state"));
+        send(json!({ "type": "result", "session_id": "old" }));
+        // Still available for reuse, but revocation must replace this process.
+        let _ = std::io::stdin().read_line(&mut String::new());
+        return;
+    }
+    if text == "revoked" {
+        assert!(arg("--resume=old"));
+        assert!(!prompt.contains("screen_state"));
+        mcp("tools", json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }));
+        let reply = read();
+        check_reply(&reply, "tools", 6);
+        let tools = &reply["response"]["response"]["mcp_response"]["result"]["tools"];
+        assert_eq!(*tools, Value::Array(mcp_tools(&crate::agent::tool_definitions(false))));
         send(json!({ "type": "result", "session_id": "old" }));
         return;
     }

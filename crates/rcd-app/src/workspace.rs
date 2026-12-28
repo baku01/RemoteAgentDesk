@@ -1758,7 +1758,7 @@ async fn agent_loop(
                     meta.usage.add(&usage);
                     meta.updated_at = history::now();
                     meta.cli_session = agent.cli_session().map(str::to_owned);
-                    let saved = save_conversation(meta.clone(), agent.messages().to_vec()).await;
+                    let saved = save_conversation(meta.clone(), agent.shared_messages()).await;
                     let _ = updates.send(Update::Saved(conversation, Box::new(saved)));
                 }
                 if reset_after {
@@ -1774,7 +1774,7 @@ async fn agent_loop(
 }
 
 /// Off the async threads: a conversation with images is megabytes of JSON.
-async fn save_conversation(meta: SessionMeta, messages: Vec<serde_json::Value>) -> Result<SessionMeta, String> {
+async fn save_conversation(meta: SessionMeta, messages: Arc<Vec<serde_json::Value>>) -> Result<SessionMeta, String> {
     if messages.is_empty() {
         return Err("a conversa ainda não tem mensagens".into());
     }
@@ -2100,7 +2100,9 @@ impl Workspace {
                     .bg(color(if on { theme::WARNING_BG } else { theme::HOVER }))
             })
             .active(|s| s.opacity(0.92))
-            .when(self.approval == Approval::Screen, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
+            .when(self.approval == Approval::Screen, |d| {
+                d.border_2().border_color(color(theme::TEXT_BRIGHT))
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.approval = Approval::Screen;
                 this.approve_screen = !this.approve_screen;
@@ -2173,7 +2175,9 @@ impl Workspace {
                                         .h(px(24.))
                                         .px(px(8.))
                                         .text_size(px(11.5))
-                                        .when(self.approval == Approval::Grant, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
+                                        .when(self.approval == Approval::Grant, |d| {
+                                            d.border_2().border_color(color(theme::TEXT_BRIGHT))
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx);
@@ -2272,7 +2276,9 @@ impl Workspace {
             .border_color(color(theme::BORDER))
             .child(
                 button("reject", "Recusar (Esc)", false)
-                    .when(self.approval == Approval::Reject, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
+                    .when(self.approval == Approval::Reject, |d| {
+                        d.border_2().border_color(color(theme::TEXT_BRIGHT))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.approval_request == request {
                             this.decide_incoming(false, window, cx);
@@ -2281,7 +2287,9 @@ impl Workspace {
             )
             .child(
                 button("accept", "Aceitar acesso", true)
-                    .when(self.approval == Approval::Accept, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
+                    .when(self.approval == Approval::Accept, |d| {
+                        d.border_2().border_color(color(theme::TEXT_BRIGHT))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.approval_request == request {
                             this.decide_incoming(true, window, cx);

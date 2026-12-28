@@ -583,7 +583,11 @@ impl Workspace {
                     })
                     .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
                         if let Some(remote) = this.remote() {
-                            let target = if dir { drop_path.to_string() } else { remote.tree.parent_of(&drop_path) };
+                            let target = if dir {
+                                drop_path.to_string()
+                            } else {
+                                remote.tree.parent_of(&drop_path)
+                            };
                             this.upload_to(target, paths.paths().to_vec(), cx);
                         }
                     }))

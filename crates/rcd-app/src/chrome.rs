@@ -338,7 +338,7 @@ impl Workspace {
         } else {
             let version = self.claude_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
             format!(
-                "Claude Code CLI{version} em {}, na sua conta do Claude. Clique para verificar de novo.",
+                "Claude Code CLI{version} em {}. Clique para verificar a instalação de novo.",
                 config.base_url
             )
         };

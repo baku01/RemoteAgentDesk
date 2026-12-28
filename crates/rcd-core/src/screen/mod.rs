@@ -76,7 +76,9 @@ impl Screen {
                 while let Ok((op, flag, reply)) = rx.recv() {
                     let outcome = tools::CANCELLED.sync_scope(flag, || {
                         let result = worker.handle(op);
-                        check(&worker.allowed).and(result).unwrap_or_else(|e| Outcome::err(format!("{e:#}")))
+                        check(&worker.allowed)
+                            .and(result)
+                            .unwrap_or_else(|e| Outcome::err(format!("{e:#}")))
                     });
                     let _ = reply.send(outcome);
                 }

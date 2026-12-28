@@ -668,9 +668,9 @@ impl Workspace {
                     .child(div().min_w_0().ellipsis().child(format!("{} ({})", self.model_name(), EFFORTS[self.effort()]))),
             )
             .child(hint(if api {
-                "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."
+                "Cobrança por token. A leitura do cache custa 10% do preço de entrada. O app corta resultados grandes em cerca de 12 mil tokens e remove imagens antigas de ferramentas em lotes de 5, preservando as 3 mais recentes."
             } else {
-                "Usa o Claude Code instalado neste computador, com a sua conta do Claude. As ferramentas locais dele ficam desligadas: o Claude só age no computador remoto."
+                "Usa o login ou provedor configurado no Claude Code deste computador. Confira a cobrança no provedor. As ferramentas locais do CLI ficam desligadas."
             }))
             .when(!api && self.claude_online == Some(false), |d| {
                 d.child(

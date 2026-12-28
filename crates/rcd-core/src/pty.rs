@@ -60,11 +60,7 @@ impl Pty {
             }
         });
 
-        Ok(Self {
-            input,
-            master,
-            killer,
-        })
+        Ok(Self { input, master, killer })
     }
 
     pub fn write(&self, data: Vec<u8>) {

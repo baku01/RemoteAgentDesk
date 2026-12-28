@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
@@ -155,6 +155,8 @@ pub async fn connect(
     });
     let reader_pending = pending.clone();
     let reader_conn = connected.conn.clone();
+    let screen = Arc::new(AtomicBool::new(host.screen));
+    let reader_screen = screen.clone();
     let credit = pty_credit.then(|| out_tx.clone());
     tokio::spawn(async move {
         let budget = Arc::new(Semaphore::new(PTY_WINDOW / PTY_CHUNK));
@@ -195,7 +197,10 @@ pub async fn connect(
                         credits: vec![Arc::new(guard)],
                     })
                 }
-                Ok(Some(Message::ScreenRevoked)) if screen_revoked => SessionEvent::ScreenRevoked,
+                Ok(Some(Message::ScreenRevoked)) if screen_revoked => {
+                    reader_screen.store(false, Ordering::Relaxed);
+                    SessionEvent::ScreenRevoked
+                }
                 Ok(Some(Message::PtyExit { code })) => SessionEvent::PtyExit(code),
                 Ok(Some(Message::Closed { reason })) => break reason,
                 Ok(Some(_)) => continue,
@@ -209,6 +214,7 @@ pub async fn connect(
                 }
             }
         };
+        reader_screen.store(false, Ordering::Relaxed);
         // Calls still waiting fail instead of hanging (their senders drop here), and later
         // calls fail at once.
         reader_pending.lock().unwrap().take();
@@ -222,6 +228,7 @@ pub async fn connect(
             out: out_tx,
             pending,
             cancel,
+            screen,
             next_id: AtomicU64::new(1),
             path: connected.path,
             code,
@@ -255,6 +262,7 @@ struct Inner {
     out: mpsc::UnboundedSender<Message>,
     pending: Pending,
     cancel: bool,
+    screen: Arc<AtomicBool>,
     next_id: AtomicU64,
     path: PathKind,
     code: String,
@@ -280,8 +288,14 @@ pub struct RemoteSession {
 impl RemoteSession {
     /// Ends the connection for all clones, including any running transfers.
     pub fn close(&self) {
+        self.inner.screen.store(false, Ordering::Relaxed);
         self.inner.pending.lock().unwrap().take();
         self.inner.conn.close(0u32.into(), b"bye");
+    }
+
+    /// Current grant, including revocations not yet consumed by the window.
+    pub fn screen_allowed(&self) -> bool {
+        self.inner.screen.load(Ordering::Relaxed)
     }
 
     /// How the session's packets travel (LAN, IPv6, IPv4...).

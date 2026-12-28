@@ -117,8 +117,11 @@ async fn session_lifecycle(end_at_host: bool) {
     let (connected, ()) = tokio::join!(controller::connect(&client, &id, |_| {}), approve);
     let (session, info, mut updates) = connected.unwrap();
     assert!(info.screen);
+    assert!(session.screen_allowed());
+    let clone = session.clone();
     handle.stop_screen();
     assert_eq!(updates.recv().await, Some(SessionEvent::ScreenRevoked));
+    assert!(!clone.screen_allowed());
     let read = |if_version| Op::ReadRaw {
         path: "preview.txt".into(),
         if_version,
@@ -148,7 +151,6 @@ async fn session_lifecycle(end_at_host: bool) {
     let list = || Op::List { path: ".".into() };
     assert!(session.call(list()).await.unwrap().ok);
     session.set_access(Access::FullAccess);
-    let clone = session.clone();
     let command = || Op::Bash {
         command: marker_command(false),
         timeout_ms: None,

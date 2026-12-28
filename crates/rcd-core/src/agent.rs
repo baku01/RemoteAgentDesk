@@ -2,14 +2,11 @@
 //! tool it calls is executed on the remote host through the accepted session.
 //!
 //! Claude runs one of two ways:
-//! - `Backend::ClaudeCode` (the default): the Claude Code CLI (`claude`), on the user's own
-//!   Claude login. The CLI drives the conversation and calls our tools through an in-process
-//!   MCP server; see `cli`.
+//! - `Backend::ClaudeCode` (the default): the CLI uses its configured login or provider.
+//!   It drives the conversation and calls our tools through an in-process MCP server (see `cli`).
 //! - `Backend::Anthropic`: this loop calls the Messages API directly, billed per token to the
-//!   user's API key. The request asks for automatic prompt caching (the whole history up to its
-//!   newest block is cached, and each request reads the previous prefix at a tenth of the
-//!   price), tool results are capped, old screenshots are dropped from the history, and the
-//!   thinking summary is requested explicitly.
+//!   user's API key. We request automatic prompt caching and a thinking summary, cap tool
+//!   results and drop old screenshots from the history.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -299,18 +296,27 @@ pub async fn check(config: &AgentConfig) -> bool {
 /// Runs remote operations; implemented by `RemoteSession`, and by fakes in tests.
 pub trait ToolRunner: Send + Sync {
     fn run(&self, op: Op) -> BoxFuture<'_, Result<Outcome>>;
+
+    /// A runner can withdraw the host's initial grant, never extend it.
+    fn screen_revoked(&self) -> bool {
+        false
+    }
 }
 
 impl ToolRunner for RemoteSession {
     fn run(&self, op: Op) -> BoxFuture<'_, Result<Outcome>> {
         Box::pin(self.call(op))
     }
+
+    fn screen_revoked(&self) -> bool {
+        !self.screen_allowed()
+    }
 }
 
 pub struct Agent {
     config: AgentConfig,
     client: reqwest::Client,
-    system: String,
+    host: HostInfo,
     tools: Value,
     messages: Arc<Vec<Value>>,
     /// `Backend::ClaudeCode`: the running CLI, between turns.
@@ -322,7 +328,7 @@ pub struct Agent {
 impl Agent {
     pub fn new(config: AgentConfig, host: &HostInfo) -> Self {
         Self {
-            system: system_prompt(host),
+            host: host.clone(),
             config,
             client: reqwest::Client::new(),
             tools: tool_definitions(host.screen),
@@ -341,6 +347,16 @@ impl Agent {
     pub fn set_model(&mut self, model: String, effort: Option<String>) {
         self.config.model = model;
         self.config.effort = effort;
+    }
+
+    /// Between turns, withdraw screen access for the rest of this connection. The CLI
+    /// reads the prompt and MCP tool list at startup, so resume its session in a new process.
+    fn revoke_screen(&mut self) {
+        if self.host.screen {
+            self.host.screen = false;
+            self.tools = tool_definitions(false);
+            self.cli = None;
+        }
     }
 
     /// Starts a fresh conversation on the same remote host.
@@ -399,6 +415,9 @@ impl Agent {
         runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        if runner.screen_revoked() {
+            self.revoke_screen();
+        }
         if self.config.backend == Backend::ClaudeCode {
             return self.run_turn_cli(prompt, images, runner, events).await;
         }
@@ -537,7 +556,7 @@ impl Agent {
             "model": self.config.model,
             "max_tokens": MAX_TOKENS,
             "stream": true,
-            "system": self.system,
+            "system": system_prompt(&self.host),
             "tools": self.tools,
             "messages": self.messages(),
         });
@@ -928,6 +947,8 @@ fn powershell_prompt(shell: &str) -> String {
          Documents are often inside OneDrive, and their names may be translated.\n\
          - Read text files with the read tool, which recognizes their encoding. Get-Content assumes UTF-8 here: if \
          accents come out as `�`, the file is ANSI, so pass `-Encoding {ansi}`, also when writing it back.\n\
+         - Prefer edit for existing files. With Add-Content, specify the original encoding explicitly, including \
+         -Encoding UTF8 for BOM-less UTF-8 or -Encoding {ansi} for ANSI.\n\
          - In double quotes write `${{name}}:` when a colon follows a variable. The escape character is the backtick, \
          not the backslash.\n\
          - After an error, read the line and column it names and fix that; do not resend the same script.\n\n"
@@ -1108,7 +1129,7 @@ fn file_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command to run." },
-                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "Kill the command after this long (default 120000)." }
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "Request termination of the managed process tree after this many milliseconds (default 120000). Processes outside it may continue." }
                 },
                 "required": ["command"]
             }
@@ -1168,7 +1189,7 @@ fn file_tool_definitions() -> Value {
         },
         {
             "name": "xlsx_write",
-            "description": "Set cells of an Excel workbook (.xlsx) on the remote computer and save it, keeping everything else (formatting, other sheets, charts). Creates the file, or the sheet, when missing. Values: text, numbers, true/false, formulas as \"=SUM(B2:B9)\" (prefer formulas to computed numbers so the sheet stays live), or null to clear. Formulas are calculated when the file is opened in Excel. If the workbook is open in Excel, close it first (or edit it on screen), or Excel may overwrite the change.",
+            "description": "Set cells of an Excel workbook (.xlsx) on the remote computer and save it, keeping everything else (formatting, other sheets, charts). Creates the file, or the sheet, when missing. Values: text, numbers, true/false, formulas as \"=SUM(B2:B9)\" (prefer formulas to computed numbers so the sheet stays live), or null to clear. Formulas are calculated when the file is opened in Excel. If the workbook is open in Excel, close it first or Excel may overwrite the change.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1238,6 +1259,25 @@ mod tests {
             effort: None,
         };
         Agent::new(config, &host)
+    }
+
+    #[test]
+    fn screen_revocation_preserves_the_conversation() {
+        for backend in [Backend::Anthropic, Backend::ClaudeCode] {
+            let mut agent = agent(backend);
+            screenshot_round(&mut agent, 1);
+            agent.set_cli_session(Some("session".into()));
+            let messages = agent.shared_messages();
+            assert_eq!(agent.tools, tool_definitions(true));
+            assert!(system_prompt(&agent.host).ends_with(SCREEN_PROMPT));
+            agent.revoke_screen();
+            agent.revoke_screen();
+            let body = agent.request_body();
+            assert_eq!(body["tools"], tool_definitions(false));
+            assert!(!body["system"].as_str().unwrap().contains("screen_state"));
+            assert_eq!(agent.cli_session(), Some("session"));
+            assert!(Arc::ptr_eq(&messages, &agent.shared_messages()));
+        }
     }
 
     #[test]
@@ -1385,9 +1425,13 @@ mod tests {
     fn windows_hosts_get_the_powershell_rules_of_their_version() {
         assert_eq!(powershell_prompt("/bin/zsh"), "");
         for old in ["powershell", "Windows PowerShell 5.1"] {
-            assert!(powershell_prompt(old).contains("syntax errors there"), "{old}");
+            let prompt = powershell_prompt(old);
+            assert!(prompt.contains("syntax errors there"), "{old}");
+            assert!(prompt.contains("Add-Content"), "{old}");
+            assert!(prompt.contains("-Encoding Default for ANSI"), "{old}");
         }
         let new = powershell_prompt("PowerShell 7 (pwsh)");
+        assert!(new.contains("-Encoding UTF8 for BOM-less UTF-8 or -Encoding 1252 for ANSI"));
         assert!(
             !new.contains("5.1") && new.contains("${name}:") && new.contains(r"'.\folder\name.ps1'"),
             "{new}"

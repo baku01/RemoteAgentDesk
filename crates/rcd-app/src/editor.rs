@@ -823,7 +823,7 @@ impl Workspace {
                 let full_path = tab.path.clone();
                 let copy_content = view.raw_text.clone();
                 let line_count = view.lines.len();
-                let loading = view.loading;
+                let loading = view.revision.loading;
                 let find_open = self.find.open;
                 let find_matches = self.find.matches.clone();
                 let find_current = self.find.current;
