@@ -320,7 +320,7 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn on_saved(&mut self, result: Result<SessionMeta, String>, current: bool, cx: &mut Context<Self>) {
+    pub(crate) fn on_saved(&mut self, title: &str, result: Result<SessionMeta, String>, current: bool, cx: &mut Context<Self>) {
         match result {
             Ok(meta) => {
                 if current {
@@ -332,8 +332,8 @@ impl Workspace {
                 self.saved_sessions.insert(0, meta);
             }
             // A turn that never reached Claude leaves nothing to save.
-            Err(e) if !current || e.contains("ainda não tem mensagens") => {}
-            Err(e) => self.show_toast(format!("Não foi possível salvar a conversa: {e}"), theme::RED, cx),
+            Err(e) if e.contains("ainda não tem mensagens") => {}
+            Err(e) => self.show_toast(format!("Não foi possível salvar a conversa “{title}”: {e}"), theme::RED, cx),
         }
     }
 

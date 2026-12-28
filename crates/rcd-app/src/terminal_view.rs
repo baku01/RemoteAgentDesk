@@ -778,23 +778,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_bindings_win_over_workspace_and_editor() {
+    fn terminal_keys_win_over_the_window_and_the_file_editor() {
         let mut keys = crate::editor::bindings();
         keys.extend(bindings());
         let map = gpui::Keymap::new(keys);
-        let names = ["Workspace", "Editor", "Terminal"];
-        let contexts = names.map(|name| gpui::KeyContext::parse(name).unwrap());
-        let check = |key: &str, depth: usize, action: &dyn gpui::Action| {
-            let input = [Keystroke::parse(key).unwrap()];
-            let (matches, _) = map.bindings_for_input(&input, &contexts[..depth]);
-            assert!(matches[0].action().partial_eq(action));
+        // The terminal and the file are siblings in the window, never one inside the other.
+        let bound = |pane: &str, key: &str| {
+            let contexts = ["Workspace", pane].map(|name| gpui::KeyContext::parse(name).unwrap());
+            let (matches, _) = map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+            matches.first().map(|binding| binding.action().boxed_clone())
         };
-        check("ctrl-c", 3, &Interrupt);
-        check("escape", 3, &Escape);
-        check("cmd-c", 3, &crate::text_field::Copy);
-        check("ctrl-shift-c", 3, &crate::text_field::Copy);
-        check("cmd-c", 2, &crate::editor::EditorCopy);
-        check("ctrl-c", 2, &crate::editor::EditorCopy);
+        let check = |pane: &str, key: &str, action: &dyn gpui::Action| {
+            assert!(bound(pane, key).is_some_and(|found| found.partial_eq(action)), "{pane} {key}");
+        };
+        check("Terminal", "ctrl-c", &Interrupt);
+        check("Terminal", "escape", &Escape);
+        check("Terminal", "cmd-c", &crate::text_field::Copy);
+        check("Terminal", "ctrl-shift-c", &crate::text_field::Copy);
+        check("Editor", "cmd-c", &crate::editor::EditorCopy);
+        check("Editor", "ctrl-c", &crate::editor::EditorCopy);
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        check("Editor", &format!("{primary}-w"), &crate::editor::EditorCloseTab);
+        check("Editor", &format!("{primary}-f"), &crate::editor::EditorFind);
+        // Unbound, they reach `key_down`, which sends these bytes to the shell.
+        for (key, byte) in [("ctrl-w", 0x17), ("ctrl-f", 0x06)] {
+            assert!(bound("Terminal", key).is_none(), "{key}");
+            assert_eq!(key_bytes(&Keystroke::parse(key).unwrap(), false), Some(vec![byte]));
+        }
     }
 
     #[test]

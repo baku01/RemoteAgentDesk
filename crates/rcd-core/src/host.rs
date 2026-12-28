@@ -59,6 +59,7 @@ pub enum HostEvent {
     SessionEnded {
         reason: String,
     },
+    /// The host stopped serving. A connection that fails on its own is an `Activity`.
     Error(String),
 }
 
@@ -228,8 +229,12 @@ async fn run(
                     (config.clone(), events.clone(), activity_ids.clone(), busy.clone(), id.clone());
                 let task = tokio::spawn(async move {
                     let peer = next.conn.remote_address();
-                    if let Err(e) = handle_connection(next, &id, host_key, &config, &events, end_rx, ids).await {
-                        let _ = events.send(HostEvent::Error(format!("{peer}: {e:#}")));
+                    if let Err(e) = handle_connection(next, &id, host_key, &config, &events, end_rx, ids.clone()).await {
+                        let _ = events.send(HostEvent::Activity(Activity {
+                            id: ids.fetch_add(1, Ordering::Relaxed),
+                            text: format!("falha na conexão de {}: {e:#}", peer.ip().to_canonical()),
+                            state: ActivityState::Failed,
+                        }));
                     }
                     *busy.lock().unwrap() = false;
                 });
@@ -655,6 +660,51 @@ async fn transfer_stream(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
+
+    #[tokio::test]
+    async fn a_failed_connection_goes_to_the_log_and_the_host_keeps_serving() {
+        let config = net::NetConfig {
+            port: 0,
+            stun_servers: Vec::new(),
+            dht: net::DhtMode::Off,
+            port_mapping: false,
+            discovery_port: None,
+            host: false,
+            log: None,
+        };
+        let node = Node::start(identity::Identity::generate(), config).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], node.port()));
+        let config = HostConfig {
+            name: "host".into(),
+            root: std::env::temp_dir(),
+        };
+        let (_handle, mut events) = start(config, node.clone());
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let client = quinn::Endpoint::new(net::tls::endpoint_config(), None, socket, runtime).unwrap();
+        let tls = net::tls::client_config(&identity::Identity::generate(), node.identity().public_key()).unwrap();
+        let hello = Message::Hello {
+            version: PROTOCOL_VERSION,
+            target_id: node.identity().id.clone(),
+            client_name: "controller".into(),
+            client_os: "test".into(),
+            screen_revoked: true,
+            pty_credit: true,
+        };
+        // The first connection breaks the protocol; the second one is a normal request.
+        for first in [Message::Pending, hello] {
+            let connecting = client.connect_with(tls.clone(), addr, net::tls::SERVER_NAME).unwrap();
+            let conn = connecting.await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            write_frame(&mut send, &first).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(15), events.recv());
+            let event = event.await.unwrap().unwrap();
+            match first {
+                Message::Pending => assert!(matches!(event, HostEvent::Activity(a) if a.state == ActivityState::Failed)),
+                _ => assert!(matches!(event, HostEvent::Incoming(_))),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn partial_frame_survives_other_session_events() {

@@ -947,7 +947,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_status_tracks_failure_session_and_recovery() {
+    fn host_status_puts_a_session_before_a_service_failure() {
         assert_eq!(host_status(true, false), (theme::RED, "Erro ao receber conexões."));
         assert_eq!(host_status(true, true), host_status(false, true));
         assert_eq!(host_status(false, true).0, theme::YELLOW);

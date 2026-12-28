@@ -11,7 +11,7 @@ use rcd_core::tools::{DirEntry, Outcome};
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, spinner, tooltip, Ellipsis as _};
+use crate::ui::{icon_button, spinner, tab_stop, tooltip, Ellipsis as _};
 use crate::workspace::{bar, Workspace};
 
 pub struct Tree {
@@ -349,7 +349,7 @@ impl Workspace {
                     .child("Arquivos"),
             )
             .child(
-                icon_button("upload-tree", Icon::Upload, false)
+                tab_stop(icon_button("upload-tree", Icon::Upload, false))
                     .tooltip(tooltip("Enviar arquivos para a pasta da sessão (ou arraste-os para uma pasta)"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(root) = this.remote().map(|r| r.tree.root.clone()) {
@@ -358,12 +358,12 @@ impl Workspace {
                     })),
             )
             .child(
-                icon_button("collapse-tree", Icon::CollapseAll, false)
+                tab_stop(icon_button("collapse-tree", Icon::CollapseAll, false))
                     .tooltip(tooltip("Recolher todas as pastas"))
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_tree(cx))),
             )
             .child(
-                icon_button("refresh-tree", Icon::Refresh, false)
+                tab_stop(icon_button("refresh-tree", Icon::Refresh, false))
                     .tooltip(tooltip("Recarregar arquivos"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
             );
@@ -517,8 +517,7 @@ impl Workspace {
                 } else {
                     file_icon_color(&name)
                 };
-                div()
-                    .id(path)
+                tab_stop(div().id(path))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -606,8 +605,7 @@ impl Workspace {
                 .text_color(color(theme::DIM))
                 .child("(pasta vazia)")
                 .into_any_element(),
-            RowKind::Failed { parent, error, depth } => div()
-                .id(SharedString::from(format!("retry:{parent}")))
+            RowKind::Failed { parent, error, depth } => tab_stop(div().id(SharedString::from(format!("retry:{parent}"))))
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -631,10 +629,10 @@ impl Workspace {
     }
 }
 
-/// A small button at the end of a row, shown while the row is hovered.
+/// A small button at the end of a row, shown while the row is hovered or the button focused.
+/// Transparent and not `invisible`, which would take it out of the Tab order.
 fn row_action(id: (&'static str, usize), glyph: Icon) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    tab_stop(div().id(id))
         .flex()
         .flex_none()
         .items_center()
@@ -642,8 +640,8 @@ fn row_action(id: (&'static str, usize), glyph: Icon) -> gpui::Stateful<gpui::Di
         .size(px(20.))
         .rounded(px(4.))
         .cursor_pointer()
-        .invisible()
-        .group_hover("tree-row", |s| s.visible())
+        .opacity(0.)
+        .group_hover("tree-row", |s| s.opacity(1.))
         .hover(|s| s.bg(color(theme::HOVER_STRONG)))
         .active(|s| s.bg(color(theme::SELECTED)))
         .child(icon(glyph, color(theme::MUTED)).size(px(12.)))
