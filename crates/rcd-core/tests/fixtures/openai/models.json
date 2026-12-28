@@ -1,0 +1,25 @@
+[
+  {
+    "object": "list",
+    "first_id": "gpt-6.4-nova",
+    "last_id": "gpt-image-2.6-flare",
+    "has_more": true,
+    "data": [
+      { "id": "gpt-6.4-nova", "object": "model", "created": 1797000000, "owned_by": "openai", "shutdown_date": null },
+      { "id": "gpt-5.4", "object": "model", "created": 1772000000, "owned_by": "openai", "shutdown_date": null },
+      { "id": "gpt-image-2.6-flare", "object": "model", "created": 1771000000, "owned_by": "openai", "shutdown_date": null }
+    ]
+  },
+  {
+    "object": "list",
+    "first_id": "gpt-6.3-astra",
+    "last_id": "gpt-5.4-pro",
+    "has_more": false,
+    "data": [
+      { "id": "gpt-6.3-astra", "object": "model", "created": 1770000000, "owned_by": "openai", "shutdown_date": null },
+      { "id": "gpt-5.4", "object": "model", "created": 1772000000, "owned_by": "openai", "shutdown_date": null },
+      { "id": "text-embedding-3-small", "object": "model", "created": 1769000000, "owned_by": "system", "shutdown_date": null },
+      { "id": "gpt-5.4-pro", "object": "model", "created": 1768000000, "owned_by": "openai", "shutdown_date": null }
+    ]
+  }
+]
