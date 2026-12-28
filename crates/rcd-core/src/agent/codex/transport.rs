@@ -1,0 +1,253 @@
+//! A running `codex app-server`. Its protocol is JSON-RPC without the `jsonrpc` member: requests
+//! and notifications both ways, one per line.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context as _, Result};
+use serde_json::{json, Value};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc::{self, error::TryRecvError, UnboundedReceiver, UnboundedSender};
+
+use super::{Limits, Refusal};
+use crate::agent::process::{read_frames, write_line, StderrTail};
+use crate::tools::CommandTree;
+
+/// JSON-RPC's "method not found".
+const NOT_SUPPORTED: i64 = -32601;
+
+/// The answer to a request of ours (the error is its message), a request that waits for our answer
+/// under the same ID, or a notification.
+pub(super) enum Incoming {
+    Reply { id: u64, result: Result<Value, String> },
+    Request { id: Value, method: String, params: Value },
+    Notification { method: String, params: Value },
+}
+
+impl Incoming {
+    fn parse(mut frame: Value) -> Option<Self> {
+        let id = frame["id"].take();
+        let params = frame["params"].take();
+        match (frame["method"].as_str().map(String::from), id) {
+            (Some(method), Value::Null) => Some(Self::Notification { method, params }),
+            (Some(method), id) => Some(Self::Request { id, method, params }),
+            (None, id) => {
+                let id = id.as_u64()?;
+                let error = &frame["error"];
+                let result = if error.is_null() {
+                    Ok(frame["result"].take())
+                } else {
+                    Err(error["message"].as_str().unwrap_or("erro sem descrição").to_string())
+                };
+                Some(Self::Reply { id, result })
+            }
+        }
+    }
+}
+
+/// Dropping it kills the process and its children.
+pub(super) struct Connection {
+    /// To the task that writes to stdin, so a cancelled turn never leaves half a line there.
+    input: UnboundedSender<Value>,
+    frames: UnboundedReceiver<Value>,
+    stderr: StderrTail,
+    /// Before `child`, so the whole group goes while its leader still exists.
+    tree: CommandTree,
+    child: Child,
+    last_id: u64,
+    pub limits: Limits,
+}
+
+impl Connection {
+    pub fn spawn(mut cmd: Command, limits: Limits) -> Result<Self> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let (mut child, tree) = CommandTree::spawn(&mut cmd)?;
+        let mut stdin = child.stdin.take().context("sem stdin")?;
+        let stdout = child.stdout.take().context("sem stdout")?;
+        let stderr = StderrTail::drain(child.stderr.take().context("sem stderr")?);
+        let (tx, frames) = mpsc::unbounded_channel();
+        tokio::spawn(read_frames(stdout, tx));
+        let (input, mut outgoing) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(frame) = outgoing.recv().await {
+                if write_line(&mut stdin, &frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Self {
+            input,
+            frames,
+            stderr,
+            tree,
+            child,
+            last_id: 0,
+            limits,
+        })
+    }
+
+    pub fn send(&self, frame: Value) -> Result<()> {
+        self.input.send(frame).map_err(|_| anyhow!("o Codex CLI parou de ler a entrada"))
+    }
+
+    /// Sends a request and returns its ID, which the answer carries.
+    pub fn start(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.last_id += 1;
+        self.send(json!({ "id": self.last_id, "method": method, "params": params }))?;
+        Ok(self.last_id)
+    }
+
+    pub fn reply(&self, id: Value, result: Value) -> Result<()> {
+        self.send(json!({ "id": id, "result": result }))
+    }
+
+    /// Fails when the process ends.
+    pub async fn recv(&mut self) -> Result<Incoming> {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                frame = self.frames.recv() => frame,
+                // Drain what it last said, even if a child of its own still holds the pipe.
+                _ = self.child.wait() => tokio::time::timeout(Duration::from_secs(1), self.frames.recv()).await.ok().flatten(),
+                _ = self.input.closed() => None,
+            };
+            match frame.map(Incoming::parse) {
+                Some(Some(incoming)) => return Ok(incoming),
+                Some(None) => {}
+                None => return Err(self.exit_error().await),
+            }
+        }
+    }
+
+    /// What arrived since the last `recv`, without waiting; `None` when there is nothing.
+    pub fn try_recv(&mut self) -> Result<Option<Incoming>> {
+        loop {
+            match self.frames.try_recv() {
+                Ok(frame) => {
+                    if let Some(incoming) = Incoming::parse(frame) {
+                        return Ok(Some(incoming));
+                    }
+                }
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => return Err(anyhow!("o Codex CLI encerrou")),
+            }
+        }
+    }
+
+    /// For requests outside a turn: waits for the answer, refusing whatever is asked meanwhile.
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let limit = self.limits.reply;
+        let id = self.start(method, params)?;
+        let answer = async {
+            loop {
+                match self.recv().await? {
+                    Incoming::Reply { id: other, result } if other == id => {
+                        return result.map_err(|e| anyhow!("o Codex CLI recusou {method}: {e}"));
+                    }
+                    Incoming::Request { id, method, .. } => self.refuse(id, &method)?,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(limit, answer)
+            .await
+            .map_err(|_| anyhow!("o Codex CLI não respondeu a {method} a tempo"))?
+    }
+
+    /// Turns down a request of the app-server's, in the terms of each one. Fails if it was about
+    /// acting: with our tools alone it has no reason to ask, so the thread is not isolated.
+    pub fn refuse(&self, id: Value, method: &str) -> Result<()> {
+        let refusal = match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => json!({ "decision": "cancel" }),
+            "item/permissions/requestApproval" => json!({ "permissions": {}, "scope": "turn" }),
+            "item/tool/requestUserInput" => json!({ "answers": {} }),
+            "mcpServer/elicitation/request" => json!({ "action": "cancel", "content": null, "_meta": null }),
+            _ => Value::Null,
+        };
+        if refusal.is_null() {
+            let error = json!({ "code": NOT_SUPPORTED, "message": "not supported by RemoteAgentDesk" });
+            self.send(json!({ "id": id, "error": error }))?;
+        } else {
+            self.reply(id, refusal)?;
+        }
+        let acts = method.starts_with("item/") || method.starts_with("mcpServer/") || method.ends_with("Approval");
+        if acts {
+            return Err(Refusal::Breach(method.to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Closes its stdin, on which it quits by itself (it may be saving a renewed login), and
+    /// kills whatever is left soon after.
+    pub async fn close(self) {
+        let Self {
+            input,
+            mut tree,
+            mut child,
+            limits,
+            ..
+        } = self;
+        drop(input);
+        let _ = tokio::time::timeout(limits.exit, child.wait()).await;
+        let _ = tree.terminate();
+        let _ = tokio::time::timeout(limits.exit, child.wait()).await;
+    }
+
+    /// Why the process ended: its exit code and the end of its stderr.
+    async fn exit_error(&mut self) -> anyhow::Error {
+        let status = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        // The stderr reader may still be catching up.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let code = match status {
+            Ok(Ok(status)) => status.code().map_or_else(|| "sem código".to_string(), |c| c.to_string()),
+            _ => return anyhow!("o Codex CLI parou de responder"),
+        };
+        let stderr = redact(&self.stderr.text());
+        if stderr.is_empty() {
+            anyhow!("o Codex CLI encerrou (código {code})")
+        } else {
+            anyhow!("o Codex CLI encerrou (código {code}): {stderr}")
+        }
+    }
+}
+
+/// Without the words that look like an API key or a login token.
+fn redact(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| {
+            if ["sk-", "eyJ", "_token"].iter().any(|mark| word.contains(mark)) {
+                "[…] "
+            } else {
+                word
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_told_apart_by_id_and_method() {
+        let request = json!({ "id": "a", "method": "item/tool/call", "params": { "tool": "x" } });
+        assert!(matches!(Incoming::parse(request), Some(Incoming::Request { id, params, .. }) if id == "a" && params["tool"] == "x"));
+        let notification = json!({ "method": "turn/started", "emittedAtMs": 1 });
+        assert!(matches!(Incoming::parse(notification), Some(Incoming::Notification { method, .. }) if method == "turn/started"));
+        let answer = json!({ "id": 7, "result": {} });
+        assert!(matches!(Incoming::parse(answer), Some(Incoming::Reply { id: 7, result: Ok(_) })));
+        let error = json!({ "id": 7, "error": { "code": -32600, "message": "no" } });
+        assert!(matches!(Incoming::parse(error), Some(Incoming::Reply { id: 7, result: Err(e) }) if e == "no"));
+        assert!(Incoming::parse(json!({ "id": "not ours", "result": {} })).is_none());
+        assert!(Incoming::parse(json!({})).is_none());
+    }
+
+    #[test]
+    fn secrets_do_not_reach_the_error() {
+        let text = redact("failed with sk-proj-abc and Bearer eyJhbGciOi.x\nrefresh_token=zzz here");
+        assert_eq!(text, "failed with […] and Bearer […] […] here");
+    }
+}

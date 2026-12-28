@@ -1,0 +1,244 @@
+//! The Codex CLI as a program, played by a fake: what it is started with, which versions and
+//! logins will do, its models, and signing in.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use rcd_core::agent::codex::{located, Codex, Refusal};
+use serde_json::{json, Value};
+
+#[path = "fixtures/codex/fake.rs"]
+mod fake;
+
+use fake::{notify, usual, Fake};
+
+/// Set only in the process that has the environment below.
+const DRIVER: &str = "RCD_TEST_CODEX_DRIVER";
+const PROGRAM: &str = "RCD_CODEX_PATH";
+const SECRET: &str = "synthetic-secret";
+const MARKER: &str = "rcd-path-marker";
+const LOGIN_PAGE: &str = "https://auth.openai.com/oauth/authorize?state=test";
+
+fn refusal<T>(result: anyhow::Result<T>) -> Refusal {
+    result.err().expect("it should refuse").downcast().unwrap()
+}
+
+fn message<T>(result: anyhow::Result<T>) -> String {
+    format!("{:#}", result.err().expect("it should fail"))
+}
+
+/// How many times the app-server was started.
+fn servers(fake: &Fake) -> usize {
+    fake.log().iter().filter(|entry| entry["args"][0] == "app-server").count()
+}
+
+#[test]
+fn it_gets_only_what_it_needs_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::env::split_paths(&own).chain([dir.path().join(MARKER)])).unwrap();
+    for program in [std::env::current_exe().unwrap(), dir.path().join("missing")] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "driver", "--nocapture"])
+            .env(DRIVER, "1")
+            .env(PROGRAM, program)
+            .env("RCD_CONFIG_DIR", dir.path())
+            .env("PATH", &path)
+            .env("SHELL", "/bin/sh");
+        for key in [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_HOME",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "HTTPS_PROXY",
+        ] {
+            command.env(key, SECRET);
+        }
+        assert!(command.status().unwrap().success());
+    }
+}
+
+#[tokio::test]
+async fn driver() {
+    if std::env::var_os(DRIVER).is_none() {
+        return;
+    }
+    let program = PathBuf::from(std::env::var_os(PROGRAM).unwrap());
+    if !program.exists() {
+        assert_eq!(refusal(Codex::find().await), Refusal::NotInstalled);
+        return;
+    }
+    let found = Codex::find().await.unwrap();
+    assert_eq!(located().unwrap().program, program);
+    assert!(found.home().starts_with(std::env::var_os("RCD_CONFIG_DIR").unwrap()));
+
+    let fake = Fake::new(json!({}));
+    assert!(fake.codex.account().await.unwrap().is_some());
+    let home = fake.codex.home();
+    let work = home.parent().unwrap().join("work").canonicalize().unwrap();
+    let mut arguments = Vec::new();
+    for start in fake.log().iter().filter(|entry| entry["args"].is_array()) {
+        arguments.push(start["args"].clone());
+        let cwd = Path::new(start["cwd"].as_str().unwrap()).canonicalize().unwrap();
+        assert_eq!(cwd, work);
+        let mut searches = false;
+        for (key, value) in start["env"].as_object().unwrap() {
+            let value = value.as_str().unwrap();
+            assert!(!value.contains(SECRET) && !key.starts_with("RCD_"), "{key}");
+            searches |= key.eq_ignore_ascii_case("PATH") && value.contains(MARKER);
+        }
+        assert!(searches, "the adjusted PATH");
+        assert_eq!(Path::new(start["env"]["CODEX_HOME"].as_str().unwrap()), home);
+    }
+    let server = json!(["app-server", "--stdio", "--forced-login-method", "chatgpt", "--strict-config"]);
+    assert_eq!(arguments, [json!(["--version"]), server]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+#[tokio::test]
+async fn only_known_versions_are_started() {
+    for version in ["0.179.9", "0.180.0-alpha.3", "dev"] {
+        let fake = Fake::new(json!({ "version": version }));
+        assert_eq!(refusal(fake.codex.version().await), Refusal::Outdated(version.into()));
+        assert_eq!(refusal(fake.codex.models().await), Refusal::Outdated(version.into()));
+        assert_eq!(servers(&fake), 0, "{version}");
+    }
+    for version in ["0.180.0", "0.181.0-alpha.2", "1.2.3"] {
+        let fake = Fake::new(json!({ "version": version }));
+        assert_eq!(fake.codex.version().await.unwrap(), version);
+        assert!(fake.codex.account().await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn another_codex_home_is_refused() {
+    let elsewhere = json!({ "userAgent": "fake", "codexHome": std::env::temp_dir() });
+    let fake = Fake::new(json!({ "initialize": [[{ "result": elsewhere }]] }));
+    assert_eq!(refusal(fake.codex.account().await), Refusal::WrongHome);
+    assert!(fake.received("initialized").is_empty() && fake.received("account/read").is_empty());
+}
+
+#[tokio::test]
+async fn only_a_chatgpt_login_will_do() {
+    let fake = Fake::new(json!({}));
+    let account = fake.codex.account().await.unwrap().unwrap();
+    assert_eq!(account.email.as_deref(), Some("ana@example.com"));
+    assert_eq!(account.plan.as_deref(), Some("plus"));
+    assert_eq!(account.workspace, None);
+    fake.closed().await;
+
+    for other in [Value::Null, json!({ "type": "apiKey" })] {
+        let mut answer = usual("account/read");
+        answer["account"] = other;
+        let fake = Fake::new(json!({ "account/read": [[{ "result": answer }]] }));
+        assert_eq!(fake.codex.account().await.unwrap(), None);
+        assert_eq!(refusal(fake.codex.models().await), Refusal::SignedOut);
+        assert!(fake.received("model/list").is_empty());
+    }
+
+    let fake = Fake::new(json!({ "account/read": [[{ "error": "no workspace" }]] }));
+    assert!(message(fake.codex.account().await).contains("no workspace"));
+}
+
+#[tokio::test]
+async fn its_exit_is_explained_without_secrets() {
+    let fake = Fake::new(json!({ "account/read": [[{ "fail": "bad config, key sk-synthetic" }]] }));
+    let error = message(fake.codex.account().await);
+    assert!(error.contains("código 3") && error.contains("bad config"), "{error}");
+    assert!(!error.contains("sk-synthetic"), "{error}");
+}
+
+#[tokio::test]
+async fn models_come_from_every_page() {
+    let model = |id: &str, hidden: bool| {
+        json!({
+            "id": format!("preset-{id}"), "model": id, "displayName": id.to_uppercase(), "hidden": hidden, "isDefault": id == "b",
+            "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{ "reasoningEffort": "low", "description": "" }],
+        })
+    };
+    let first = json!({ "data": [model("a", false), model("x", true)], "nextCursor": "2" });
+    // It repeats a model and its own cursor.
+    let second = json!({ "data": [model("a", false), model("b", false)], "nextCursor": "2" });
+    let fake = Fake::new(json!({ "model/list": [[{ "result": first }], [{ "result": second }]] }));
+    let models = fake.codex.models().await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.info.id.as_str()).collect();
+    assert_eq!(ids, ["a", "b"]);
+    assert_eq!(models[1].info.name, "B");
+    assert!(models[1].recommended && !models[0].recommended);
+    assert!(models[0].info.accepts_effort("low") && !models[0].info.accepts_effort("high"));
+    assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+    assert!(models[0].images, "older catalogs do not say");
+    let asked = fake.received("model/list");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1]["cursor"], "2");
+    assert!(fake.received("thread/start").is_empty());
+
+    let models = Fake::new(json!({})).codex.models().await.unwrap();
+    assert!(models[0].images && !models[1].images);
+
+    let fake = Fake::new(json!({ "model/list": [[{ "result": { "data": [], "nextCursor": null } }]] }));
+    assert!(message(fake.codex.models().await).contains("nenhum modelo"));
+}
+
+/// A login at `page`, and what comes right after its start.
+fn login(page: &str, then: &[Value]) -> Fake {
+    let mut steps = vec![json!({ "result": { "type": "chatgpt", "loginId": "login-1", "authUrl": page } })];
+    steps.extend_from_slice(then);
+    Fake::new(json!({
+        "initialize": [[{ "beat": true }, { "home": true }]],
+        "account/login/start": [steps],
+        "account/login/cancel": [[{ "result": { "status": "canceled" } }]],
+    }))
+}
+
+fn login_over(id: &str, error: Option<&str>) -> Value {
+    let over = json!({ "loginId": id, "success": error.is_none(), "error": error });
+    notify("account/login/completed", over)
+}
+
+#[tokio::test]
+async fn signing_in_ends_with_the_account() {
+    let fake = login(LOGIN_PAGE, &[login_over("another", Some("old")), login_over("login-1", None)]);
+    let mut login = fake.codex.login().await.unwrap();
+    assert_eq!(login.url(), LOGIN_PAGE);
+    let account = login.wait().await.unwrap();
+    assert_eq!(account.email.as_deref(), Some("ana@example.com"));
+    login.finish().await;
+    fake.closed().await;
+    assert_eq!(fake.received("account/login/start"), [json!({ "type": "chatgpt" })]);
+}
+
+#[tokio::test]
+async fn signing_in_can_fail_or_be_given_up() {
+    let fake = login(LOGIN_PAGE, &[login_over("login-1", Some("access denied"))]);
+    let mut denied = fake.codex.login().await.unwrap();
+    assert!(message(denied.wait().await).contains("access denied"));
+
+    let fake = login(LOGIN_PAGE, &[]);
+    let mut pending = fake.codex.login().await.unwrap();
+    let wait = tokio::time::timeout(Duration::from_millis(100), pending.wait());
+    assert!(wait.await.is_err());
+    pending.cancel().await.unwrap();
+    fake.closed().await;
+    assert_eq!(fake.received("account/login/cancel"), [json!({ "loginId": "login-1" })]);
+
+    // Dropped, it goes with everything it started.
+    let fake = login(LOGIN_PAGE, &[]);
+    drop(fake.codex.login().await.unwrap());
+    fake.quiet().await;
+
+    let fake = login("https://auth.openai.com.example.net/", &[]);
+    assert!(message(fake.codex.login().await).contains("não é da OpenAI"));
+}

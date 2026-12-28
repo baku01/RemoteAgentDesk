@@ -588,7 +588,7 @@ fn shell_command(command: &str, cwd: &Path, access: Access) -> tokio::process::C
 }
 
 /// Armed until the shell exits. Dropping the future while waiting also stops its children.
-struct CommandTree {
+pub(crate) struct CommandTree {
     #[cfg(unix)]
     group: i32,
     #[cfg(windows)]
@@ -598,14 +598,14 @@ struct CommandTree {
 
 impl CommandTree {
     #[cfg(unix)]
-    fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
+    pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
         let child = cmd.process_group(0).spawn()?;
         let group = child.id().expect("new child") as i32;
         Ok((child, Self { group, armed: true }))
     }
 
     #[cfg(unix)]
-    fn terminate(&mut self) -> std::io::Result<()> {
+    pub(crate) fn terminate(&mut self) -> std::io::Result<()> {
         unsafe extern "C" {
             fn kill(pid: i32, signal: i32) -> i32;
         }
@@ -699,7 +699,7 @@ mod job {
     }
 
     impl CommandTree {
-        pub(super) fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
+        pub(crate) fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
             // No KILL_ON_JOB_CLOSE: on normal completion detached programs keep running.
             let raw = unsafe { CreateJobObjectW(null(), null()) };
             if raw.is_null() {
@@ -716,7 +716,7 @@ mod job {
             Ok((child, tree))
         }
 
-        pub(super) fn terminate(&mut self) -> Result<()> {
+        pub(crate) fn terminate(&mut self) -> Result<()> {
             if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
                 return Err(Error::last_os_error());
             }
