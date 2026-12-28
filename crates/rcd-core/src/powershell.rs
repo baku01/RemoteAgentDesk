@@ -8,8 +8,8 @@
 //! - widens the console, whose 80 to 120 columns cut long paths in tables with `...`;
 //! - parses the script with PowerShell's own parser and, on a syntax error, reports every line
 //!   and column without running any of it (half a script is worse than none);
-//! - runs it, and leaves the real exit code of the last program for us (`-Command` alone turns
-//!   every failure into 1).
+//! - runs it, and leaves the exit code of its last statement for us (`-Command` alone turns every
+//!   failure into 1): 0 if it succeeded, the program's own code if it ran one that failed, else 1.
 //!
 //! PowerShell 7 is used when installed. Windows PowerShell 5.1, which every Windows has, reads a
 //! `.ps1` without a byte order mark in the ANSI code page: accents break, and a dash (`—`) even
@@ -27,6 +27,11 @@ const SCRIPT_VAR: &str = "RCD_SCRIPT";
 
 /// Goes on the command line, so it has no double quotes. It calls `exit` only when nothing was
 /// printed: `exit` drops tables PowerShell has not formatted yet.
+///
+/// The exit code is worked out after the last statement, from what that statement contains:
+/// anything run just before it would change the `$?` and `$LASTEXITCODE` it may read. Windows
+/// PowerShell also calls a program failed for writing to a redirected stderr; if it returned 0
+/// and nothing else in the statement failed, that is a success.
 const BOOTSTRAP: &str = r"
 $ProgressPreference = 'SilentlyContinue'
 $__rcdFile = $env:RCD_SCRIPT
@@ -41,7 +46,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     if ($__rcdSize.Width -lt 240) { $__rcdSize.Width = 240; $Host.UI.RawUI.BufferSize = $__rcdSize }
   } catch { }
   if ($PSVersionTable.PSVersion.Major -lt 6) {
-    foreach ($__rcdName in 'Out-File', 'Set-Content', 'Add-Content', 'Get-Content') {
+    foreach ($__rcdName in 'Out-File', 'Set-Content', 'Get-Content') {
       $PSDefaultParameterValues[$__rcdName + ':Encoding'] = 'utf8'
     }
   } elseif ($PSStyle) {
@@ -63,16 +68,45 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
   }
   $global:__rcdOk = $true
   $global:LASTEXITCODE = 0
-  if ($__rcdAst.EndBlock -and $__rcdAst.EndBlock.Unnamed) {
-    $__rcdCode += [Environment]::NewLine + '$global:__rcdOk = $?'
+  $__rcdLast = $null
+  foreach ($__rcdBlock in $__rcdAst.EndBlock, $__rcdAst.ProcessBlock, $__rcdAst.BeginBlock) {
+    if ($__rcdBlock.Statements.Count -gt 0) {
+      $__rcdLast = $__rcdBlock.Statements[-1]
+      $__rcdAt = if ($__rcdBlock.Unnamed) { $__rcdCode.Length } else { $__rcdBlock.Extent.EndOffset - 1 }
+      $__rcdCapture = [Environment]::NewLine + '$global:__rcdOk = $?' + [Environment]::NewLine
+      $__rcdCode = $__rcdCode.Insert($__rcdAt, $__rcdCapture)
+      break
+    }
   }
+  $Error.Clear()
   . ([ScriptBlock]::Create($__rcdCode))
+  Set-StrictMode -Off
   $__rcdExit = 0
   if (-not $global:__rcdOk) {
-    $__rcdExit = $global:LASTEXITCODE
-    if ($__rcdExit -eq 0) {
-      $__rcdExit = 1
-      if ($Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') { $__rcdExit = 0 }
+    $__rcdExit = 1
+    $__rcdNative = $false
+    foreach ($__rcdCommand in $__rcdLast.FindAll({ param($ast) $ast -is [Management.Automation.Language.CommandAst] }, $true)) {
+      $__rcdName = $__rcdCommand.GetCommandName()
+      if ($__rcdName) {
+        $__rcdInfo = $ExecutionContext.InvokeCommand.GetCommand($__rcdName, 'All')
+        if ($__rcdInfo.ResolvedCommand) { $__rcdInfo = $__rcdInfo.ResolvedCommand }
+        if ($__rcdInfo.CommandType -in 'Application', 'ExternalScript') { $__rcdNative = $true }
+      } elseif ($__rcdCommand.CommandElements[0] -isnot [Management.Automation.Language.ScriptBlockExpressionAst]) {
+        $__rcdNative = $true
+      }
+    }
+    if ($__rcdNative -and $global:LASTEXITCODE) {
+      $__rcdExit = $global:LASTEXITCODE
+    } elseif ($__rcdNative -and $Error.Count -gt 0 -and $Error[0].FullyQualifiedErrorId -like 'NativeCommandError*') {
+      $__rcdExit = 0
+      $__rcdStart = $__rcdLast.Extent
+      foreach ($__rcdError in $Error) {
+        if ($__rcdError.FullyQualifiedErrorId -like 'NativeCommandError*') { continue }
+        $__rcdAt = $__rcdError.InvocationInfo
+        if (-not $__rcdAt -or $__rcdAt.ScriptName) { continue }
+        $__rcdLine = $__rcdAt.ScriptLineNumber - $__rcdStart.StartLineNumber
+        if ($__rcdLine -gt 0 -or ($__rcdLine -eq 0 -and $__rcdAt.OffsetInLine -ge $__rcdStart.StartColumnNumber)) { $__rcdExit = 1 }
+      }
     }
   }
   [IO.File]::WriteAllText($__rcdFile + '.exit', [string]$__rcdExit)
@@ -243,6 +277,7 @@ mod tests {
         async fn each_shell(command: &str, cwd: &Path, check: impl Fn(&Ran, &str)) {
             let mut shells = vec![Shell::windows()];
             shells.extend(find_pwsh().map(|program| Shell { program, core: true }));
+            assert!(shells.len() == 2 || std::env::var_os("CI").is_none(), "CI must test both");
             for shell in shells {
                 let script = Script::new(command).unwrap();
                 let out = script
@@ -291,8 +326,30 @@ mod tests {
         #[tokio::test]
         async fn exit_codes_are_the_real_ones() {
             let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("sete.ps1"), "exit 7").unwrap();
             for (command, code) in [
                 ("cmd /c exit 7", 7),
+                ("cmd /c exit 7 | Select-Object -Last 30", 7),
+                ("$exe = 'cmd'; & $exe /c exit 7", 7),
+                (".\\sete.ps1", 7),
+                ("if ($true) { cmd /c exit 7 }", 7),
+                // Windows PowerShell turns redirected stderr into errors, whatever the exit code.
+                ("cmd /c 'echo x 1>&2' 2>&1", 0),
+                ("cmd /c 'echo x 1>&2' 2>&1 | Select-Object -Last 30", 0),
+                ("$out = cmd /c 'echo x 1>&2' 2>&1", 0),
+                ("Get-Item nao-existe.txt\ncmd /c 'echo x 1>&2' 2>&1", 0),
+                ("cmd /c 'echo x 1>&2 & exit 7' 2>&1", 7),
+                ("cmd /c 'echo x 1>&2 & exit 7' 2>&1 | Select-Object -Last 30", 7),
+                ("cmd /c 'echo x 1>&2 & echo y 1>&2' 2>&1 | Get-Item", 1),
+                ("cmd /c 'echo x 1>&2' 2>&1; Get-Item nao-existe.txt", 1),
+                // The last statement still sees the state the one before it left.
+                ("cmd /c exit 7; if (-not $?) { exit 4 }", 4),
+                ("Set-StrictMode -Version Latest; nao-existe", 1),
+                ("end { cmd /c exit 7 }", 7),
+                ("begin { Write-Output ok } end { Get-Item nao-existe.txt }", 1),
+                ("end { cmd /c exit 7; Write-Output ok }", 0),
+                ("cmd /c exit 7; Get-Item nao-existe.txt", 1),
+                ("cmd /c exit 7; exit $LASTEXITCODE", 7),
                 ("cmd /c exit 7; Write-Output ok", 0),
                 ("exit 5", 5),
                 ("throw 'x'", 1),
@@ -304,6 +361,49 @@ mod tests {
                     assert!(!r.err.contains('\u{1b}'), "{command}\n{context}");
                 })
                 .await;
+            }
+        }
+
+        #[tokio::test]
+        async fn append_uses_the_provider_encoding_unless_explicit() {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path();
+            let mut shells = vec![Shell::windows()];
+            shells.extend(find_pwsh().map(|program| Shell { program, core: true }));
+            for shell in shells {
+                for file in ["native", "implicit", "forced", "explicit"] {
+                    std::fs::write(cwd.join(file), [0xe9]).unwrap();
+                }
+                let append = "Add-Content native ([string][char]233) -NoNewline";
+                let baseline = Command::new(&shell.program)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", append])
+                    .current_dir(cwd)
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(baseline.status.success());
+                let encoding = if shell.core { "1252" } else { "Default" };
+                let script = Script::new(&format!(
+                    "Add-Content implicit 'é' -NoNewline\n\
+                     $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'\n\
+                     Add-Content forced 'é' -NoNewline\n\
+                     Add-Content explicit 'é' -NoNewline -Encoding {encoding}"
+                ))
+                .unwrap();
+                let output = script.command(&shell).current_dir(cwd).output().await.unwrap();
+                assert_eq!(script.exit_code(), Some(0), "{output:?}");
+                let bytes = |file: &str| std::fs::read(cwd.join(file)).unwrap();
+                let (native, implicit) = (bytes("native"), bytes("implicit"));
+                let (forced, explicit) = (bytes("forced"), bytes("explicit"));
+                let name = shell.name();
+                eprintln!("{name}: native={native:02X?} implicit={implicit:02X?} forced={forced:02X?} explicit={explicit:02X?}");
+                assert_eq!(native, implicit);
+                assert_eq!(forced, [0xe9, 0xc3, 0xa9]);
+                if shell.core {
+                    assert_eq!(explicit, [0xe9, 0xe9]);
+                } else {
+                    assert_eq!(explicit, native);
+                }
             }
         }
 

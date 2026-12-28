@@ -135,6 +135,7 @@ pub fn xlsx_read(path: &Path, sheet: Option<&str>, range: Option<&str>, query: O
         };
         let mut found = Vec::new();
         for ws in sheets {
+            crate::tools::check_cancelled()?;
             let mut cells: Vec<&Cell> = ws
                 .cells()
                 .into_iter()
@@ -169,30 +170,58 @@ pub fn xlsx_read(path: &Path, sheet: Option<&str>, range: Option<&str>, query: O
         None => (1, 1, last_col, last_row.min(DEFAULT_ROWS)),
     };
     out.push_str(&format!("Sheet \"{}\", one line per row:\n", ws.name()));
+    let area = u64::from(c2 - c1 + 1) * (u64::from(r2 - r1) + 1);
+    let cells: Box<dyn Iterator<Item = &Cell> + '_> = if area <= 100_000 {
+        let rows = r1..=r2.min(last_row);
+        let columns = c1..=c2.min(last_col);
+        let by_row = move |row| columns.clone().filter_map(move |col| ws.cell((col, row)));
+        Box::new(rows.flat_map(by_row))
+    } else {
+        // A pair of distant values can span billions of empty positions.
+        let mut cells: Vec<&Cell> = ws
+            .cells()
+            .into_iter()
+            .filter(|c| {
+                let pos = c.coordinate();
+                (c1..=c2).contains(&pos.col_num()) && (r1..=r2).contains(&pos.row_num())
+            })
+            .collect();
+        cells.sort_by_key(|c| (c.coordinate().row_num(), c.coordinate().col_num()));
+        Box::new(cells.into_iter())
+    };
     let mut shown = 0usize;
     let mut cut_at = None;
-    'rows: for row in r1..=r2 {
-        let mut parts = Vec::new();
-        for col in c1..=c2 {
-            if let Some(text) = ws.cell((col, row)).and_then(show_cell) {
-                if shown == MAX_CELLS {
-                    cut_at = Some(row);
-                    break 'rows;
-                }
-                parts.push(text);
-                shown += 1;
-            }
+    let mut previous = None;
+    for cell in cells {
+        crate::tools::check_cancelled()?;
+        let Some(text) = show_cell(cell) else { continue };
+        let row = cell.coordinate().row_num();
+        if shown == MAX_CELLS {
+            cut_at = Some((cell.coordinate().col_num(), row));
+            break;
         }
-        if !parts.is_empty() {
-            out.push_str(&parts.join(" | "));
-            out.push('\n');
+        if let Some(last) = previous {
+            out.push_str(if last == row { " | " } else { "\n" });
         }
+        out.push_str(&text);
+        previous = Some(row);
+        shown += 1;
     }
-    let (from, to) = (string_from_column_index(c1), string_from_column_index(c2));
+    if shown > 0 {
+        out.push('\n');
+    }
+    let to = string_from_column_index(c2);
     match cut_at {
-        Some(row) => out.push_str(&format!(
-            "\n(Stopped at {MAX_CELLS} cells, in row {row}. Continue with range {from}{row}:{to}{r2}.)\n"
-        )),
+        Some((col, row)) => {
+            let from = string_from_column_index(col);
+            out.push_str(&format!(
+                "\n(Stopped at {MAX_CELLS} cells. Continue with range {from}{row}:{to}{row}."
+            ));
+            if row < r2 {
+                out.push_str(&format!(" Then read {}{}:{to}{r2}.", string_from_column_index(c1), row + 1));
+            }
+            out.push_str(")\n");
+        }
         None if range.is_none() && last_row > r2 => out.push_str(&format!(
             "\n(Rows {r1}-{r2} of {last_row}. Continue with range A{}:{to}{last_row}, or search with query.)\n",
             r2 + 1
@@ -239,6 +268,7 @@ pub fn xlsx_write(path: &Path, sheet: Option<&str>, cells: &BTreeMap<String, Val
     let name = ws.name().to_string();
     let mut formulas = 0;
     for (address, value) in cells {
+        crate::tools::check_cancelled()?;
         let address = address.trim().to_ascii_uppercase().replace('$', "");
         let valid = {
             let letters = address.chars().take_while(char::is_ascii_alphabetic).count();
@@ -292,12 +322,15 @@ pub fn xlsx_write(path: &Path, sheet: Option<&str>, cells: &BTreeMap<String, Val
 /// Writes next to `path` and renames over it, so a failed save never leaves half a file. On
 /// Windows the rename fails while Excel has the file open, which is reported as such.
 fn save_replacing(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    crate::tools::check_cancelled()?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let name = path.file_name().ok_or_else(|| anyhow!("{} is not a file path", path.display()))?;
     let tmp: PathBuf = path.with_file_name(format!(".{}.rcd-tmp", name.to_string_lossy()));
+    crate::tools::check_cancelled()?;
     let result = write(&tmp).and_then(|()| {
+        crate::tools::check_cancelled()?;
         std::fs::rename(&tmp, path).map_err(|e| {
             anyhow!(
                 "cannot replace {} ({e}); if it is open in another program, close it and try again",
@@ -873,6 +906,42 @@ mod tests {
         assert!(found.contains("Vendas!A2: Caneta"), "{found}");
         let bad: BTreeMap<String, Value> = serde_json::from_value(serde_json::json!({ "2B": 1 })).unwrap();
         assert!(xlsx_write(&path, None, &bad).is_err());
+    }
+
+    #[test]
+    fn sparse_ranges_only_visit_stored_values_in_row_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.xlsx");
+        let cells = BTreeMap::from([
+            ("A1".into(), Value::from(1)),
+            ("B1".into(), Value::from(2)),
+            ("A9000".into(), Value::from(3)),
+        ]);
+        xlsx_write(&path, None, &cells).unwrap();
+        let read = xlsx_read(&path, None, Some("XFD1048576:A1"), None).unwrap();
+        assert!(read.contains("A1: 1 | B1: 2\nA9000: 3\n"), "{read}");
+        let empty = xlsx_read(&path, None, Some("C1:XFD1048576"), None).unwrap();
+        assert!(empty.contains("No values in this range"));
+    }
+
+    #[test]
+    fn cancelling_during_save_preserves_the_original() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "before").unwrap();
+        let flag = crate::tools::cancellation();
+        let result = crate::tools::CANCELLED.sync_scope(flag.clone(), || {
+            save_replacing(&path, |tmp| {
+                std::fs::write(tmp, "after")?;
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

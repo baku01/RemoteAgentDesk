@@ -32,7 +32,7 @@ impl Workspace {
                 ConnectState::Idle { .. } => ("RemoteAgentDesk".into(), None, None, false, false, String::new()),
             };
         let connected = self.remote().is_some();
-        let access_badge = live.then_some(self.access).filter(|a| *a != Access::WorkspaceWrite);
+        let access_badge = live.then_some(self.access).filter(|a| *a != Access::default());
 
         div()
             .id("title-bar")
@@ -106,13 +106,16 @@ impl Workspace {
                             )
                             .id("title-screen-badge")
                             .occlude()
-                            .tooltip(tooltip("O computador remoto liberou controle da tela nesta sessão")),
+                            .tooltip(tooltip(
+                                "O computador remoto liberou a tela ao aceitar esta sessão. Ele pode retirar o acesso \
+                                 a qualquer momento, e versões antigas do app não avisam aqui.",
+                            )),
                         )
                     })
                     .when_some(access_badge, |d, mode| {
                         let (fg, bg) = match mode {
                             Access::ReadOnly => (access_color(mode), theme::ADDED_BG),
-                            _ => (access_color(mode), theme::WARNING_BG),
+                            _ => (access_color(mode), theme::HOVER),
                         };
                         d.child(
                             badge(Some(access_icon(mode)), mode.label(), fg, bg, Some(fg))
@@ -178,25 +181,22 @@ impl Workspace {
         let (machine, state): (String, &str) = match &self.connect {
             ConnectState::Connected(r) if r.closed.is_some() => (r.info.name.clone(), "Sessão encerrada"),
             ConnectState::Connected(r) if r.running => (r.info.name.clone(), "Claude trabalhando"),
+            ConnectState::Connected(r) if self.saving() => (r.info.name.clone(), "Salvando…"),
             ConnectState::Connected(r) => (r.info.name.clone(), "Conectado"),
             ConnectState::Connecting { .. } => (rcd_core::identity::machine_name(), "Conectando"),
             ConnectState::Idle { .. } => (rcd_core::identity::machine_name(), "Este computador"),
         };
         let running = self.remote().is_some_and(|r| r.running);
-        let cursor = self.active_editor_cursor();
-        let usage = self
-            .remote()
-            .map(|r| r.conversation_usage)
-            .filter(|u| u.total_input() + u.output > 0);
 
         div()
             .flex()
             .flex_none()
             .items_center()
-            .h(theme::STATUS_HEIGHT)
+            .flex_wrap()
+            .min_h(theme::STATUS_HEIGHT)
             .px(px(10.))
+            .py(px(2.))
             .gap(px(8.))
-            .overflow_hidden()
             .bg(color(theme::BAR))
             .border_t_1()
             .border_color(color(theme::BORDER))
@@ -248,17 +248,39 @@ impl Workspace {
                         ),
                 )
             })
-            .child(div().flex_1().min_w_0())
+            .child(self.status_details())
+            .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
+            .child(self.render_claude_status(cx))
+            .child(self.render_network_status())
+            .child(self.render_update_status(cx))
+    }
+
+    fn status_details(&self) -> impl IntoElement {
+        let cursor = self.active_editor_cursor();
+        let usage = self
+            .remote()
+            .map(|r| r.conversation_usage)
+            .filter(|u| u.total_input() + u.output > 0);
+        div()
+            .flex()
+            .flex_1()
+            .min_w(px(if cursor.is_some() || usage.is_some() { 100. } else { 0. }))
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
             .when_some(cursor, |d, (line, col)| {
+                let position = format!("Lin {line}, Col {col}");
                 d.child(
                     div()
-                        .flex_none()
-                        .whitespace_nowrap()
+                        .id("status-position")
+                        .min_w_0()
+                        .ellipsis()
                         .px(px(6.))
                         .font_family(theme::code_family())
                         .text_size(px(11.5))
                         .text_color(color(theme::MUTED))
-                        .child(format!("Ln {line}, Col {col}")),
+                        .tooltip(tooltip(position.clone()))
+                        .child(position),
                 )
             })
             .when_some(usage, |d, u| {
@@ -267,17 +289,17 @@ impl Workspace {
                     .checked_div(input)
                     .map(|p| format!(" ({p}% do cache)"))
                     .unwrap_or_default();
-                let label = format!("{} in · {} out", crate::thread::tokens(input), crate::thread::tokens(u.output));
+                let label = usage_label(input, u.output);
                 let tip = format!(
-                    "Uso acumulado nesta conversa: {} tokens de entrada{cached} e {} de saída.",
-                    crate::thread::tokens(input),
+                    "Uso acumulado nesta conversa: {}{cached} e {} de saída.",
+                    crate::thread::input_tokens(input),
                     crate::thread::tokens(u.output)
                 );
                 d.child(
                     div()
                         .id("status-usage")
                         .flex()
-                        .flex_none()
+                        .min_w_0()
                         .items_center()
                         .gap(px(4.))
                         .px(px(6.))
@@ -292,13 +314,9 @@ impl Workspace {
                         .text_color(color(theme::MUTED))
                         .tooltip(tooltip(tip))
                         .child(icon(Icon::Sparkle, color(theme::DIM)).size(px(10.)))
-                        .child(label),
+                        .child(div().min_w_0().ellipsis().child(label)),
                 )
             })
-            .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
-            .child(self.render_claude_status(cx))
-            .child(self.render_network_status())
-            .child(self.render_update_status(cx))
     }
 
     fn render_claude_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -324,7 +342,7 @@ impl Workspace {
         } else {
             let version = self.claude_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
             format!(
-                "Claude Code CLI{version} em {}, na sua conta do Claude. Clique para verificar de novo.",
+                "Claude Code CLI{version} em {}. Clique para verificar a instalação de novo.",
                 config.base_url
             )
         };
@@ -339,23 +357,24 @@ impl Workspace {
             .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx)))
     }
 
-    /// Whether others can reach this computer by its ID, and how. Hover explains.
+    /// Publication of this computer's ID and the network observations behind it.
     fn render_network_status(&self) -> impl IntoElement {
-        use rcd_core::net::{DhtState, NatKind};
+        use rcd_core::net::DhtState;
         let net = &self.net;
-        let (dot, label) = match (net.dht, net.published, net.nat) {
-            (_, _, NatKind::Blocked) => (theme::RED, "UDP bloqueado"),
-            (DhtState::Ready, true, _) => (theme::GREEN, "Internet direta"),
-            (DhtState::Starting, _, _) | (DhtState::Ready, false, _) => (theme::YELLOW, "Conectando DHT…"),
+        let (dot, label) = match (net.dht, net.published) {
             _ if !net.refreshed => (theme::YELLOW, "Verificando rede…"),
-            _ => (theme::YELLOW, "Só rede local"),
+            (DhtState::Ready, true) => (theme::GREEN, "ID publicado na DHT"),
+            (DhtState::Ready, false) => (theme::YELLOW, "Publicação pendente"),
+            (DhtState::Starting, _) => (theme::YELLOW, "Conectando à DHT…"),
+            (DhtState::Off, _) => (theme::YELLOW, "DHT desativada"),
+            (DhtState::Unreachable, _) => (theme::YELLOW, "DHT indisponível"),
         };
         let mut details = vec![net.nat.label().to_string()];
         if net.ipv6 {
             details.push("IPv6".into());
         }
         if let Some(m) = net.mapping {
-            details.push(format!("porta aberta via {}", m.protocol.label()));
+            details.push(format!("porta mapeada via {}", m.protocol.label()));
         }
         let tip = format!(
             "{label}. Rede deste computador: {}.\nConexões são sempre diretas entre os dois computadores, sem servidor no meio.",
@@ -386,14 +405,15 @@ impl Workspace {
         };
         match &self.update {
             UpdateState::None => div().into_any_element(),
-            UpdateState::Available(r) if r.reinstall => item(format!("Reinstalar v{}", r.version), theme::ACCENT)
-                .tooltip(tooltip(
-                    "Instala o app inteiro, com a assinatura da release: assim o macOS mantém as permissões de tela nas próximas atualizações",
-                ))
+            UpdateState::Available(r) if r.reinstall => item(update_label("Reinstalar", &r.version), theme::ACCENT)
+                .tooltip(tooltip(format!(
+                    "Instala a versão {} com a assinatura da release para manter as permissões de tela no macOS.",
+                    r.version
+                )))
                 .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
                 .into_any_element(),
-            UpdateState::Available(r) => item(format!("Atualizar para v{}", r.version), theme::ACCENT)
-                .tooltip(tooltip("Baixar e instalar a nova versão"))
+            UpdateState::Available(r) => item(update_label("Atualizar", &r.version), theme::ACCENT)
+                .tooltip(tooltip(format!("Baixar e instalar a versão {}", r.version)))
                 .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
                 .into_any_element(),
             UpdateState::Installing(v) => div()
@@ -401,9 +421,10 @@ impl Workspace {
                 .items_center()
                 .gap(px(4.))
                 .child(spinner("update-spinner", px(13.), theme::MUTED))
-                .child(format!("Baixando v{v}…"))
+                .child(div().max_w(px(180.)).ellipsis().child(format!("Baixando v{v}…")))
                 .into_any_element(),
-            UpdateState::Ready(v) => item(format!("Reiniciar para v{v}"), theme::GREEN)
+            UpdateState::Ready(v) => item(update_label("Reiniciar", v), theme::GREEN)
+                .tooltip(tooltip(format!("Reiniciar para usar a versão {v}")))
                 .on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))
                 .into_any_element(),
             UpdateState::Failed(e) => div()
@@ -413,6 +434,18 @@ impl Workspace {
                 .child(format!("Falha na atualização: {e}"))
                 .into_any_element(),
         }
+    }
+}
+
+fn usage_label(input: u64, output: u64) -> String {
+    format!("{} ent. · {} saí.", crate::thread::tokens(input), crate::thread::tokens(output))
+}
+
+fn update_label(action: &str, version: &str) -> String {
+    if version.len() <= 12 && version.bytes().all(|b| b.is_ascii_graphic()) {
+        format!("{action} v{version}")
+    } else {
+        action.to_string()
     }
 }
 
@@ -431,7 +464,7 @@ fn pane_toggle(id: &'static str, glyph: Icon, label: &'static str, on: bool) -> 
         .whitespace_nowrap()
         .cursor_pointer()
         .text_color(color(fg))
-        .when(on, |d| d.bg(color(theme::HOVER)))
+        .when(on, |d| d.bg(color(theme::HOVER)).border_1().border_color(color(theme::ACCENT)))
         .hover(|s| s.bg(color(theme::HOVER_STRONG)))
         .active(|s| s.bg(color(theme::SELECTED)))
         .child(icon(glyph, color(fg)).size(px(13.)))
@@ -441,10 +474,10 @@ fn pane_toggle(id: &'static str, glyph: Icon, label: &'static str, on: bool) -> 
 /// Minimize, maximize (or restore) and close, drawn with the system's own icon font.
 fn windows_caption_buttons(window: &Window) -> impl IntoElement {
     let button = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
-        let (hover_bg, hover_fg) = if close {
-            (0xc42b1c, 0xffffff)
+        let (hover_bg, pressed_bg, hover_fg) = if close {
+            (0xc42b1c, 0xa52218, 0xffffff)
         } else {
-            (theme::HOVER_STRONG, theme::TEXT_BRIGHT)
+            (theme::HOVER_STRONG, theme::SELECTED, theme::TEXT_BRIGHT)
         };
         div()
             .id(id)
@@ -456,7 +489,7 @@ fn windows_caption_buttons(window: &Window) -> impl IntoElement {
             .occlude()
             .text_color(color(theme::TEXT))
             .hover(move |s| s.bg(color(hover_bg)).text_color(color(hover_fg)))
-            .active(move |s| s.bg(color(hover_bg)).opacity(0.8))
+            .active(move |s| s.bg(color(pressed_bg)).text_color(color(hover_fg)))
             .window_control_area(area)
             .child(glyph)
     };
@@ -473,4 +506,19 @@ fn windows_caption_buttons(window: &Window) -> impl IntoElement {
             button("maximize", "\u{e922}", WindowControlArea::Max, false)
         })
         .child(button("close", "\u{e8bb}", WindowControlArea::Close, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_labels_keep_actions_short_and_usage_in_portuguese() {
+        assert_eq!(usage_label(1000, 2), "1,0 mil ent. · 2 saí.");
+        assert_eq!(update_label("Atualizar", "0.1.22"), "Atualizar v0.1.22");
+        for action in ["Atualizar", "Reinstalar", "Reiniciar"] {
+            assert_eq!(update_label(action, &"9".repeat(200)), action);
+            assert_eq!(update_label(action, "1\n2"), action);
+        }
+    }
 }

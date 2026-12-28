@@ -2,11 +2,11 @@
 //! terminal), and the remote file tree, with resizable split panes. This module owns the state
 //! and the bridge between the Tokio side (host, session, agent) and GPUI.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
+    actions, div, prelude::*, px, Animation, AnimationExt as _, App, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use rcd_core::agent::models::{self, ModelInfo};
@@ -17,7 +17,7 @@ use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, H
 use rcd_core::identity::{self, recent_hosts, Identity};
 use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
 use rcd_core::protocol::{Access, HostInfo, Image, Op, DEFAULT_PORT, DISCOVERY_PORT};
-use rcd_core::tools::Outcome;
+use rcd_core::tools::{Outcome, Reply};
 use tokio::sync::mpsc;
 
 use crate::editor::{EditorCloseFind, EditorCloseTab, EditorFind, FindState, Tab};
@@ -58,6 +58,16 @@ fn with_model(mut models: Vec<ModelInfo>, id: &str) -> Vec<ModelInfo> {
 
 const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
+/// How long a toast stays on screen.
+const TOAST_TIME: Duration = Duration::from_millis(2100);
+/// How long quitting waits for a conversation being saved.
+const SAVE_WAIT: Duration = Duration::from_secs(3);
+/// Enter and Space decide nothing, and Tab chooses nothing, this soon after a request shows up or a
+/// key is typed: they were probably meant for the field the person was typing in.
+const APPROVAL_GUARD: Duration = Duration::from_secs(1);
+/// What accepting allows. The click is the only thing asked of the person, so it says everything.
+const APPROVAL_TERMS: &str = "Se você aceitar, essa pessoa e o Claude poderão ver e alterar arquivos, executar comandos, ver a tela \
+                              e usar o mouse e o teclado, até a sessão ser encerrada. Você pode encerrar quando quiser.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeTarget {
@@ -69,6 +79,61 @@ struct ResizeDrag {
     target: ResizeTarget,
     start_x: Pixels,
     start_value: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Approval {
+    #[default]
+    Reject,
+    Accept,
+}
+
+impl Approval {
+    /// What `event` decides at `now`, or the button it chooses. The guard counts from `since`: when
+    /// the request appeared or, if later, the last key typed. Whoever types is not answering, so
+    /// typing also goes back to Reject; a Tab held down counts as typing. The arrows do nothing.
+    fn press(&mut self, event: &gpui::KeyDownEvent, since: &mut Instant, now: Instant) -> Option<Self> {
+        let idle = now.saturating_duration_since(*since);
+        let decided = self.activation(event, idle);
+        if decided.is_some() {
+            return decided;
+        }
+        let mods = &event.keystroke.modifiers;
+        let chooses = !event.is_held && !mods.control && !mods.platform && !mods.alt;
+        match event.keystroke.key.as_str() {
+            "tab" if chooses && idle >= APPROVAL_GUARD => *self = self.other(),
+            "tab" if chooses => {}
+            "up" | "down" | "left" | "right" => {}
+            _ => {
+                *self = Self::Reject;
+                *since = now;
+            }
+        }
+        None
+    }
+
+    /// What `event` decides, `idle` after the guard started.
+    fn activation(self, event: &gpui::KeyDownEvent, idle: Duration) -> Option<Self> {
+        let key = &event.keystroke;
+        let mods = &key.modifiers;
+        if event.is_held {
+            return None;
+        }
+        match key.key.as_str() {
+            "escape" => Some(Self::Reject),
+            "enter" | "space" if idle < APPROVAL_GUARD => None,
+            "enter" | "space" if !mods.control && !mods.platform && !mods.alt && !mods.shift => Some(self),
+            _ => None,
+        }
+    }
+
+    /// The other button: with two, Tab and Shift+Tab lead to the same one.
+    fn other(self) -> Self {
+        match self {
+            Self::Reject => Self::Accept,
+            Self::Accept => Self::Reject,
+        }
+    }
 }
 
 pub enum ConnectState {
@@ -85,9 +150,25 @@ pub enum ConnectState {
     Connected(Box<Remote>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Generation(u64);
+
+impl Generation {
+    pub(crate) fn advance(&mut self) -> Self {
+        self.0 += 1;
+        *self
+    }
+
+    fn receive<T>(self, origin: Self, value: T) -> Option<T> {
+        (self == origin).then_some(value)
+    }
+}
+
 /// An accepted session with a remote host.
 pub struct Remote {
     pub session: RemoteSession,
+    _events: Task<()>,
+    pub(crate) restoring: bool,
     pub info: HostInfo,
     agent: mpsc::UnboundedSender<AgentCommand>,
     pub running: bool,
@@ -111,6 +192,7 @@ pub struct Remote {
 
 enum AgentCommand {
     Prompt {
+        conversation: Generation,
         text: String,
         /// Attached to the prompt, ready for the API (see `rcd_core::images`).
         images: Vec<Image>,
@@ -121,6 +203,7 @@ enum AgentCommand {
     Reset,
     /// Continue a saved conversation.
     Restore {
+        conversation: Generation,
         meta: SessionMeta,
         messages: Vec<serde_json::Value>,
     },
@@ -130,11 +213,12 @@ enum AgentCommand {
 enum Update {
     Host(HostEvent),
     Net(NetStatus),
-    Agent(AgentEvent),
-    TurnDone(Option<String>),
-    Session(SessionEvent),
-    /// The conversation was saved after a turn, or could not be. Boxed: the largest variant.
-    Saved(Box<Result<SessionMeta, String>>),
+    Agent(Generation, AgentEvent),
+    TurnDone(Generation, Option<String>),
+    Restored(Generation),
+    /// The conversation with this title was saved after a turn, or could not be. Boxed: the
+    /// largest variant.
+    Saved(Generation, String, Box<Result<SessionMeta, String>>),
 }
 
 pub struct Workspace {
@@ -146,8 +230,14 @@ pub struct Workspace {
     pub permission_issues: Vec<rcd_core::permissions::Issue>,
     host: Option<HostHandle>,
     pub incoming: Option<ConnectionRequest>,
-    /// The approval dialog's "let Claude see and use the screen" box; off for every request.
-    pub approve_screen: bool,
+    approval: Approval,
+    approval_request: Generation,
+    /// Where `APPROVAL_GUARD` counts from (see `Approval::press`).
+    approval_since: Instant,
+    modal_focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    /// What had the focus when Enter or Space went down.
+    pressed: Option<FocusHandle>,
     pub hosting: Option<String>,
     /// The current session may see and use this computer's screen.
     pub hosting_screen: bool,
@@ -172,8 +262,15 @@ pub struct Workspace {
     pub tree_filter: Entity<TextField>,
     pub selection: Entity<TextSelection>,
     pub editor_focus: FocusHandle,
+    /// Every session's terminal uses it, so it still tells who had the focus once that is gone.
+    terminal_focus: FocusHandle,
+    /// The tree row the arrow keys are on (see `Tree::focused`).
+    pub(crate) tree_focus: FocusHandle,
     pub find: FindState,
     pub connect: ConnectState,
+    pub(crate) connection: Generation,
+    pub(crate) conversation: Generation,
+    pub(crate) history_request: Generation,
     /// The models to choose from: what the service listed, or a fallback until it does.
     pub models: Vec<ModelInfo>,
     /// Why the service's list could not be had.
@@ -182,7 +279,8 @@ pub struct Workspace {
     pub model: String,
     /// The chosen effort; `effort` is the one in use.
     pub effort_ix: usize,
-    /// What Claude may do on the host (the access menu); kept across sessions.
+    /// What Claude may do on the host (the access menu). A choice lasts while the app is open,
+    /// across connections too; the title bar shows a narrower mode.
     pub access: Access,
     pub id_copied: bool,
     pub _id_copied_reset: Option<Task<()>>,
@@ -205,7 +303,7 @@ pub struct Workspace {
     // Micro-feedback toast & screenshot zoom lightbox
     pub toast: Option<(usize, SharedString, u32)>,
     toast_seq: usize,
-    _toast_reset: Option<Task<()>>,
+    toast_timer: Option<Task<()>>,
     pub lightbox: Option<(Arc<gpui::Image>, SharedString)>,
 
     // Saved conversations (see `sessions`)
@@ -223,6 +321,7 @@ pub struct Workspace {
     pub transfer_seq: u64,
     pub transfer_ticking: bool,
 
+    saves: Saves,
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -243,6 +342,19 @@ impl Workspace {
         let subscriptions = vec![
             find_sub,
             cx.observe(&selection, |_, _, cx| cx.notify()),
+            // Shortcuts need a focus, and the focused row or button may leave the screen.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.modal() {
+                    return;
+                }
+                if this.terminal_focus.is_focused(window) {
+                    // Whoever was typing there may still be: no text field may get the rest.
+                    let neutral = this.selection.focus_handle(cx);
+                    window.focus(&neutral);
+                } else {
+                    this.focus_field(window, cx);
+                }
+            }),
             cx.subscribe_in(&id_field, window, |this, _, ev, window, cx| {
                 if matches!(ev, TextFieldEvent::Submit) {
                     this.start_connect(window, cx);
@@ -280,7 +392,6 @@ impl Workspace {
             .and_then(|e| EFFORTS.iter().position(|x| *x == e))
             .unwrap_or(DEFAULT_EFFORT);
         let menus = crate::menus::MenuState::new(window, cx);
-        let recent_hosts = recent_hosts::load();
 
         let mut this = Self {
             rt,
@@ -291,12 +402,17 @@ impl Workspace {
             permission_issues: Vec::new(),
             host: None,
             incoming: None,
-            approve_screen: false,
+            approval: Approval::default(),
+            approval_request: Generation::default(),
+            approval_since: Instant::now(),
+            modal_focus: cx.focus_handle(),
+            previous_focus: None,
+            pressed: None,
             hosting: None,
             hosting_screen: false,
             host_log: Vec::new(),
             host_error: None,
-            recent_hosts,
+            recent_hosts: Vec::new(),
             claude,
             claude_online: None,
             claude_version: None,
@@ -308,8 +424,13 @@ impl Workspace {
             tree_filter,
             selection,
             editor_focus: cx.focus_handle(),
+            terminal_focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle().tab_stop(true),
             find,
             connect: ConnectState::Idle { error: None },
+            connection: Generation::default(),
+            conversation: Generation::default(),
+            history_request: Generation::default(),
             models: with_model(models::fallback(), &config.model),
             models_error: None,
             model: config.model,
@@ -330,9 +451,9 @@ impl Workspace {
             prompt_draft: String::new(),
             toast: None,
             toast_seq: 0,
-            _toast_reset: None,
+            toast_timer: None,
             lightbox: None,
-            saved_sessions: history::list(),
+            saved_sessions: Vec::new(),
             show_all_sessions: false,
             history_view: None,
             resume_after_connect: None,
@@ -340,9 +461,19 @@ impl Workspace {
             attaching: 0,
             transfer_seq: 0,
             transfer_ticking: false,
+            saves: Saves::default(),
             _update_checks: None,
             _subscriptions: subscriptions,
         };
+        // Every way out of the app passes here, some after the window and this entity are gone.
+        let saves = this.saves.clone();
+        App::on_app_quit(cx, move |_| {
+            saves.wait(SAVE_WAIT);
+            async {}
+        })
+        .detach();
+        this.list_saved_sessions(cx);
+        this.list_recent_hosts(cx);
         this.start_host(window, cx);
         this.check_permissions(None, cx);
         this.check_claude_status(cx);
@@ -354,10 +485,20 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------
     // Tokio -> window
 
-    fn pump(&self, mut rx: mpsc::UnboundedReceiver<Update>, window: &mut Window, cx: &mut Context<Self>) {
+    fn pump(&self, mut rx: mpsc::UnboundedReceiver<Update>, origin: Option<Generation>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
-            while let Some(update) = rx.recv().await {
-                if this.update_in(cx, |this, window, cx| this.apply(update, window, cx)).is_err() {
+            let mut pending = None;
+            loop {
+                let update = match pending.take() {
+                    Some(update) => update,
+                    None => match rx.recv().await {
+                        Some(update) => update,
+                        None => break,
+                    },
+                };
+                let update = delta_batch(update, &mut pending, || rx.try_recv().ok());
+                let result = this.update_in(cx, |this, window, cx| this.apply(update, origin, window, cx));
+                if result.is_err() {
                     break;
                 }
             }
@@ -365,13 +506,25 @@ impl Workspace {
         .detach();
     }
 
-    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal_only = matches!(update, Update::Session(SessionEvent::PtyOutput(_) | SessionEvent::PtyExit(_)));
+    fn apply(&mut self, update: Update, origin: Option<Generation>, window: &mut Window, cx: &mut Context<Self>) {
+        let connection = self.connection;
+        let conversation = self.conversation;
+        let current = |id| origin == Some(connection) && id == conversation;
         match update {
-            Update::Host(ev) => self.on_host_event(ev, window),
+            Update::Host(ev) => self.on_host_event(ev, window, cx),
             Update::Net(status) => self.net = status,
-            Update::Agent(ev) => self.on_agent_event(ev, cx),
-            Update::TurnDone(error) => {
+            Update::Agent(id, ev) if current(id) => self.on_agent_event(ev, window, cx),
+            Update::Restored(id) if current(id) => {
+                if let Some(remote) = self.remote_mut() {
+                    remote.restoring = false;
+                    remote.running = false;
+                }
+            }
+            Update::TurnDone(id, error) if current(id) => {
+                if error.is_some() {
+                    // A command cut short never reports its end, but may have changed files.
+                    self.invalidate_files(cx);
+                }
                 if let ConnectState::Connected(remote) = &mut self.connect {
                     remote.running = false;
                     // Close any thinking block that was interrupted mid-stream.
@@ -401,14 +554,11 @@ impl Workspace {
                         remote.turn_requests = 0;
                     }
                 }
-                self.composer.update(cx, |f, _| f.focus(window));
             }
-            Update::Session(ev) => self.on_session_event(ev, cx),
-            Update::Saved(result) => self.on_saved(*result, cx),
+            Update::Saved(id, title, result) => self.on_saved(&title, *result, current(id), cx),
+            _ => return,
         }
-        if !terminal_only {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -548,17 +698,22 @@ impl Workspace {
     pub fn check_permissions(&mut self, action: Option<rcd_core::permissions::Action>, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let issues = rt
+            let result = rt
                 .spawn_blocking(move || {
-                    if let Some(action) = action {
-                        let _ = rcd_core::permissions::run(action);
-                    }
-                    rcd_core::permissions::request_at_startup()
+                    let error = action.and_then(|action| rcd_core::permissions::run(action).err());
+                    (rcd_core::permissions::request_at_startup(), error)
                 })
-                .await
-                .unwrap_or_default();
+                .await;
             let _ = this.update(cx, |this, cx| {
-                this.permission_issues = issues;
+                match result {
+                    Ok((issues, error)) => {
+                        this.permission_issues = issues;
+                        if let Some(error) = error {
+                            this.show_toast(error.to_string(), theme::RED, cx);
+                        }
+                    }
+                    Err(e) => this.show_toast(format!("Falha ao verificar permissões. {e}"), theme::RED, cx),
+                }
                 cx.notify();
             });
         })
@@ -617,7 +772,13 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn saving(&self) -> bool {
+        self.saves.pending()
+    }
+
     pub fn restart_for_update(&mut self, cx: &mut Context<Self>) {
+        // Before the new process starts, which reads the saved conversations.
+        self.saves.wait(SAVE_WAIT);
         match rcd_core::update::restart() {
             Ok(()) => cx.quit(),
             Err(e) => {
@@ -663,22 +824,26 @@ impl Workspace {
                 }
             }
         });
-        self.pump(rx, window, cx);
+        self.pump(rx, None, window, cx);
         self.host = Some(handle);
         self.node = Some(node);
     }
 
-    fn on_host_event(&mut self, ev: HostEvent, window: &mut Window) {
+    fn on_host_event(&mut self, ev: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             HostEvent::Incoming(req) => {
                 if let Some(old) = self.incoming.replace(req) {
                     old.reject();
                 }
-                self.approve_screen = false;
+                self.approval_request.advance();
+                self.approval_since = Instant::now();
+                self.approval = Approval::default();
+                self.focus_modal(window, cx);
                 window.activate_window();
             }
             HostEvent::RequestWithdrawn { reason } => {
                 self.incoming = None;
+                self.restore_focus(window);
                 self.log_host(reason);
             }
             HostEvent::SessionStarted {
@@ -730,18 +895,24 @@ impl Workspace {
 
     pub fn show_toast(&mut self, message: impl Into<SharedString>, accent: u32, cx: &mut Context<Self>) {
         self.toast_seq += 1;
-        let seq = self.toast_seq;
-        self.toast = Some((seq, message.into(), accent));
-        self._toast_reset = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            cx.background_executor().timer(Duration::from_millis(2100)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
+        self.toast = Some((self.toast_seq, message.into(), accent));
+        self.toast_timer = None;
+        cx.notify();
+    }
+
+    /// A dialog hides the toast, so its time only runs while it is on screen.
+    fn time_toast(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.toast_timer = None;
+        } else if self.toast.is_some() && self.toast_timer.is_none() {
+            self.toast_timer = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(TOAST_TIME).await;
+                let _ = this.update(cx, |this, cx| {
                     this.toast = None;
                     cx.notify();
-                }
-            });
-        }));
-        cx.notify();
+                });
+            }));
+        }
     }
 
     pub fn copy_with_toast(&mut self, text: String, label: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -754,16 +925,89 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+    fn modal(&self) -> bool {
+        self.incoming.is_some() || self.lightbox.is_some()
+    }
+
+    fn focus_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize = None;
+        self.close_menu(window, cx);
+        if !self.modal_focus.is_focused(window) {
+            self.previous_focus = window.focused(cx);
+            window.focus(&self.modal_focus);
+        }
+    }
+
+    fn restore_focus(&mut self, window: &mut Window) {
+        if !self.modal() && self.modal_focus.is_focused(window) {
+            if let Some(previous) = self.previous_focus.take() {
+                window.focus(&previous);
+            } else {
+                window.blur();
+            }
+        }
+    }
+
+    fn modal_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if !self.modal_focus.is_focused(window) {
+            return;
+        }
+        let decided = self.approval.press(event, &mut self.approval_since, Instant::now());
+        if self.incoming.is_none() {
+            if !event.is_held && matches!(event.keystroke.key.as_str(), "escape" | "enter" | "space") {
+                self.close_lightbox(window, cx);
+            }
+            return;
+        }
+        if let Some(target) = decided {
+            self.decide_incoming(target == Approval::Accept, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Tab and Shift+Tab, when nothing with the focus used them (the terminal does).
+    fn move_focus(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        if event.keystroke.key != "tab" || mods.control || mods.alt || mods.platform {
+            return;
+        }
+        self.close_menu(window, cx);
+        if mods.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        cx.stop_propagation();
+    }
+
+    /// GPUI clicks the focused button when Enter or Space goes up. If the key went down
+    /// elsewhere, as in a menu or dialog that closed and gave the focus back, it is not a click.
+    fn key_pressed(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            self.pressed = window.focused(cx);
+        }
+    }
+
+    fn key_released(&mut self, event: &gpui::KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(event.keystroke.key.as_str(), "enter" | "space") && self.pressed.take() != window.focused(cx) {
+            window.prevent_default();
+        }
+    }
+
+    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lightbox.take().is_some() {
+            self.restore_focus(window);
             cx.notify();
         }
     }
 
-    pub fn decide_incoming(&mut self, accept: bool, cx: &mut Context<Self>) {
+    fn decide_incoming(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(req) = self.incoming.take() {
+            self.restore_focus(window);
             if accept {
-                req.accept(self.approve_screen)
+                // The screen too. What Claude may do is chosen by whoever controls it.
+                req.accept(true)
             } else {
                 self.log_host(format!("pedido de {} recusado", req.client_name));
                 req.reject()
@@ -795,6 +1039,22 @@ impl Workspace {
         self.start_connect(window, cx);
     }
 
+    fn list_recent_hosts(&self, cx: &mut Context<Self>) {
+        let connection = self.connection;
+        let hosts = self.rt.spawn_blocking(recent_hosts::load);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(hosts) = hosts.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.connection == connection {
+                        this.recent_hosts = hosts;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn remove_recent_host(&mut self, id: &str, cx: &mut Context<Self>) {
         recent_hosts::remove(id);
         self.recent_hosts.retain(|h| h.id != id);
@@ -802,7 +1062,7 @@ impl Workspace {
     }
 
     pub fn start_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.connect, ConnectState::Connecting { .. } | ConnectState::Connected(_)) {
+        if self.modal() || matches!(self.connect, ConnectState::Connecting { .. } | ConnectState::Connected(_)) {
             return;
         }
         // Set again by `resume_saved_session` right after this, for its own connection only.
@@ -833,6 +1093,8 @@ impl Workspace {
             return;
         };
         let (status_tx, mut status_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+        let connection = self.connection.advance();
+        self.history_request.advance();
         let target = id.clone();
         let connecting = self.rt.spawn(async move {
             controller::connect(&node, &target, |s| {
@@ -843,10 +1105,10 @@ impl Workspace {
                     ),
                     ConnectStatus::Found { lan: true } => ("Encontrado na rede local. Conectando…".into(), None),
                     ConnectStatus::Found { lan: false } => ("Encontrado pela internet. Abrindo caminho direto…".into(), None),
-                    ConnectStatus::Connecting(addr) => (
-                        format!("Caminho aberto ({}). Conectando com segurança…", PathKind::of(addr, false).label()),
-                        None,
-                    ),
+                    ConnectStatus::Connecting(addr) => {
+                        let path = PathKind::of(addr, false).label();
+                        (format!("Tentando conexão segura via {path}…"), None)
+                    }
                     ConnectStatus::WaitingForApproval { code } => ("Aguardando a outra pessoa aceitar o pedido…".into(), Some(code)),
                 };
                 let _ = status_tx.send(msg);
@@ -861,6 +1123,9 @@ impl Workspace {
                 async move {
                     while let Some((status, code)) = status_rx.recv().await {
                         let _ = this.update(&mut cx, |this, cx| {
+                            if this.connection != connection {
+                                return;
+                            }
                             if let ConnectState::Connecting {
                                 status: s,
                                 verification_code,
@@ -877,6 +1142,9 @@ impl Workspace {
             };
             let (result, _) = join(connecting, status_pump).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.connection != connection {
+                    return;
+                }
                 match result {
                     Ok(Ok((session, info, events))) => this.connected(session, info, events, window, cx),
                     Ok(Err(e)) => {
@@ -905,6 +1173,7 @@ impl Workspace {
     pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
         if let ConnectState::Connecting { attempt, .. } = &self.connect {
             attempt.abort();
+            self.connection.advance();
         }
         self.resume_after_connect = None;
         self.connect = ConnectState::Idle { error: None };
@@ -915,16 +1184,37 @@ impl Workspace {
         &mut self,
         session: RemoteSession,
         info: HostInfo,
-        mut events: mpsc::UnboundedReceiver<SessionEvent>,
+        mut events: mpsc::Receiver<SessionEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let session_tx = tx.clone();
-        self.rt.spawn(async move {
-            while let Some(ev) = events.recv().await {
-                if session_tx.send(Update::Session(ev)).is_err() {
+        let connection = self.connection;
+        self.conversation.advance();
+        let event_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let mut pending = None;
+            loop {
+                let event = match pending.take() {
+                    Some(event) => event,
+                    None => match events.recv().await {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
+                let event = terminal_batch(event, &mut pending, || events.try_recv().ok());
+                let output = matches!(event, SessionEvent::PtyOutput(_));
+                let applied = this.update(cx, |this, cx| {
+                    let Some(event) = this.connection.receive(connection, event) else {
+                        return false;
+                    };
+                    this.on_session_event(event, cx);
+                    true
+                });
+                if !matches!(applied, Ok(true)) {
                     break;
+                }
+                if output && matches!(pending, None | Some(SessionEvent::PtyOutput(_))) {
+                    cx.background_executor().timer(Duration::from_millis(1)).await;
                 }
             }
         });
@@ -933,12 +1223,15 @@ impl Workspace {
         let mut config = self.claude_config();
         config.model.clone_from(&self.model);
         config.effort = Some(EFFORTS[self.effort()].into());
+        let agent = Agent::new(config, &info);
         self.rt
-            .spawn(agent_loop(Agent::new(config, &info), info.clone(), session.clone(), agent_rx, tx));
-        self.pump(rx, window, cx);
+            .spawn(agent_loop(agent, info.clone(), session.clone(), self.saves.clone(), agent_rx, tx));
+        self.pump(rx, Some(connection), window, cx);
 
         let remote = Box::new(Remote {
             session,
+            _events: event_task,
+            restoring: false,
             tree: Tree::new(info.root.clone(), info.os == "Windows"),
             info,
             agent: agent_tx,
@@ -956,60 +1249,76 @@ impl Workspace {
         });
         let root = remote.info.root.clone();
         self.connect = ConnectState::Connected(remote);
+        self.history_request.advance();
         self.history_view = None;
         if let Some((host_id, session)) = self.resume_after_connect.take() {
             self.restore_session(&host_id, &session, cx);
         }
-        self.recent_hosts = recent_hosts::load();
         self.tree_filter.update(cx, |f, cx| f.set_text("", cx));
         self.find.open = false;
-        self.find.matches.clear();
+        self.find.clear();
         self.load_dir(root, cx);
         self.check_claude_status(cx);
-        self.composer.update(cx, |f, _| f.focus(window));
+        if self.modal() {
+            self.previous_focus = Some(self.composer.focus_handle(cx));
+        } else {
+            self.composer.update(cx, |f, _| f.focus(window));
+        }
     }
 
-    /// Continues saved conversation `id` in the session just opened, if it is with `host_id`
-    /// (see `resume_saved_session`): the thread shows it again and the agent picks it up.
-    fn restore_session(&mut self, host_id: &str, id: &str, cx: &mut Context<Self>) {
-        let loaded = history::load(id);
+    pub(crate) fn restore_agent(&mut self, meta: SessionMeta, messages: Vec<serde_json::Value>, thread: Thread, cx: &mut Context<Self>) {
+        let conversation = self.conversation;
         let Some(remote) = self.remote_mut() else { return };
-        if remote.info.id != host_id {
+        let text = format!("Conversa retomada: {}", meta.title);
+        let usage = meta.usage;
+        let id = meta.id.clone();
+        let command = AgentCommand::Restore {
+            conversation,
+            meta,
+            messages,
+        };
+        if remote.agent.send(command).is_err() {
+            remote.running = false;
+            remote.restoring = false;
+            self.show_toast("Não foi possível retomar a conversa.", theme::RED, cx);
             return;
         }
-        match loaded {
-            Ok((meta, messages)) => {
-                remote.thread = Thread::from_transcript(history::transcript(&messages));
-                remote.conversation_usage = meta.usage;
-                remote.session_id = Some(meta.id.clone());
-                let text = format!("Conversa retomada: {}", meta.title);
-                let _ = remote.agent.send(AgentCommand::Restore { meta, messages });
-                remote.thread.push(ThreadItem::Notice { text, error: false });
-                remote.thread.scroll_to_end();
-                self.show_toast("Conversa retomada", theme::GREEN, cx);
-            }
-            Err(e) => self.show_toast(format!("Não foi possível retomar a conversa: {e:#}"), theme::RED, cx),
-        }
+        remote.thread = thread;
+        remote.conversation_usage = usage;
+        remote.session_id = Some(id);
+        remote.thread.push(ThreadItem::Notice { text, error: false });
+        remote.thread.scroll_to_end();
+        self.show_toast("Conversa retomada", theme::GREEN, cx);
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.connection.advance();
+        self.conversation.advance();
+        self.attaching = 0;
+        self.attachments.clear();
         if let ConnectState::Connected(remote) = &self.connect {
             let _ = remote.agent.send(AgentCommand::Cancel);
+            remote.session.close();
         }
         self.find.open = false;
-        self.find.matches.clear();
+        self.find.clear();
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.connect = ConnectState::Idle { error: None };
+        self.list_recent_hosts(cx);
         cx.notify();
     }
 
     pub fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conversation.advance();
+        self.attaching = 0;
+        self.attachments.clear();
         let Some(remote) = self.remote_mut() else { return };
         if remote.running {
             let _ = remote.agent.send(AgentCommand::Cancel);
             remote.running = false;
         }
         let _ = remote.agent.send(AgentCommand::Reset);
+        remote.restoring = false;
         remote.thread.clear();
         remote.conversation_usage = Usage::default();
         remote.session_id = None;
@@ -1032,18 +1341,22 @@ impl Workspace {
         }
     }
 
-    pub fn call_remote(&self, op: Op, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Outcome, &mut Context<Self>) + 'static) {
+    pub fn call_remote(&self, op: Op, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Reply, &mut Context<Self>) + 'static) {
         let Some(remote) = self.remote() else { return };
         let session = remote.session.clone();
-        let call = self.rt.spawn(async move { session.call(op).await });
+        let connection = self.connection;
+        let call = self.rt.spawn(async move { session.call_with_version(op).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = match call.await {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => Outcome::err(format!("{e:#}")),
-                Err(e) => Outcome::err(e.to_string()),
+            let reply = match call.await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(e)) => Outcome::err(format!("{e:#}")).into(),
+                Err(e) => Outcome::err(e.to_string()).into(),
             };
             let _ = this.update(cx, |this, cx| {
-                done(this, outcome, cx);
+                let Some(reply) = this.connection.receive(connection, reply) else {
+                    return;
+                };
+                done(this, reply, cx);
                 cx.notify();
             });
         })
@@ -1077,6 +1390,9 @@ impl Workspace {
     }
 
     pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() {
+            return;
+        }
         let text = self.composer.read(cx).text().trim().to_string();
         let (model, effort) = (self.model.clone(), EFFORTS[self.effort()].to_string());
         // Not while an attachment is still being prepared: it would go with the next prompt.
@@ -1086,6 +1402,7 @@ impl Workspace {
         if (text.is_empty() && !has_images) || attaching || remote.running || remote.closed.is_some() {
             return;
         }
+        let conversation = self.conversation;
         let attachments = std::mem::take(&mut self.attachments);
         let Some(remote) = self.remote_mut() else { return };
         remote.thread.push(ThreadItem::User {
@@ -1097,6 +1414,7 @@ impl Workspace {
         remote.turn_usage = Usage::default();
         remote.turn_requests = 0;
         let _ = remote.agent.send(AgentCommand::Prompt {
+            conversation,
             text: text.clone(),
             images: attachments.into_iter().map(|a| a.image).collect(),
             model,
@@ -1121,7 +1439,18 @@ impl Workspace {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(remote) = self.remote() {
+        if self.remote().is_some_and(|r| r.restoring) {
+            self.conversation.advance();
+            self.attaching = 0;
+            if let Some(remote) = self.remote_mut() {
+                remote.restoring = false;
+                remote.running = false;
+                let _ = remote.agent.send(AgentCommand::Reset);
+                remote.thread.clear();
+                remote.session_id = None;
+                remote.conversation_usage = Usage::default();
+            }
+        } else if let Some(remote) = self.remote() {
             if remote.running {
                 let _ = remote.agent.send(AgentCommand::Cancel);
             }
@@ -1129,7 +1458,13 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_agent_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
+    /// Whether the person is typing in the terminal, or will be once the dialog closes.
+    fn terminal_in_use(&self, window: &Window) -> bool {
+        let covered = self.modal() && self.previous_focus.as_ref() == Some(&self.terminal_focus);
+        covered || self.terminal_focus.is_focused(window)
+    }
+
+    fn on_agent_event(&mut self, ev: AgentEvent, window: &Window, cx: &mut Context<Self>) {
         let mut open: Option<String> = None;
         let mut refresh_tree = false;
         let Some(remote) = self.remote_mut() else { return };
@@ -1223,7 +1558,22 @@ impl Workspace {
                 // Decoded once here, not on every frame.
                 let picture = image.as_ref().and_then(crate::sessions::preview);
                 let found = remote.thread.rposition(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id));
+                let mut missing = None;
                 if let Some(ix) = found {
+                    if let Some(ThreadItem::Tool { name, input, .. }) = remote.thread.item(ix) {
+                        if remote.info.os == "macOS" && name.starts_with("screen") {
+                            missing = missing_mac_permission(&output);
+                        }
+                        if ok && name == "read" {
+                            if let Some(path) = input["path"].as_str() {
+                                let path = remote.tree.absolute(path);
+                                if remote.tabs.iter().any(|tab| tab.path == path && tab.differs_from_read(&output)) {
+                                    open = Some(path);
+                                    refresh_tree = true;
+                                }
+                            }
+                        }
+                    }
                     remote.thread.update(ix, |item| {
                         if let ThreadItem::Tool {
                             name,
@@ -1247,12 +1597,29 @@ impl Workspace {
                         }
                     });
                 }
+                if let Some(permission) = missing {
+                    let text = format!(
+                        "Falta a permissão de {permission} no Mac remoto. O macOS a exige para ver e controlar a tela; arquivos e \
+                         comandos funcionam sem ela. Para liberar, alguém nesse Mac precisa clicar em Permitir na tela inicial \
+                         do RemoteAgentDesk, ativar o app nos Ajustes e, se o macOS pedir, reabrir o app."
+                    );
+                    // Once is enough: Claude may try again several times.
+                    let shown = |item: &ThreadItem| matches!(item, ThreadItem::Notice { text: t, .. } if *t == text);
+                    if remote.thread.rposition(shown).is_none() {
+                        remote.thread.push(ThreadItem::Notice { text, error: true });
+                    }
+                }
             }
         }
         if let Some(path) = open {
-            self.open_file(&path, cx);
-        }
-        if refresh_tree {
+            if refresh_tree {
+                let parent = remote.tree.refresh_parent(&path);
+                self.load_dir(parent, cx);
+            }
+            let background = self.terminal_in_use(window);
+            self.show_file(&path, refresh_tree, background, cx);
+        } else if refresh_tree {
+            self.invalidate_files(cx);
             self.refresh_tree(cx);
         }
     }
@@ -1260,10 +1627,16 @@ impl Workspace {
     fn on_session_event(&mut self, ev: SessionEvent, cx: &mut Context<Self>) {
         let Some(remote) = self.remote_mut() else { return };
         match ev {
+            SessionEvent::ScreenRevoked => {
+                remote.info.screen = false;
+                cx.notify();
+            }
             SessionEvent::PtyOutput(data) => {
                 if let Some(t) = &remote.terminal {
                     t.update(cx, |t, cx| t.feed(&data, cx));
                 }
+                // Return every credit after feed, or discard the batch if the tab was closed.
+                drop(data);
             }
             SessionEvent::PtyExit(code) => {
                 if let Some(t) = &remote.terminal {
@@ -1271,7 +1644,11 @@ impl Workspace {
                 }
             }
             SessionEvent::Closed(reason) => {
+                let _ = remote.agent.send(AgentCommand::Cancel);
+                remote.info.screen = false;
                 remote.running = false;
+                remote.restoring = false;
+                cx.notify();
                 remote.thread.push(ThreadItem::Notice {
                     text: format!("Sessão encerrada: {reason}"),
                     error: true,
@@ -1286,6 +1663,7 @@ impl Workspace {
             self.panels.editor = true;
             self.panels.editor_shown += 1;
         }
+        let focus = self.terminal_focus.clone();
         let Some(remote) = self.remote_mut() else { return };
         if remote.closed.is_some() {
             return;
@@ -1294,7 +1672,7 @@ impl Workspace {
             Some(t) => t.clone(),
             None => {
                 let session = remote.session.clone();
-                let t = cx.new(|cx| TerminalView::new(session, cx));
+                let t = cx.new(|_| TerminalView::new(session, focus));
                 remote.terminal = Some(t.clone());
                 t
             }
@@ -1318,11 +1696,10 @@ impl Workspace {
     fn on_resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = &self.resize else { return };
         let dx = f32::from(ev.position.x - drag.start_x);
-        let viewport_w = f32::from(window.viewport_size().width).max(400.);
+        let viewport_w = f32::from(window.viewport_size().width);
         match drag.target {
             ResizeTarget::ThreadEditor => {
-                let tree_w = if self.panels.files { self.tree_width } else { 0. };
-                let avail = (viewport_w - tree_w).max(320.);
+                let (_, avail) = pane_widths(viewport_w, self.tree_width, true, self.panels.files);
                 self.thread_ratio = (drag.start_value + dx / avail).clamp(0.25, 0.78);
             }
             ResizeTarget::EditorTree => {
@@ -1330,6 +1707,31 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+}
+
+const DIVIDER: f32 = 5.;
+const MIN_THREAD: f32 = 280.;
+const MIN_EDITOR: f32 = 300.;
+
+fn pane_widths(viewport: f32, tree: f32, editor: bool, files: bool) -> (f32, f32) {
+    let usable = viewport - DIVIDER * (editor as u8 + files as u8) as f32;
+    let min_main = MIN_THREAD + if editor { MIN_EDITOR } else { 0. };
+    let max_tree = (usable - min_main).max(0.);
+    let tree = if files { tree.min(max_tree) } else { 0. };
+    (tree, (usable - tree).max(min_main))
+}
+
+/// The macOS permission that `output`, from a screen tool, says the host lacks. It is recognized by
+/// the words hosts use (`screen::macos`, `screen::input`, `screen::capture`), older ones included,
+/// so showing it needs nothing new in the protocol.
+fn missing_mac_permission(output: &str) -> Option<&'static str> {
+    if output.contains("Accessibility permission (System Settings") {
+        Some("Acessibilidade")
+    } else if output.contains("Screen Recording permission (System Settings") {
+        Some("Gravação de Tela")
+    } else {
+        None
     }
 }
 
@@ -1368,12 +1770,88 @@ async fn join<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A:
     (ra.unwrap(), rb.unwrap())
 }
 
+/// Each pump belongs to one connection. Keep conversation and event boundaries within it.
+fn delta_batch(mut update: Update, pending: &mut Option<Update>, mut next: impl FnMut() -> Option<Update>) -> Update {
+    let (id, buf, thinking) = match &mut update {
+        Update::Agent(id, AgentEvent::TextDelta(buf)) => (*id, buf, false),
+        Update::Agent(id, AgentEvent::ThinkingDelta(buf)) => (*id, buf, true),
+        _ => return update,
+    };
+    for _ in 1..64 {
+        let Some(other) = next() else { break };
+        match &other {
+            Update::Agent(origin, AgentEvent::TextDelta(delta)) if !thinking && *origin == id => buf.push_str(delta),
+            Update::Agent(origin, AgentEvent::ThinkingDelta(delta)) if thinking && *origin == id => buf.push_str(delta),
+            _ => {
+                *pending = Some(other);
+                break;
+            }
+        }
+    }
+    update
+}
+
+const TERMINAL_BATCH_BYTES: usize = 64 * 1024;
+
+fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next: impl FnMut() -> Option<SessionEvent>) -> SessionEvent {
+    let SessionEvent::PtyOutput(mut data) = ev else { return ev };
+    for _ in 1..64 {
+        if data.len() >= TERMINAL_BATCH_BYTES {
+            break;
+        }
+        match next() {
+            Some(SessionEvent::PtyOutput(bytes)) if data.len() + bytes.len() <= TERMINAL_BATCH_BYTES => data.append(bytes),
+            other => {
+                *pending = other;
+                break;
+            }
+        }
+    }
+    SessionEvent::PtyOutput(data)
+}
+
+/// Counts the conversations being saved, so that quitting can wait for them.
+#[derive(Clone, Default)]
+struct Saves {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+/// One save under way; it ends when this drops.
+struct Saving(Saves);
+
+impl Saves {
+    fn begin(&self) -> Saving {
+        *self.state.0.lock().unwrap() += 1;
+        Saving(self.clone())
+    }
+
+    fn pending(&self) -> bool {
+        *self.state.0.lock().unwrap() > 0
+    }
+
+    /// Blocks until every save ends, for `limit` at most. Whether they all did.
+    fn wait(&self, limit: Duration) -> bool {
+        let (count, ended) = &*self.state;
+        let (count, _) = ended.wait_timeout_while(count.lock().unwrap(), limit, |n| *n > 0).unwrap();
+        *count == 0
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let (count, ended) = &*self.0.state;
+        *count.lock().unwrap() -= 1;
+        ended.notify_all();
+    }
+}
+
 /// Runs the agent for one remote session, and saves the conversation after every turn (see
 /// `history`), whatever way the turn ended.
 async fn agent_loop(
     mut agent: Agent,
     info: HostInfo,
     session: RemoteSession,
+    saves: Saves,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
@@ -1386,14 +1864,20 @@ async fn agent_loop(
                 record = None;
                 continue;
             }
-            AgentCommand::Restore { meta, messages } => {
+            AgentCommand::Restore {
+                conversation,
+                meta,
+                messages,
+            } => {
                 agent.restore(messages);
                 agent.set_cli_session(meta.cli_session.clone());
                 record = Some(meta);
+                let _ = updates.send(Update::Restored(conversation));
                 continue;
             }
             AgentCommand::Cancel => continue,
             AgentCommand::Prompt {
+                conversation,
                 text,
                 images,
                 model,
@@ -1411,7 +1895,7 @@ async fn agent_loop(
                             if let AgentEvent::Usage(u) = &ev {
                                 usage.add(u);
                             }
-                            let _ = updates.send(Update::Agent(ev));
+                            let _ = updates.send(Update::Agent(conversation, ev));
                         }
                         usage
                     })
@@ -1434,21 +1918,24 @@ async fn agent_loop(
                 };
                 drop(tx);
                 let usage = forward.await.unwrap_or_default();
+                // Before the turn looks finished: whoever quits right then waits for this save.
+                let saving = saves.begin();
+                // Let the UI finish the turn now. Keep saves ordered before the next command.
+                let closed = updates.send(Update::TurnDone(conversation, error)).is_err();
                 if let Some(meta) = record.as_mut() {
                     meta.turns += 1;
                     meta.usage.add(&usage);
                     meta.updated_at = history::now();
-                    if let Some(id) = agent.cli_session() {
-                        meta.cli_session = Some(id.to_string());
-                    }
-                    let saved = save_conversation(meta.clone(), agent.messages().to_vec()).await;
-                    let _ = updates.send(Update::Saved(Box::new(saved)));
+                    meta.cli_session = agent.cli_session().map(str::to_owned);
+                    let saved = save_conversation(meta.clone(), agent.shared_messages()).await;
+                    drop(saving);
+                    let _ = updates.send(Update::Saved(conversation, meta.title.clone(), Box::new(saved)));
                 }
                 if reset_after {
                     agent.clear_history();
                     record = None;
                 }
-                if updates.send(Update::TurnDone(error)).is_err() {
+                if closed {
                     break;
                 }
             }
@@ -1457,7 +1944,7 @@ async fn agent_loop(
 }
 
 /// Off the async threads: a conversation with images is megabytes of JSON.
-async fn save_conversation(meta: SessionMeta, messages: Vec<serde_json::Value>) -> Result<SessionMeta, String> {
+async fn save_conversation(meta: SessionMeta, messages: Arc<Vec<serde_json::Value>>) -> Result<SessionMeta, String> {
     if messages.is_empty() {
         return Err("a conversa ainda não tem mensagens".into());
     }
@@ -1518,6 +2005,11 @@ pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, pr
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal = self.modal();
+        if modal {
+            self.focus_modal(window, cx);
+        }
+        self.time_toast(!modal, cx);
         let title_bar = self.render_title_bar(window, cx);
         let body = if self.remote().is_some() {
             self.render_session(window, cx).into_any_element()
@@ -1532,23 +2024,26 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .size_full()
-            .key_context("Workspace")
-            .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
-            .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
-            .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
-            .on_action(cx.listener(|this, _: &EditorFind, window, cx| this.open_find(window, cx)))
-            .on_action(cx.listener(|this, _: &EditorCloseFind, window, cx| {
-                if this.lightbox.is_some() {
-                    this.close_lightbox(cx);
-                } else if this.incoming.is_some() {
-                    this.decide_incoming(false, cx);
-                } else if this.find.open {
-                    this.close_find(window, cx);
-                } else if this.menu.is_some() {
-                    this.close_menu(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &EditorCloseTab, _, cx| this.close_active_tab(cx)))
+            .capture_key_down(cx.listener(Self::key_pressed))
+            .capture_key_up(cx.listener(Self::key_released))
+            .when(!modal, |d| {
+                d.key_context("Workspace")
+                    .on_key_down(cx.listener(Self::move_focus))
+                    .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
+                    .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
+                    .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
+                    .on_action(cx.listener(|this, _: &EditorFind, window, cx| this.open_find(window, cx)))
+                    .on_action(cx.listener(|this, _: &EditorCloseFind, window, cx| {
+                        if this.menu.is_some() {
+                            this.close_menu(window, cx);
+                        } else if this.find.open && this.file_visible() {
+                            this.close_find(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &EditorCloseTab, _, cx| this.close_active_tab(cx)))
+            })
             .when(resizing, |d| {
                 d.cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_move(cx.listener(Self::on_resize_move))
@@ -1579,7 +2074,7 @@ impl Render for Workspace {
                 d.child(self.render_lightbox(img.clone(), cap.clone(), window, cx))
             })
             .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
-            .when_some(self.toast.as_ref(), |d, (id, msg, accent)| {
+            .when_some(self.toast.as_ref().filter(|_| !modal), |d, (id, msg, accent)| {
                 d.child(
                     div()
                         .absolute()
@@ -1596,7 +2091,7 @@ impl Workspace {
         let active = self.resize.as_ref().is_some_and(|r| r.target == target);
         div()
             .id(id)
-            .w(px(5.))
+            .w(px(DIVIDER))
             .h_full()
             .flex()
             .flex_none()
@@ -1605,10 +2100,13 @@ impl Workspace {
             .group("split")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     let start_value = match target {
                         ResizeTarget::ThreadEditor => this.thread_ratio,
-                        ResizeTarget::EditorTree => this.tree_width,
+                        ResizeTarget::EditorTree => {
+                            let width = f32::from(window.viewport_size().width);
+                            pane_widths(width, this.tree_width, this.panels.editor, true).0
+                        }
                     };
                     this.resize = Some(ResizeDrag {
                         target,
@@ -1632,13 +2130,8 @@ impl Workspace {
     fn render_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (show_editor, show_files) = (self.panels.editor, self.panels.files);
         let viewport_w = f32::from(window.viewport_size().width).max(600.);
-        let tree_w = if show_files { self.tree_width } else { 0. };
-        let main_w = (viewport_w - tree_w).max(320.);
-        let thread_w = if show_editor {
-            Some(px((main_w * self.thread_ratio).clamp(280., (main_w - 260.).max(280.))))
-        } else {
-            None
-        };
+        let (tree_w, main_w) = pane_widths(viewport_w, self.tree_width, show_editor, show_files);
+        let thread_w = show_editor.then(|| px((main_w * self.thread_ratio).clamp(MIN_THREAD, main_w - MIN_EDITOR)));
 
         let thread_pane = div()
             .flex()
@@ -1650,7 +2143,7 @@ impl Workspace {
             })
             .child(self.render_thread_pane(window, cx));
 
-        let tree_width = px(self.tree_width);
+        let tree_width = px(tree_w);
         div()
             .flex()
             .flex_1()
@@ -1682,6 +2175,9 @@ impl Workspace {
         let img_h = (window.viewport_size().height - px(140.)).clamp(px(200.), px(720.));
         div()
             .id("screenshot-lightbox")
+            .when(self.incoming.is_none(), |d| {
+                d.track_focus(&self.modal_focus).on_key_down(cx.listener(Self::modal_key))
+            })
             .absolute()
             .inset_0()
             .flex()
@@ -1691,7 +2187,7 @@ impl Workspace {
             .p(px(24.))
             .bg(gpui::hsla(0., 0., 0., 0.78))
             .occlude()
-            .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)))
             .child(enter(
                 div()
                     .id("lightbox-card")
@@ -1703,7 +2199,7 @@ impl Workspace {
                     .rounded(px(10.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
-                    .border_color(color(theme::BORDER_STRONG))
+                    .border_color(color(theme::BORDER_SUBTLE))
                     .shadow_lg()
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -1740,7 +2236,7 @@ impl Workspace {
                             .child(
                                 icon_button("close-lightbox", Icon::Close, false)
                                     .tooltip(tooltip("Fechar visualização (Esc)"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_lightbox(window, cx))),
                             ),
                     )
                     .child(
@@ -1754,110 +2250,13 @@ impl Workspace {
             ))
     }
 
-    /// The approval dialog's opt-in for screen control, with what it allows.
-    fn render_screen_option(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.approve_screen;
-        let missing_permission = on && !rcd_core::permissions::accessibility_allowed();
-        div()
-            .id("approve-screen")
-            .flex()
-            .items_start()
-            .gap(px(10.))
-            .px(px(12.))
-            .py(px(11.))
-            .rounded(px(8.))
-            .bg(color(if on { theme::WARNING_BG } else { theme::BG }))
-            .border_1()
-            .border_color(color(if on { theme::YELLOW } else { theme::BORDER }))
-            .cursor_pointer()
-            .hover(|s| {
-                s.border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
-                    .bg(color(if on { theme::WARNING_BG } else { theme::HOVER }))
-            })
-            .active(|s| s.opacity(0.92))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.approve_screen = !this.approve_screen;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(2.))
-                    .size(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
-                    .when(on, |d| {
-                        d.bg(color(theme::YELLOW)).child(icon(Icon::Check, color(0x1b1d22)).size(px(11.)))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon(Icon::Monitor, color(if on { theme::YELLOW } else { theme::MUTED })).size(px(13.)))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(theme::TEXT_BRIGHT))
-                                    .child("Também permitir controlar a tela"),
-                            ),
-                    )
-                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(color(theme::MUTED)).child(
-                        "O Claude poderá ler as janelas, tirar capturas de tela e usar o mouse e o teclado. \
-                         Você pode retirar isso a qualquer momento sem encerrar a sessão.",
-                    ))
-                    .when(missing_permission, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .mt(px(4.))
-                                .px(px(10.))
-                                .py(px(7.))
-                                .rounded(px(6.))
-                                .bg(color(theme::BG))
-                                .border_1()
-                                .border_color(color(theme::YELLOW))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.5))
-                                        .line_height(px(16.))
-                                        .text_color(color(theme::YELLOW))
-                                        .child("Permissão de Acessibilidade ainda não concedida neste computador."),
-                                )
-                                .child(
-                                    action_button("approval-grant-screen", None, "Permitir agora", ButtonVariant::Warning)
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .text_size(px(11.5))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx);
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-    }
-
     fn render_approval(&self, req: &ConnectionRequest, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = directories_home().display().to_string();
+        let who = format!(
+            "{} ({}, {}) quer acessar este computador com o Claude.",
+            req.client_name,
+            req.client_os,
+            req.path.label()
+        );
         // The body scrolls when the window is short; the decision buttons stay in a fixed
         // footer so they are always in view. A fixed width (not `w_full`) keeps every text
         // measured at its real width, so the card is as tall as its wrapped text.
@@ -1886,51 +2285,40 @@ impl Workspace {
                             .child("Pedido de acesso remoto"),
                     ),
             )
-            .child(div().flex_none().text_size(px(14.)).line_height(px(21.)).text_color(color(theme::TEXT)).child(format!(
-                "{} ({}, {}) quer acessar este computador.",
-                req.client_name,
-                req.client_os,
-                req.path.label()
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .text_color(color(theme::TEXT_BRIGHT))
+                    .child(who),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .text_color(color(theme::TEXT))
+                    .child(APPROVAL_TERMS),
+            )
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(px(8.))
-                    .bg(color(theme::BG))
-                    .border_1()
-                    .border_color(color(theme::ACCENT))
+                    .gap(px(6.))
+                    .text_size(theme::UI_SMALL)
+                    .text_color(color(theme::MUTED))
+                    .child("Código desta conexão:")
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(color(theme::MUTED))
-                            .child("Código de verificação. Só aceite se for o mesmo exibido na tela da outra pessoa."),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
                             .whitespace_nowrap()
                             .font_family(theme::code_family())
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(theme::TEXT_BRIGHT))
+                            .text_color(color(theme::TEXT))
                             .child(req.code.clone()),
                     ),
-            )
-            .child(div().flex_none().text_size(px(13.)).line_height(px(19.)).text_color(color(theme::MUTED)).child(format!(
-                "Se aceitar, o Claude, rodando na máquina de {}, poderá ler e editar arquivos e executar comandos como seu usuário, a partir de {root}. \
-                 Tudo aparece no registro de atividade, e você pode encerrar a sessão a qualquer momento.",
-                req.client_name
-            )))
-            .child(div().flex_none().child(self.render_screen_option(cx)));
+            );
+        let request = self.approval_request;
         let footer = div()
             .flex()
             .flex_none()
@@ -1940,10 +2328,32 @@ impl Workspace {
             .py(px(14.))
             .border_t_1()
             .border_color(color(theme::BORDER))
-            .child(button("reject", "Recusar (Esc)", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
-            .child(button("accept", "Aceitar acesso", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx))));
+            .child(
+                button("reject", "Recusar (Esc)", false)
+                    .when(self.approval == Approval::Reject, |d| {
+                        d.border_2().border_color(color(theme::TEXT_BRIGHT))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.approval_request == request {
+                            this.decide_incoming(false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                button("accept", "Aceitar", true)
+                    .when(self.approval == Approval::Accept, |d| {
+                        d.border_2().border_color(color(theme::TEXT_BRIGHT))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.approval_request == request {
+                            this.decide_incoming(true, window, cx);
+                        }
+                    })),
+            );
         div()
-            .id("approval-backdrop")
+            .id(("approval-backdrop", self.approval_request.0 as usize))
+            .track_focus(&self.modal_focus)
+            .on_key_down(cx.listener(Self::modal_key))
             .absolute()
             .inset_0()
             .flex()
@@ -1964,7 +2374,7 @@ impl Workspace {
                     .rounded(px(12.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
-                    .border_color(color(theme::BORDER_STRONG))
+                    .border_color(color(theme::BORDER_SUBTLE))
                     .shadow_lg()
                     .child(body)
                     .child(footer),
@@ -1977,6 +2387,195 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_replies_and_close_events_expire_even_for_the_same_host_and_root() {
+        let mut connection = Generation::default();
+        let a = connection.advance();
+        let listing = ("/src", "arquivo de A");
+        let closed = SessionEvent::Closed("fim de A".into());
+        connection.advance();
+        assert!(connection.receive(a, listing).is_none());
+        let b = connection.advance();
+        assert_eq!(connection.receive(b, ("/src", "B")), Some(("/src", "B")));
+        assert!(connection.receive(a, listing).is_none());
+        assert!(connection.receive(a, closed).is_none());
+        assert!(connection.receive(a, SessionEvent::PtyOutput(vec![1].into())).is_none());
+        assert_eq!(connection.receive(b, "resposta"), Some("resposta"));
+    }
+
+    #[test]
+    fn approval_keys_decide_only_after_the_guard_and_on_a_plain_new_press() {
+        use Approval::*;
+        let press = |key: &str, is_held| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held,
+        };
+        let early = APPROVAL_GUARD - Duration::from_millis(1);
+        for target in [Reject, Accept] {
+            for key in ["enter", "space"] {
+                for shown in [Duration::ZERO, early] {
+                    assert_eq!(target.activation(&press(key, false), shown), None);
+                }
+                assert_eq!(target.activation(&press(key, false), APPROVAL_GUARD), Some(target));
+                assert_eq!(target.activation(&press(key, true), APPROVAL_GUARD), None);
+            }
+            assert_eq!(target.activation(&press("ctrl-enter", false), APPROVAL_GUARD), None);
+            assert_eq!(target.activation(&press("a", false), APPROVAL_GUARD), None);
+            assert_eq!(target.activation(&press("escape", false), Duration::ZERO), Some(Reject));
+        }
+    }
+
+    #[test]
+    fn accepting_by_keyboard_takes_a_pause_a_tab_and_a_new_press() {
+        // Each key with its time in milliseconds since the request; `*` is a key held down.
+        let decided = |keys: &str| {
+            let start = Instant::now();
+            let (mut approval, mut since, mut decided) = (Approval::default(), start, None);
+            for press in keys.split(' ') {
+                let (key, at) = press.split_once('@').unwrap();
+                let event = gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key.trim_end_matches('*')).unwrap(),
+                    is_held: key.ends_with('*'),
+                };
+                decided = approval.press(&event, &mut since, start + Duration::from_millis(at.parse().unwrap()));
+            }
+            decided
+        };
+        for keys in [
+            "tab@1000 enter@1001",
+            "shift-tab@1000 space@1001",
+            "a@500 tab@1500 enter@1501",
+            "tab@1000 tab@1100 tab@1200 enter@1300",
+            "tab@1000 left@1100 up@1200 enter@1201",
+        ] {
+            assert_eq!(decided(keys), Some(Approval::Accept), "{keys}");
+        }
+        for keys in [
+            "enter@1000",
+            "escape@0",
+            "tab@1000 escape@1001",
+            // A form filled in without looking, with a pause before Enter.
+            "1@100 0@200 tab@300 2@400 0@500 enter@1600",
+            "a@100 tab@1200 b@1300 enter@2400",
+            "tab@1000 backspace@1100 enter@2200",
+            "tab@1000 ctrl-tab@1100 enter@2200",
+            // Too soon to choose.
+            "tab@999 enter@1000",
+            "a@500 tab@1499 enter@1500",
+            // A Tab held down never stays on Accept.
+            "tab@1000 tab*@1500 tab*@1530 enter@2600",
+            "tab@1000 tab*@1500 tab*@1530 tab*@1560 enter@2600",
+        ] {
+            assert_eq!(decided(keys), Some(Approval::Reject), "{keys}");
+        }
+        for keys in [
+            "a@900 space@1800 b@2700 space@3600 enter@4500",
+            "b*@1000 space@1900",
+            "tab@1000 tab*@1500 enter@1600",
+        ] {
+            assert_eq!(decided(keys), None, "{keys}");
+        }
+    }
+
+    #[test]
+    fn approval_starts_on_reject_and_tab_switches_between_the_two_buttons() {
+        use Approval::*;
+        assert_eq!(Approval::default(), Reject);
+        assert_eq!(Reject.other(), Accept);
+        assert_eq!(Accept.other(), Reject);
+    }
+
+    #[test]
+    fn a_permission_missing_on_the_remote_mac_is_recognized_in_what_hosts_say() {
+        let read = "Could not read the elements of Notas: this Mac has not given RemoteAgentDesk the Accessibility permission \
+                    (System Settings → Privacy & Security → Accessibility); without it windows cannot be read or controlled";
+        let act = "cannot control the mouse and keyboard (x). On macOS the app needs Accessibility permission \
+                   (System Settings → Privacy & Security).";
+        let shot = "could not capture the screen (x). On macOS the app needs Screen Recording permission \
+                    (System Settings → Privacy & Security), and the remote user must restart it after granting it.";
+        assert_eq!(missing_mac_permission(read), Some("Acessibilidade"));
+        assert_eq!(missing_mac_permission(act), Some("Acessibilidade"));
+        assert_eq!(missing_mac_permission(shot), Some("Gravação de Tela"));
+        assert_eq!(missing_mac_permission("[3] botão \"Accessibility\""), None);
+    }
+
+    #[test]
+    fn quitting_waits_for_every_save_but_not_forever() {
+        let saves = Saves::default();
+        assert!(saves.wait(Duration::ZERO));
+        let (first, second) = (saves.begin(), saves.begin());
+        assert!(!saves.wait(Duration::from_millis(1)));
+        drop(first);
+        assert!(saves.pending());
+        let saver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(second);
+        });
+        assert!(saves.wait(Duration::from_secs(30)));
+        assert!(!saves.pending());
+        saver.join().unwrap();
+    }
+
+    #[test]
+    fn delta_batches_stop_at_transitions_conversations_and_the_limit() {
+        use AgentEvent::{TextDelta, ThinkingDelta};
+        let a = Generation(1);
+        let b = Generation(2);
+        let mut queue = [
+            Update::Agent(a, ThinkingDelta("á".into())),
+            Update::Agent(a, TextDelta("b".into())),
+            Update::Agent(b, TextDelta("c".into())),
+            Update::TurnDone(b, None),
+        ]
+        .into_iter();
+        let mut pending = None;
+        let first = Update::Agent(a, ThinkingDelta("ol".into()));
+        let batch = delta_batch(first, &mut pending, || queue.next());
+        assert!(matches!(batch, Update::Agent(_, ThinkingDelta(s)) if s == "olá"));
+        let batch = delta_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert!(matches!(batch, Update::Agent(id, TextDelta(s)) if id == a && s == "b"));
+        let batch = delta_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert!(matches!(batch, Update::Agent(id, TextDelta(s)) if id == b && s == "c"));
+        assert!(matches!(pending.take(), Some(Update::TurnDone(_, None))));
+        let delta = || Update::Agent(a, TextDelta("x".into()));
+        let batch = delta_batch(delta(), &mut pending, || Some(delta()));
+        assert!(matches!(batch, Update::Agent(_, TextDelta(s)) if s.len() == 64));
+    }
+
+    #[test]
+    fn terminal_batches_respect_byte_limit_and_event_order() {
+        use SessionEvent::*;
+        let mut queue = [
+            PtyOutput(vec![2, 3].into()),
+            PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2].into()),
+            ScreenRevoked,
+            PtyExit(Some(0)),
+            Closed("fim".into()),
+        ]
+        .into_iter();
+        let mut pending = None;
+        let batch = terminal_batch(PtyOutput(vec![1].into()), &mut pending, || queue.next());
+        assert_eq!(batch, PtyOutput(vec![1, 2, 3].into()));
+        let batch = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert_eq!(batch, PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2].into()));
+        let revoked = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert_eq!(revoked, ScreenRevoked);
+        assert_eq!(queue.next(), Some(PtyExit(Some(0))));
+        assert_eq!(queue.next(), Some(Closed("fim".into())));
+    }
+
+    #[test]
+    fn narrow_panes_reserve_both_dividers_and_the_editor() {
+        for requested in [180., 252., 440.] {
+            let (tree, main) = pane_widths(900., requested, true, true);
+            assert_eq!(tree + main + 2. * DIVIDER, 900.);
+            assert!(tree <= requested);
+            assert!(main - MIN_THREAD >= MIN_EDITOR);
+        }
+        assert_eq!(pane_widths(900., 440., false, true), (440., 455.));
+        assert_eq!(pane_widths(900., 440., true, false), (0., 895.));
+    }
 
     #[test]
     fn effort_menu_default_is_the_agents() {

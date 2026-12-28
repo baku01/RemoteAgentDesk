@@ -32,6 +32,10 @@ pub enum Message {
         target_id: String,
         client_name: String,
         client_os: String,
+        #[serde(default)]
+        screen_revoked: bool,
+        #[serde(default)]
+        pty_credit: bool,
     },
     /// A tool call run on the host. Answered by `Response` with the same `id`.
     Request {
@@ -40,6 +44,11 @@ pub enum Message {
         /// The mode the person controlling chose; the host enforces it (see `access`).
         access: Access,
     },
+    Cancel {
+        id: u64,
+    },
+    /// The controller consumed one terminal frame (at most PTY_CHUNK bytes).
+    PtyConsumed,
     PtyOpen {
         cols: u16,
         rows: u16,
@@ -58,7 +67,14 @@ pub enum Message {
     Pending,
     Accepted {
         host: HostInfo,
+        #[serde(default)]
+        cancel: bool,
+        #[serde(default)]
+        screen_revoked: bool,
+        #[serde(default)]
+        pty_credit: bool,
     },
+    ScreenRevoked,
     Rejected {
         reason: String,
     },
@@ -69,6 +85,11 @@ pub enum Message {
         /// A screenshot, for the screen ops that return one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<Image>,
+        /// Only for ReadRaw. Older controllers ignore these and always get the full text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unchanged: Option<bool>,
     },
     PtyOutput {
         #[serde(with = "b64")]
@@ -201,6 +222,8 @@ pub enum Op {
     /// For the controller's file viewer, never offered to Claude: the file as it is.
     ReadRaw {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_version: Option<String>,
     },
     /// For the controller's file tree, never offered to Claude: JSON `[{"name", "dir"}]`.
     ListEntries {
@@ -345,6 +368,14 @@ pub const TOOL_NAMES: [&str; 13] = [
 ];
 
 impl Op {
+    /// Callers that only receive text cannot distinguish an omitted body from an empty file.
+    pub(crate) fn unconditional(mut self) -> Self {
+        if let Self::ReadRaw { if_version, .. } = &mut self {
+            *if_version = None;
+        }
+        self
+    }
+
     /// Sees or uses the host's screen: allowed only when its user said so.
     pub fn is_screen(&self) -> bool {
         matches!(self, Op::ScreenState { .. } | Op::Screenshot { .. } | Op::ScreenAct { .. })
@@ -409,7 +440,7 @@ impl Op {
                 };
                 format!("documento: {verb} {path}")
             }
-            Op::ReadRaw { path } => format!("open {path}"),
+            Op::ReadRaw { path, .. } => format!("open {path}"),
             Op::ListEntries { path } => format!("browse {path}"),
             Op::ScreenState { window, query } => match (window, query) {
                 (Some(w), _) => format!("tela: leu a janela \"{w}\""),
@@ -534,6 +565,24 @@ mod tests {
                 target_id: "123456789".into(),
                 client_name: "mac".into(),
                 client_os: "macos".into(),
+                screen_revoked: true,
+                pty_credit: true,
+            },
+            Message::ScreenRevoked,
+            Message::PtyConsumed,
+            Message::Cancel { id: 7 },
+            Message::Accepted {
+                host: HostInfo {
+                    id: "123456789".into(),
+                    name: "mac".into(),
+                    os: "macos".into(),
+                    root: ".".into(),
+                    shell: "zsh".into(),
+                    screen: true,
+                },
+                cancel: true,
+                screen_revoked: true,
+                pty_credit: true,
             },
             Message::PtyInput { data: vec![0, 27, 255] },
             Message::Request {
@@ -556,6 +605,82 @@ mod tests {
             assert_eq!(read_frame(&mut r).await.unwrap().as_ref(), Some(m));
         }
         assert_eq!(read_frame(&mut r).await.unwrap(), None);
+    }
+
+    #[test]
+    fn protocol_five_without_extensions() {
+        let hello = r#"{"type":"hello","version":5,"target_id":"1","client_name":"c","client_os":"macos"}"#;
+        let accepted = r#"{"type":"accepted","host":{"id":"1","name":"h","os":"macos","root":".","shell":"zsh"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Message>(hello).unwrap(),
+            Message::Hello {
+                version: PROTOCOL_VERSION,
+                screen_revoked: false,
+                pty_credit: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Message>(accepted).unwrap(),
+            Message::Accepted {
+                cancel: false,
+                screen_revoked: false,
+                pty_credit: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn read_raw_interoperates_with_unversioned_peers_in_both_directions() {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum OldOp {
+            ReadRaw { path: String },
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldMessage {
+            Response { id: u64, ok: bool, output: String },
+        }
+
+        let old_request = serde_json::json!({"op": "read_raw", "path": "a"});
+        let op: Op = serde_json::from_value(old_request.clone()).unwrap();
+        assert!(matches!(&op, Op::ReadRaw { if_version: None, .. }));
+        assert_eq!(serde_json::to_value(op).unwrap(), old_request);
+        let reply = Message::Response {
+            id: 1,
+            ok: true,
+            output: "full".into(),
+            image: None,
+            version: Some("v1".into()),
+            unchanged: Some(false),
+        };
+        let wire = serde_json::to_vec(&reply).unwrap();
+        let OldMessage::Response { id, ok, output } = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(id, 1);
+        assert!(ok);
+        assert_eq!(output, "full");
+
+        let request = Op::ReadRaw {
+            path: "a".into(),
+            if_version: Some("v1".into()),
+        };
+        let wire = serde_json::to_vec(&request).unwrap();
+        let OldOp::ReadRaw { path } = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(path, "a");
+        let old_reply = r#"{"type":"response","id":1,"ok":true,"output":""}"#;
+        assert!(matches!(
+            serde_json::from_str::<Message>(old_reply).unwrap(),
+            Message::Response {
+                ok: true,
+                output,
+                version: None,
+                unchanged: None,
+                ..
+            } if output.is_empty()
+        ));
     }
 
     #[test]

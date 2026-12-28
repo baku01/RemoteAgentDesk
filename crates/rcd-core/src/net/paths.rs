@@ -64,8 +64,13 @@ impl Paths {
         self.waiting.push((path, now));
     }
 
-    /// When `start` should be called next.
-    pub fn next_start(&self) -> Option<Instant> {
+    /// Until we have the host key even an overdue path must stay in the queue.
+    pub fn next_handshake(&self, key: Option<[u8; 32]>) -> Option<(Instant, [u8; 32])> {
+        let key = key?;
+        self.next_start().map(|at| (at, key))
+    }
+
+    fn next_start(&self) -> Option<Instant> {
         let ready = self.waiting.iter().map(|(_, at)| *at).min()?;
         Some(match self.last_start {
             Some(last) if !self.trying.is_empty() => ready.max(last + STAGGER),
@@ -96,6 +101,31 @@ mod tests {
         Heard {
             from: addr.parse().unwrap(),
             verified,
+        }
+    }
+
+    #[test]
+    fn the_only_path_can_arrive_before_the_key() {
+        let now = Instant::now();
+        for verified in [false, true] {
+            for key_first in [false, true] {
+                let mut paths = Paths::default();
+                let key = [7; 32];
+                let packet = heard("192.168.0.24:47800", verified);
+                assert!(paths.next_handshake(key_first.then_some(key)).is_none());
+                paths.heard(heard("192.168.0.24:47800", false), now);
+                paths.heard(packet, now);
+                let later = now + UNVERIFIED_WAIT;
+                if !key_first {
+                    assert!(paths.next_handshake(None).is_none());
+                }
+                let (at, ready_key) = paths.next_handshake(Some(key)).unwrap();
+                assert!(at <= later);
+                assert_eq!(ready_key, key);
+                assert_eq!(paths.start(later).unwrap().from, packet.from);
+                paths.heard(packet, later);
+                assert!(paths.next_handshake(Some(key)).is_none());
+            }
         }
     }
 

@@ -24,6 +24,18 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
 use crate::ui::{action_button, ButtonVariant, Ellipsis as _};
 
+gpui::actions!(terminal, [Interrupt, Escape]);
+
+pub fn bindings() -> [gpui::KeyBinding; 4] {
+    let context = Some("Terminal");
+    [
+        gpui::KeyBinding::new("ctrl-c", Interrupt, context),
+        gpui::KeyBinding::new("escape", Escape, context),
+        gpui::KeyBinding::new("cmd-c", crate::text_field::Copy, context),
+        gpui::KeyBinding::new("ctrl-shift-c", crate::text_field::Copy, context),
+    ]
+}
+
 const FONT_SIZE: Pixels = px(13.5);
 const LINE_HEIGHT: Pixels = px(19.);
 const PADDING: Pixels = px(8.);
@@ -71,6 +83,7 @@ pub struct TerminalView {
     last_bounds: Option<Bounds<Pixels>>,
     cell_width: Pixels,
     selecting: bool,
+    pub(crate) high_contrast: bool,
 }
 
 impl Focusable for TerminalView {
@@ -80,7 +93,7 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(session: RemoteSession, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: RemoteSession, focus: FocusHandle) -> Self {
         let replies = Replies::default();
         let config = Config {
             scrolling_history: 10_000,
@@ -88,7 +101,7 @@ impl TerminalView {
         };
         let term = Term::new(config, &GridSize { cols: 80, rows: 24 }, replies.clone());
         Self {
-            focus: cx.focus_handle(),
+            focus,
             term,
             parser: Processor::new(),
             replies,
@@ -101,6 +114,7 @@ impl TerminalView {
             last_bounds: None,
             cell_width: px(8.2),
             selecting: false,
+            high_contrast: false,
         }
     }
 
@@ -463,10 +477,36 @@ fn indexed(i: u8) -> u32 {
     }
 }
 
+fn palette(index: u8, fg: bool) -> Hsla {
+    color(match (index, fg) {
+        (0, true) => 0x999fa9,
+        (8, true) => 0xb2b9c4,
+        _ => indexed(index),
+    })
+}
+
+fn luminance(c: Hsla) -> f32 {
+    let rgb = c.to_rgb();
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+fn readable(mut fg: Hsla, bg: Hsla) -> Hsla {
+    fg.a = 1.;
+    let (a, b) = (luminance(fg), luminance(bg));
+    if (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5 {
+        fg
+    } else if b > 0.179 {
+        color(0)
+    } else {
+        color(0xffffff)
+    }
+}
+
 fn resolve(c: AnsiColor, colors: &alacritty_terminal::term::color::Colors, fg: bool) -> Hsla {
     match c {
         AnsiColor::Spec(rgb) => rgb_hsla(rgb),
-        AnsiColor::Indexed(i) => colors[i as usize].map(rgb_hsla).unwrap_or_else(|| color(indexed(i))),
+        AnsiColor::Indexed(i) => colors[i as usize].map(rgb_hsla).unwrap_or_else(|| palette(i, fg)),
         AnsiColor::Named(n) => {
             if let Some(rgb) = colors[n] {
                 return rgb_hsla(rgb);
@@ -479,9 +519,9 @@ fn resolve(c: AnsiColor, colors: &alacritty_terminal::term::color::Colors, fg: b
                 other => {
                     let i = other as usize;
                     if i < 16 {
-                        color(ANSI[i])
+                        palette(i as u8, fg)
                     } else if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) {
-                        let mut c = color(ANSI[i - NamedColor::DimBlack as usize]);
+                        let mut c = palette((i - NamedColor::DimBlack as usize) as u8, fg);
                         c.l *= 0.7;
                         c
                     } else if fg {
@@ -502,12 +542,12 @@ struct Frame {
 }
 
 impl TerminalView {
-    fn frame(&self) -> Frame {
-        let content = self.term.renderable_content();
+    fn frame(term: &Term<Replies>, height: usize, focused: bool, high_contrast: bool) -> Frame {
+        let content = term.renderable_content();
         let offset = content.display_offset as i32;
         let selection = content.selection;
         let sel_bg = color(theme::SELECTION_BG);
-        let mut rows: Vec<(String, Vec<TextRun>)> = (0..self.rows).map(|_| (String::new(), Vec::new())).collect();
+        let mut rows: Vec<(String, Vec<TextRun>)> = (0..height).map(|_| (String::new(), Vec::new())).collect();
         let mut backgrounds = Vec::new();
         let default_bg = color(theme::BG);
         for indexed in content.display_iter {
@@ -516,17 +556,25 @@ impl TerminalView {
             let Some((text, runs)) = rows.get_mut(row) else { continue };
             let cell = indexed.cell;
             let flags = cell.flags;
-            let mut fg = resolve(cell.fg, content.colors, true);
-            let mut bg = resolve(cell.bg, content.colors, false);
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
+            let (front, back) = if flags.contains(Flags::INVERSE) {
+                (cell.bg, cell.fg)
+            } else {
+                (cell.fg, cell.bg)
+            };
+            let mut bg = resolve(back, content.colors, false);
+            let mut fg = resolve(front, content.colors, bg == default_bg);
             if selection.is_some_and(|s| s.contains(indexed.point)) {
                 bg = sel_bg;
                 fg = color(theme::TEXT_BRIGHT);
             }
             if flags.contains(Flags::DIM) {
                 fg.a *= 0.7;
+            }
+            if high_contrast {
+                fg = readable(fg, bg);
+            }
+            if focused && offset == 0 && content.cursor.shape == CursorShape::Block && indexed.point == content.cursor.point {
+                fg = color(theme::BG);
             }
             if bg != default_bg {
                 backgrounds.push((row, col, if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 }, bg));
@@ -582,6 +630,11 @@ impl Render for TerminalView {
             .flex_col()
             .track_focus(&self.focus)
             .key_context("Terminal")
+            .on_action(cx.listener(|this, _: &Interrupt, _, _| this.send(vec![0x03])))
+            .on_action(cx.listener(|this, _: &Escape, _, _| this.send(vec![0x1b])))
+            .on_action(cx.listener(|this, _: &crate::text_field::Copy, _, cx| {
+                this.copy_selection(cx);
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -642,7 +695,8 @@ impl Render for TerminalView {
                                     this.cell_width = cell_width;
                                     this.fit(cols, rows);
                                 });
-                                let frame = entity.read(cx).frame();
+                                let view = entity.read(cx);
+                                let frame = Self::frame(&view.term, view.rows, focused, view.high_contrast);
                                 (frame, cell_width, entity)
                             },
                             move |bounds, (frame, cell_width, entity), window, cx| {
@@ -662,8 +716,9 @@ impl Render for TerminalView {
                                         }
                                         _ => Bounds::new(at, size(cell_width, LINE_HEIGHT)),
                                     };
-                                    if focused {
-                                        window.paint_quad(fill(bounds, cursor_color.opacity(0.75)));
+                                    let solid = matches!(shape, CursorShape::Block | CursorShape::Beam | CursorShape::Underline);
+                                    if focused && solid {
+                                        window.paint_quad(fill(bounds, cursor_color));
                                     } else {
                                         window.paint_quad(gpui::outline(bounds, cursor_color, gpui::BorderStyle::Solid));
                                     }
@@ -715,5 +770,72 @@ impl Render for TerminalView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_keys_win_over_the_window_and_the_file_editor() {
+        let mut keys = crate::editor::bindings();
+        keys.extend(bindings());
+        let map = gpui::Keymap::new(keys);
+        // The terminal and the file are siblings in the window, never one inside the other.
+        let bound = |pane: &str, key: &str| {
+            let contexts = ["Workspace", pane].map(|name| gpui::KeyContext::parse(name).unwrap());
+            let (matches, _) = map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+            matches.first().map(|binding| binding.action().boxed_clone())
+        };
+        let check = |pane: &str, key: &str, action: &dyn gpui::Action| {
+            assert!(bound(pane, key).is_some_and(|found| found.partial_eq(action)), "{pane} {key}");
+        };
+        check("Terminal", "ctrl-c", &Interrupt);
+        check("Terminal", "escape", &Escape);
+        check("Terminal", "cmd-c", &crate::text_field::Copy);
+        check("Terminal", "ctrl-shift-c", &crate::text_field::Copy);
+        check("Editor", "cmd-c", &crate::editor::EditorCopy);
+        check("Editor", "ctrl-c", &crate::editor::EditorCopy);
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        check("Editor", &format!("{primary}-w"), &crate::editor::EditorCloseTab);
+        check("Editor", &format!("{primary}-f"), &crate::editor::EditorFind);
+        // Unbound, they reach `key_down`, which sends these bytes to the shell.
+        for (key, byte) in [("ctrl-w", 0x17), ("ctrl-f", 0x06)] {
+            assert!(bound("Terminal", key).is_none(), "{key}");
+            assert_eq!(key_bytes(&Keystroke::parse(key).unwrap(), false), Some(vec![byte]));
+        }
+    }
+
+    #[test]
+    fn black_text_and_focused_cursor_contrast_with_their_backgrounds() {
+        let mut term = Term::new(Config::default(), &GridSize { cols: 10, rows: 2 }, Replies::default());
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        parser.advance(&mut term, b"\x1b[2 q\x1b[30ma\x1b[90mb\x1b[0mc\x1b[1D");
+        let normal = TerminalView::frame(&term, 2, false, false);
+        let block = TerminalView::frame(&term, 2, true, false);
+        assert_eq!(normal.rows[0].0, block.rows[0].0);
+        for index in [0, 8] {
+            let fg = palette(index, true);
+            assert_eq!(readable(fg, color(theme::BG)), fg);
+            assert_eq!(palette(index, false), color(ANSI[index as usize]));
+        }
+        assert_eq!(normal.rows[0].1[0].color, palette(0, true));
+        assert_eq!(normal.rows[0].1[1].color, palette(8, true));
+        assert_eq!(normal.rows[0].1[2].color, color(theme::TEXT));
+        assert_eq!(block.rows[0].1[2].color, color(theme::BG));
+        assert_eq!(readable(color(theme::BG), color(theme::ACCENT)), color(theme::BG));
+        assert_eq!(readable(color(0xffffff), color(0xffffff)), color(0));
+
+        parser.advance(&mut term, b"\r\n\x1b[7;40mx\x1b[0;2;30my");
+        let dim = TerminalView::frame(&term, 2, false, false);
+        assert_eq!(dim.rows[1].1[0].color, color(ANSI[0]));
+        assert!(dim.rows[1].1[1].color.a < 1.);
+        let mut selection = Selection::new(SelectionType::Simple, TermPoint::new(Line(1), Column(0)), Side::Left);
+        selection.update(TermPoint::new(Line(1), Column(1)), Side::Right);
+        term.selection = Some(selection);
+        let selected = TerminalView::frame(&term, 2, false, true);
+        assert_eq!(selected.rows[1].1[0].color, color(theme::TEXT_BRIGHT));
+        assert_eq!(term.selection_to_string().as_deref(), Some("xy"));
     }
 }

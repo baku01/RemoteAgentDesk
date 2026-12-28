@@ -53,6 +53,7 @@ pub struct OpenMenu {
 
 pub struct MenuState {
     focus: FocusHandle,
+    previous: Option<FocusHandle>,
     model_filter: Entity<TextField>,
     /// The rows, which scroll when the service lists many models.
     scroll: ScrollHandle,
@@ -81,6 +82,7 @@ impl MenuState {
         });
         Self {
             focus: cx.focus_handle(),
+            previous: None,
             model_filter,
             scroll: ScrollHandle::new(),
             openings: 0,
@@ -97,12 +99,16 @@ impl Workspace {
     pub fn toggle_editor(&mut self, cx: &mut Context<Self>) {
         self.panels.editor = !self.panels.editor;
         self.panels.editor_shown += self.panels.editor as usize;
+        self.recheck_file(cx);
         cx.notify();
     }
 
     pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
         self.panels.files = !self.panels.files;
         self.panels.files_shown += self.panels.files as usize;
+        if self.panels.files {
+            self.flush_tree(cx);
+        }
         cx.notify();
     }
 
@@ -144,6 +150,9 @@ impl Workspace {
                 return; // this click is the one that just closed it
             }
         }
+        if self.menu.is_none() {
+            self.menus.previous = window.focused(cx);
+        }
         if kind == Menu::Model {
             self.menus.model_filter.update(cx, |f, cx| f.set_text("", cx));
         }
@@ -165,15 +174,24 @@ impl Workspace {
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
-            // Back to where the user types next.
-            let field = if matches!(self.connect, ConnectState::Connected(_)) {
-                &self.composer
-            } else {
-                &self.id_field
-            };
-            field.update(cx, |f, _| f.focus(window));
-            cx.notify();
+            if let Some(previous) = self.menus.previous.take() {
+                window.focus(&previous);
+                cx.notify();
+                return;
+            }
+            self.focus_field(window, cx);
         }
+    }
+
+    /// The screen's main field, for when nothing else has the focus.
+    pub(crate) fn focus_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = if matches!(self.connect, ConnectState::Connected(_)) {
+            &self.composer
+        } else {
+            &self.id_field
+        };
+        field.update(cx, |f, _| f.focus(window));
+        cx.notify();
     }
 
     fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -7,7 +7,8 @@
 //! - `WorkspaceWrite`: changes only inside the session folder (and the temporary folder).
 //!   On macOS `bash` is confined the same way; Windows has no comparable sandbox, so there
 //!   commands are not confined and the menu says so.
-//! - `FullAccess`: everything.
+//! - `FullAccess`: everything. The app starts here: accepting the connection already allowed it,
+//!   and the narrower modes are the controlling person's own choice.
 
 use std::path::{Path, PathBuf};
 
@@ -20,8 +21,8 @@ use crate::tools::resolve;
 #[serde(rename_all = "snake_case")]
 pub enum Access {
     ReadOnly,
-    #[default]
     WorkspaceWrite,
+    #[default]
     FullAccess,
 }
 
@@ -45,7 +46,7 @@ impl Access {
             (Access::ReadOnly, true) => "Lê e pesquisa; sem comandos nem alterações",
             (Access::WorkspaceWrite, false) => "Altera só a pasta da sessão, comandos inclusive",
             (Access::WorkspaceWrite, true) => "Arquivos só na pasta; no Windows, comandos não ficam presos",
-            (Access::FullAccess, _) => "Arquivos, comandos e tela sem restrição",
+            (Access::FullAccess, _) => "Arquivos e comandos sem restrição",
         }
     }
 
@@ -194,6 +195,19 @@ mod tests {
             .unwrap_err()
             .contains("Somente leitura"));
         assert!(check(&write_op("../x"), Access::FullAccess, root).is_ok());
+    }
+
+    #[test]
+    fn the_default_mode_refuses_nothing() {
+        let root = Path::new(".");
+        let bash = Op::Bash {
+            command: "x".into(),
+            timeout_ms: None,
+        };
+        let act = Op::ScreenAct { actions: Vec::new() };
+        for op in [write_op("../x"), bash, act] {
+            assert!(check(&op, Access::default(), root).is_ok());
+        }
     }
 
     #[cfg(unix)]

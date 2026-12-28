@@ -2,16 +2,14 @@
 //! tool it calls is executed on the remote host through the accepted session.
 //!
 //! Claude runs one of two ways:
-//! - `Backend::ClaudeCode` (the default): the Claude Code CLI (`claude`), on the user's own
-//!   Claude login. The CLI drives the conversation and calls our tools through an in-process
-//!   MCP server; see `cli`.
+//! - `Backend::ClaudeCode` (the default): the CLI uses its configured login or provider.
+//!   It drives the conversation and calls our tools through an in-process MCP server (see `cli`).
 //! - `Backend::Anthropic`: this loop calls the Messages API directly, billed per token to the
-//!   user's API key. The request asks for automatic prompt caching (the whole history up to its
-//!   newest block is cached, and each request reads the previous prefix at a tenth of the
-//!   price), tool results are capped, old screenshots are dropped from the history, and the
-//!   thinking summary is requested explicitly.
+//!   user's API key. We request automatic prompt caching and a thinking summary, cap tool
+//!   results and drop old screenshots from the history.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -23,7 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::controller::RemoteSession;
 use crate::protocol::{HostInfo, Image, Op};
-use crate::tools::{self, Outcome};
+use crate::tools::Outcome;
 
 pub mod cli;
 pub mod models;
@@ -298,20 +296,29 @@ pub async fn check(config: &AgentConfig) -> bool {
 /// Runs remote operations; implemented by `RemoteSession`, and by fakes in tests.
 pub trait ToolRunner: Send + Sync {
     fn run(&self, op: Op) -> BoxFuture<'_, Result<Outcome>>;
+
+    /// A runner can withdraw the host's initial grant, never extend it.
+    fn screen_revoked(&self) -> bool {
+        false
+    }
 }
 
 impl ToolRunner for RemoteSession {
     fn run(&self, op: Op) -> BoxFuture<'_, Result<Outcome>> {
         Box::pin(self.call(op))
     }
+
+    fn screen_revoked(&self) -> bool {
+        !self.screen_allowed()
+    }
 }
 
 pub struct Agent {
     config: AgentConfig,
     client: reqwest::Client,
-    system: String,
+    host: HostInfo,
     tools: Value,
-    messages: Vec<Value>,
+    messages: Arc<Vec<Value>>,
     /// `Backend::ClaudeCode`: the running CLI, between turns.
     cli: Option<cli::Process>,
     /// `Backend::ClaudeCode`: the CLI's session holding this conversation.
@@ -321,11 +328,11 @@ pub struct Agent {
 impl Agent {
     pub fn new(config: AgentConfig, host: &HostInfo) -> Self {
         Self {
-            system: system_prompt(host),
+            host: host.clone(),
             config,
             client: reqwest::Client::new(),
             tools: tool_definitions(host.screen),
-            messages: Vec::new(),
+            messages: Arc::default(),
             cli: None,
             cli_session: None,
         }
@@ -342,9 +349,19 @@ impl Agent {
         self.config.effort = effort;
     }
 
+    /// Between turns, withdraw screen access for the rest of this connection. The CLI
+    /// reads the prompt and MCP tool list at startup, so resume its session in a new process.
+    fn revoke_screen(&mut self) {
+        if self.host.screen {
+            self.host.screen = false;
+            self.tools = tool_definitions(false);
+            self.cli = None;
+        }
+    }
+
     /// Starts a fresh conversation on the same remote host.
     pub fn clear_history(&mut self) {
-        self.messages.clear();
+        self.messages = Arc::default();
         self.cli = None;
         self.cli_session = None;
     }
@@ -354,10 +371,20 @@ impl Agent {
         &self.messages
     }
 
+    /// Share a snapshot with a blocking writer. Finish the save before the next mutation
+    /// so the agent retains sole ownership and can keep appending in place.
+    pub fn shared_messages(&self) -> Arc<Vec<Value>> {
+        self.messages.clone()
+    }
+
+    fn messages_mut(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(&mut self.messages)
+    }
+
     /// Continues a saved conversation (see `history`). A tool round cut short when it was saved
     /// is answered as interrupted before the next prompt.
     pub fn restore(&mut self, messages: Vec<Value>) {
-        self.messages = messages;
+        self.messages = Arc::new(messages);
         self.cli = None;
         self.cli_session = None;
     }
@@ -388,9 +415,13 @@ impl Agent {
         runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        if runner.screen_revoked() {
+            self.revoke_screen();
+        }
         if self.config.backend == Backend::ClaudeCode {
             return self.run_turn_cli(prompt, images, runner, events).await;
         }
+        self.set_cli_session(None);
         self.close_dangling_tool_calls();
         self.push_user_blocks(prompt_blocks(prompt, images));
         loop {
@@ -408,7 +439,7 @@ impl Agent {
                 })
                 .collect();
             if !content.is_empty() {
-                self.messages.push(json!({ "role": "assistant", "content": content }));
+                self.messages_mut().push(json!({ "role": "assistant", "content": content }));
             }
             if stop_reason != "tool_use" || calls.is_empty() {
                 return Ok(());
@@ -426,7 +457,7 @@ impl Agent {
                 } else {
                     run_tool(&name, &input, runner).await
                 };
-                let output = tools::truncate_middle(&outcome.output, self.config.max_result_chars());
+                let output = limit_result(outcome.output, self.config.max_result_chars());
                 let _ = events.send(AgentEvent::ToolFinished {
                     id: id.clone(),
                     ok: outcome.ok,
@@ -470,23 +501,30 @@ impl Agent {
         }
         let excess = images.len().saturating_sub(KEEP_SCREENSHOTS);
         for &(m, r, p) in &images[..excess - excess % PRUNE_BATCH] {
-            self.messages[m]["content"][r]["content"][p] = json!({ "type": "text", "text": PRUNED_SCREENSHOT });
+            self.messages_mut()[m]["content"][r]["content"][p] = json!({ "type": "text", "text": PRUNED_SCREENSHOT });
         }
     }
 
     /// After a cancelled tool round the history ends with `tool_use` blocks that have no
     /// results, which no Messages endpoint accepts; answer them as interrupted.
     fn close_dangling_tool_calls(&mut self) {
-        let Some(last) = self.messages.last() else { return };
-        if last["role"] != "assistant" {
-            return;
-        }
+        // Concurrent tools may have returned only some of the results before cancellation.
+        let (last, answered): (&Value, &[Value]) = match self.messages.as_slice() {
+            [.., last] if last["role"] == "assistant" => (last, &[]),
+            [.., last, user] if last["role"] == "assistant" && user["role"] == "user" => {
+                let Some(blocks) = user["content"].as_array() else { return };
+                (last, blocks.as_slice())
+            }
+            _ => return,
+        };
         let ids: Vec<String> = last["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|b| b["type"] == "tool_use")
-            .filter_map(|b| b["id"].as_str().map(String::from))
+            .filter_map(|b| b["id"].as_str())
+            .filter(|id| !answered.iter().any(|r| r["tool_use_id"] == *id))
+            .map(String::from)
             .collect();
         if ids.is_empty() {
             return;
@@ -502,7 +540,7 @@ impl Agent {
     /// Appends to the trailing user message if there is one (a prompt after a cancelled
     /// request), so roles keep alternating.
     fn push_user_blocks(&mut self, blocks: Vec<Value>) {
-        if let Some(last) = self.messages.last_mut() {
+        if let Some(last) = self.messages_mut().last_mut() {
             if last["role"] == "user" {
                 if let Some(content) = last["content"].as_array_mut() {
                     content.extend(blocks);
@@ -510,7 +548,7 @@ impl Agent {
                 }
             }
         }
-        self.messages.push(json!({ "role": "user", "content": blocks }));
+        self.messages_mut().push(json!({ "role": "user", "content": blocks }));
     }
 
     fn request_body(&self) -> Value {
@@ -518,9 +556,9 @@ impl Agent {
             "model": self.config.model,
             "max_tokens": MAX_TOKENS,
             "stream": true,
-            "system": self.system,
+            "system": system_prompt(&self.host),
             "tools": self.tools,
-            "messages": self.messages,
+            "messages": self.messages(),
         });
         let model = self.config.model.as_str();
         if let Some(effort) = self.config.effort.as_ref().filter(|_| effort_supported(model)) {
@@ -658,6 +696,31 @@ async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome
     }
 }
 
+/// Budget in UTF-16 units for JS clients, but report omitted Unicode scalar values.
+fn limit_result(text: String, limit: usize) -> String {
+    if text.len() <= limit || text.encode_utf16().count() <= limit {
+        return text;
+    }
+    let marker = |n: usize| format!("\n\n[... {n} characters omitted ...]\n\n");
+    let reserved = marker(text.len()).len();
+    if reserved > limit {
+        return "…".repeat(limit.min(1));
+    }
+    let half = (limit - reserved) / 2;
+    let fits = || {
+        let mut used = 0;
+        move |c: &char| {
+            used += c.len_utf16();
+            used <= half
+        }
+    };
+    let head: usize = text.chars().take_while(fits()).map(char::len_utf8).sum();
+    let tail: usize = text.chars().rev().take_while(fits()).map(char::len_utf8).sum();
+    let end = text.len() - tail;
+    let omitted = text[head..end].chars().count();
+    format!("{}{}{}", &text[..head], marker(omitted), &text[end..])
+}
+
 /// Accumulates one streamed assistant message.
 #[derive(Default)]
 struct StreamedTurn {
@@ -772,8 +835,10 @@ impl StreamedTurn {
 }
 
 fn append(block: &mut Value, field: &str, text: &str) {
-    let current = block[field].as_str().unwrap_or_default().to_string();
-    block[field] = Value::String(current + text);
+    match &mut block[field] {
+        Value::String(current) => current.push_str(text),
+        other => *other = Value::String(text.to_string()),
+    }
 }
 
 /// Splits a byte stream into server-sent events. Bytes are buffered until a blank line, so a
@@ -837,9 +902,9 @@ pub fn system_prompt(host: &HostInfo) -> String {
          Find things with grep and glob rather than reading or listing everything. Office files and images need \
          no other program: read shows images to you, Word and PDF as text; xlsx_read/xlsx_write and docx_write read and change workbooks \
          and documents in place.\n\n\
-         The person chooses an access mode (read only, changes in the working directory, or full access) and the \
-         remote computer enforces it. When a tool is refused because of it, do not look for a way around: say what \
-         you need and ask them to change the mode.\n\n\
+         The person you talk to chooses the access mode: usually full access, or a narrower one (read only, or changes \
+         in the working directory), which the remote computer enforces. When a tool is refused because of it, do not look \
+         for a way around: say what you need and ask them to change the mode.\n\n\
          Tool results over 50,000 characters are cut in the middle, and every result stays in the \
          conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \
          head) instead of printing everything.\n\n\
@@ -882,14 +947,17 @@ fn powershell_prompt(shell: &str) -> String {
          Documents are often inside OneDrive, and their names may be translated.\n\
          - Read text files with the read tool, which recognizes their encoding. Get-Content assumes UTF-8 here: if \
          accents come out as `�`, the file is ANSI, so pass `-Encoding {ansi}`, also when writing it back.\n\
+         - Prefer edit for existing files. With Add-Content, specify the original encoding explicitly, including \
+         -Encoding UTF8 for BOM-less UTF-8 or -Encoding {ansi} for ANSI.\n\
          - In double quotes write `${{name}}:` when a colon follows a variable. The escape character is the backtick, \
          not the backslash.\n\
          - After an error, read the line and column it names and fix that; do not resend the same script.\n\n"
     )
 }
 
-/// Added when the host allowed screen control. Text first keeps it cheap: an element list is a
-/// few hundred tokens, a screenshot about 1,300, and every one stays in the conversation.
+/// Added when the host allowed screen control, which accepting in the app does. Text first keeps
+/// it cheap: an element list is a few hundred tokens, a screenshot about 1,300, and every one
+/// stays in the conversation.
 const SCREEN_PROMPT: &str = "\n\n\
     The remote computer's owner also allowed you to see its screen and use its mouse and keyboard, for \
     programs that have no command line. Prefer bash when a command can do the job. For windows:\n\
@@ -1062,7 +1130,7 @@ fn file_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command to run." },
-                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "Kill the command after this long (default 120000)." }
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "Request termination of the managed process tree after this many milliseconds (default 120000). Processes outside it may continue." }
                 },
                 "required": ["command"]
             }
@@ -1122,7 +1190,7 @@ fn file_tool_definitions() -> Value {
         },
         {
             "name": "xlsx_write",
-            "description": "Set cells of an Excel workbook (.xlsx) on the remote computer and save it, keeping everything else (formatting, other sheets, charts). Creates the file, or the sheet, when missing. Values: text, numbers, true/false, formulas as \"=SUM(B2:B9)\" (prefer formulas to computed numbers so the sheet stays live), or null to clear. Formulas are calculated when the file is opened in Excel. If the workbook is open in Excel, close it first (or edit it on screen), or Excel may overwrite the change.",
+            "description": "Set cells of an Excel workbook (.xlsx) on the remote computer and save it, keeping everything else (formatting, other sheets, charts). Creates the file, or the sheet, when missing. Values: text, numbers, true/false, formulas as \"=SUM(B2:B9)\" (prefer formulas to computed numbers so the sheet stays live), or null to clear. Formulas are calculated when the file is opened in Excel. If the workbook is open in Excel, close it first or Excel may overwrite the change.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1195,6 +1263,25 @@ mod tests {
     }
 
     #[test]
+    fn screen_revocation_preserves_the_conversation() {
+        for backend in [Backend::Anthropic, Backend::ClaudeCode] {
+            let mut agent = agent(backend);
+            screenshot_round(&mut agent, 1);
+            agent.set_cli_session(Some("session".into()));
+            let messages = agent.shared_messages();
+            assert_eq!(agent.tools, tool_definitions(true));
+            assert!(system_prompt(&agent.host).ends_with(SCREEN_PROMPT));
+            agent.revoke_screen();
+            agent.revoke_screen();
+            let body = agent.request_body();
+            assert_eq!(body["tools"], tool_definitions(false));
+            assert!(!body["system"].as_str().unwrap().contains("screen_state"));
+            assert_eq!(agent.cli_session(), Some("session"));
+            assert!(Arc::ptr_eq(&messages, &agent.shared_messages()));
+        }
+    }
+
+    #[test]
     fn attached_images_come_before_the_prompt() {
         let image = Image {
             media_type: "image/jpeg".into(),
@@ -1218,7 +1305,7 @@ mod tests {
         let mut first = agent(Backend::Anthropic);
         first.push_user_blocks(prompt_blocks("oi", &[]));
         first
-            .messages
+            .messages_mut()
             .push(json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] }));
         let saved = first.messages().to_vec();
 
@@ -1233,9 +1320,9 @@ mod tests {
     fn screenshot_round(agent: &mut Agent, n: usize) {
         let id = format!("toolu_{n}");
         agent
-            .messages
+            .messages_mut()
             .push(json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": "screenshot", "input": {} }] }));
-        agent.messages.push(
+        agent.messages_mut().push(
             json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": [
             { "type": "text", "text": "Screenshot" },
             { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": format!("img{n}") } },
@@ -1283,6 +1370,44 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_parallel_calls_keep_completed_results() {
+        let mut agent = agent(Backend::Anthropic);
+        agent.restore(vec![
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "slow", "name": "list" },
+                { "type": "tool_use", "id": "fast", "name": "list" }
+            ] }),
+            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "fast", "content": "ok" }] }),
+        ]);
+        agent.close_dangling_tool_calls();
+        agent.close_dangling_tool_calls();
+        let results = agent.messages()[1]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["content"], "ok");
+        assert_eq!(results[1]["tool_use_id"], "slow");
+        assert_eq!(results[1]["is_error"], true);
+    }
+
+    #[test]
+    fn saving_shares_the_history_until_the_writer_finishes() {
+        let mut agent = agent(Backend::Anthropic);
+        for n in 0..8 {
+            screenshot_round(&mut agent, n);
+        }
+        let snapshot = agent.shared_messages();
+        assert_eq!(snapshot.as_ptr(), agent.messages().as_ptr());
+        // The image of round 5, inside its tool result: the oldest one that pruning keeps.
+        let result = &snapshot[11]["content"][0]["content"];
+        let data = result[1]["source"]["data"].as_str().unwrap().as_ptr();
+        drop(snapshot);
+        agent.prune_old_screenshots();
+        assert_eq!(images(&agent), ["img5", "img6", "img7"]);
+        let result = &agent.messages()[11]["content"][0]["content"];
+        let retained = result[1]["source"]["data"].as_str().unwrap();
+        assert_eq!(retained.as_ptr(), data);
+    }
+
+    #[test]
     fn usage_comes_from_message_start_and_delta() {
         let mut turn = StreamedTurn::default();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1304,9 +1429,13 @@ mod tests {
     fn windows_hosts_get_the_powershell_rules_of_their_version() {
         assert_eq!(powershell_prompt("/bin/zsh"), "");
         for old in ["powershell", "Windows PowerShell 5.1"] {
-            assert!(powershell_prompt(old).contains("syntax errors there"), "{old}");
+            let prompt = powershell_prompt(old);
+            assert!(prompt.contains("syntax errors there"), "{old}");
+            assert!(prompt.contains("Add-Content"), "{old}");
+            assert!(prompt.contains("-Encoding Default for ANSI"), "{old}");
         }
         let new = powershell_prompt("PowerShell 7 (pwsh)");
+        assert!(new.contains("-Encoding UTF8 for BOM-less UTF-8 or -Encoding 1252 for ANSI"));
         assert!(
             !new.contains("5.1") && new.contains("${name}:") && new.contains(r"'.\folder\name.ps1'"),
             "{new}"
@@ -1353,6 +1482,25 @@ mod tests {
                 ("content_block_delta".to_string(), "{\"text\":\"olá\"}".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn deltas_reuse_the_block_buffer() {
+        for field in ["text", "thinking"] {
+            let mut block = json!({});
+            append(&mut block, field, "início");
+            let mut value = block[field].as_str().unwrap().to_string();
+            let delta = "á🦀\n";
+            value.reserve(delta.len() * 5000);
+            let address = value.as_ptr();
+            block[field] = Value::String(value);
+            for _ in 0..5000 {
+                append(&mut block, field, delta);
+            }
+            let result = block[field].as_str().unwrap();
+            assert_eq!(result.as_ptr(), address);
+            assert_eq!(result, format!("início{}", delta.repeat(5000)));
+        }
     }
 
     #[test]

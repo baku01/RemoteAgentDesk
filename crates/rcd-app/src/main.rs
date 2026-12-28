@@ -46,7 +46,8 @@ fn main() {
         theme::init_fonts(&cx.text_system().all_font_names());
         text_field::bind_keys(cx);
         selectable_text::bind_keys(cx);
-        editor::bind_keys(cx);
+        cx.bind_keys(editor::bindings());
+        cx.bind_keys(terminal_view::bindings());
 
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("alt-f4", Quit, None)]);
         let (editor_key, files_key, term_key) = if cfg!(target_os = "macos") {

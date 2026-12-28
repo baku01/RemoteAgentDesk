@@ -36,7 +36,7 @@ use anyhow::{anyhow, bail, Result};
 use tokio::sync::oneshot;
 
 use crate::protocol::{MouseButton, Op, ScreenAction};
-use crate::tools::Outcome;
+use crate::tools::{self, Outcome};
 use capture::Mapping;
 use view::{Registry, Target, WindowInfo};
 
@@ -51,17 +51,19 @@ const MAX_WINDOWS: usize = 15;
 /// How long `open` waits for the program's window (a cold Excel takes several seconds).
 const OPEN_WAIT: Duration = Duration::from_secs(15);
 
+type Job = (Op, Arc<AtomicBool>, oneshot::Sender<Outcome>);
+
 /// The session's screen thread. Cloning shares it; it stops when the last clone is dropped.
 #[derive(Clone)]
 pub struct Screen {
-    jobs: mpsc::Sender<(Op, oneshot::Sender<Outcome>)>,
+    jobs: mpsc::Sender<Job>,
 }
 
 impl Screen {
     /// `allowed` is the host user's permission; once cleared, every op and every remaining
     /// step of a running `ScreenAct` is refused.
     pub fn start(allowed: Arc<AtomicBool>) -> Self {
-        let (jobs, rx) = mpsc::channel::<(Op, oneshot::Sender<Outcome>)>();
+        let (jobs, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("rcd-screen".into())
             .spawn(move || {
@@ -71,12 +73,13 @@ impl Screen {
                     allowed,
                     ..Worker::default()
                 };
-                while let Ok((op, reply)) = rx.recv() {
-                    let outcome = if worker.allowed() {
-                        worker.handle(op).unwrap_or_else(|e| Outcome::err(format!("{e:#}")))
-                    } else {
-                        Outcome::err(STOPPED)
-                    };
+                while let Ok((op, flag, reply)) = rx.recv() {
+                    let outcome = tools::CANCELLED.sync_scope(flag, || {
+                        let result = worker.handle(op);
+                        check(&worker.allowed)
+                            .and(result)
+                            .unwrap_or_else(|e| Outcome::err(format!("{e:#}")))
+                    });
                     let _ = reply.send(outcome);
                 }
             })
@@ -87,7 +90,7 @@ impl Screen {
     /// Runs a screen op (`ScreenState`, `Screenshot`, `ScreenAct`); one at a time, in order.
     pub async fn run(&self, op: Op) -> Outcome {
         let (reply, answer) = oneshot::channel();
-        if self.jobs.send((op, reply)).is_err() {
+        if self.jobs.send((op, tools::cancellation(), reply)).is_err() {
             return Outcome::err("the screen thread stopped");
         }
         answer.await.unwrap_or_else(|_| Outcome::err("the screen thread stopped"))
@@ -110,16 +113,31 @@ struct Worker {
     notes: Vec<String>,
 }
 
+fn check(allowed: &AtomicBool) -> Result<()> {
+    if !allowed.load(Ordering::SeqCst) {
+        bail!(STOPPED);
+    }
+    tools::check_cancelled()
+}
+
 impl Worker {
-    fn allowed(&self) -> bool {
-        self.allowed.load(Ordering::SeqCst)
+    fn wait(&self, mut duration: Duration) -> Result<()> {
+        while !duration.is_zero() {
+            check(&self.allowed)?;
+            let step = duration.min(Duration::from_millis(25));
+            std::thread::sleep(step);
+            duration -= step;
+        }
+        check(&self.allowed)
     }
 
     fn handle(&mut self, op: Op) -> Result<Outcome> {
+        check(&self.allowed)?;
         match op {
             Op::ScreenState { window, query } => self.state(window.as_deref(), query.as_deref()).map(Outcome::ok),
             Op::Screenshot { region: None } => {
                 let focused = windows().ok().and_then(|w| view::pick_window(&w, None).map(|w| w.bounds.center()));
+                check(&self.allowed)?;
                 let shot = capture::screenshot(focused)?;
                 self.mapping = Some(shot.mapping);
                 let mut outcome = Outcome::ok(shot.text);
@@ -161,7 +179,7 @@ impl Worker {
     #[cfg(any(windows, target_os = "macos"))]
     fn tree(&mut self) -> Result<&mut platform::Tree> {
         if self.tree.is_none() {
-            self.tree = Some(platform::Tree::new()?);
+            self.tree = Some(platform::Tree::new(self.allowed.clone())?);
         }
         Ok(self.tree.as_mut().expect("just set"))
     }
@@ -179,6 +197,7 @@ impl Worker {
 
     #[cfg(any(windows, target_os = "macos"))]
     fn focus(&mut self, window: &WindowInfo) -> Result<()> {
+        check(&self.allowed)?;
         self.tree()?.focus(window)
     }
 
@@ -209,8 +228,9 @@ impl Worker {
     }
 
     fn input(&mut self) -> Result<&mut input::Input> {
+        check(&self.allowed)?;
         if self.input.is_none() {
-            self.input = Some(input::Input::new()?);
+            self.input = Some(input::Input::new(self.allowed.clone())?);
         }
         Ok(self.input.as_mut().expect("just set"))
     }
@@ -244,16 +264,13 @@ impl Worker {
         self.notes.clear();
         let mut failure = None;
         for (i, action) in actions.into_iter().enumerate() {
-            if !self.allowed() {
-                failure = Some(format!("Stopped before step {} of {total}: {STOPPED}.\n", i + 1));
-                break;
-            }
+            check(&self.allowed)?;
             if let Err(e) = self.step(&action) {
                 failure = Some(format!("Step {} of {total} ({}) failed: {e:#}\n", i + 1, action.summary()));
                 break;
             }
         }
-        std::thread::sleep(SETTLE);
+        self.wait(SETTLE)?;
         let mut out = failure.clone().unwrap_or_else(|| format!("Done ({total} steps).\n"));
         for note in self.notes.drain(..) {
             out.push_str(&note);
@@ -309,7 +326,7 @@ impl Worker {
                         self.mouse_fallbacks += 1;
                         self.input()?.click(target.point, MouseButton::Left, 1)?;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    self.wait(Duration::from_millis(100))?;
                 }
                 self.input()?.type_text(text)
             }
@@ -345,10 +362,7 @@ impl Worker {
                     .ok_or_else(|| anyhow!("no open window has \"{window}\" in its title"))?;
                 self.focus(&target)
             }
-            ScreenAction::Wait { ms } => {
-                std::thread::sleep(Duration::from_millis((*ms).min(MAX_WAIT_MS)));
-                Ok(())
-            }
+            ScreenAction::Wait { ms } => self.wait(Duration::from_millis((*ms).min(MAX_WAIT_MS))),
         }
     }
 }
@@ -359,13 +373,11 @@ impl Worker {
     fn open(&mut self, target: &str) -> Result<()> {
         let before = windows().unwrap_or_default();
         let front_before = before.iter().find(|w| w.focused).map(|w| w.id);
-        let found = launch::open(target)?;
+        check(&self.allowed)?;
+        let found = launch::open(target, &self.allowed)?;
         let started = std::time::Instant::now();
         loop {
-            std::thread::sleep(Duration::from_millis(300));
-            if !self.allowed() {
-                bail!(STOPPED);
-            }
+            self.wait(Duration::from_millis(300))?;
             let now = windows().unwrap_or_default();
             if let Some(new) = now.iter().find(|w| !before.iter().any(|b| b.id == w.id)) {
                 if !new.focused {

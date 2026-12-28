@@ -105,7 +105,7 @@ impl Workspace {
                     .rounded(px(10.))
                     .bg(color(0x16181d))
                     .border_1()
-                    .border_color(color(theme::BORDER_STRONG))
+                    .border_color(color(theme::BORDER_SUBTLE))
                     .child(icon(Icon::Logo, color(theme::TEXT_BRIGHT)).size(px(24.))),
             )
             .child(
@@ -286,6 +286,7 @@ impl Workspace {
         let copied = self.id_copied;
         let formatted_id = identity::format_id(&self.my_id);
         let id_sel_key = selection_key(("home-id", &self.my_id));
+        let (status_color, status) = host_status(self.host_error.is_some(), self.hosting.is_some());
         card()
             .child(
                 div()
@@ -341,29 +342,14 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(dot(if self.host_error.is_some() {
-                        theme::RED
-                    } else if self.hosting.is_some() {
-                        theme::YELLOW
-                    } else {
-                        theme::GREEN
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme::UI_SMALL)
-                            .text_color(color(theme::MUTED))
-                            .child(if self.hosting.is_some() {
-                                "Sessão remota ativa neste computador."
-                            } else {
-                                "Pronto para receber conexões. Toda solicitação exige sua aprovação."
-                            }),
-                    ),
+                div().flex().items_center().gap(px(8.)).child(dot(status_color)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::UI_SMALL)
+                        .text_color(color(theme::MUTED))
+                        .child(status),
+                ),
             )
             .when_some(self.host_error.as_ref(), |d, e| d.child(error_line(e.clone())))
     }
@@ -380,7 +366,7 @@ impl Workspace {
         card()
             .child(section_title("Acessar outro computador"))
             .child(hint(
-                "Digite o ID de 9 dígitos exibido no outro computador. A pessoa de lá precisará aprovar.",
+                "Digite o ID de 9 dígitos exibido no outro computador. A pessoa de lá só precisa clicar em Aceitar.",
             ))
             .child(
                 div()
@@ -400,7 +386,7 @@ impl Workspace {
                             .rounded(px(6.))
                             .bg(color(theme::BG))
                             .border_1()
-                            .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                            .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER_STRONG }))
                             .cursor_text()
                             .text_size(px(15.))
                             .line_height(px(22.))
@@ -441,7 +427,7 @@ impl Workspace {
                         .rounded(px(8.))
                         .bg(color(theme::BG))
                         .border_1()
-                        .border_color(color(theme::ACCENT))
+                        .border_color(color(theme::BORDER))
                         .child(
                             div()
                                 .flex_1()
@@ -449,15 +435,14 @@ impl Workspace {
                                 .text_size(px(12.))
                                 .line_height(px(17.))
                                 .text_color(color(theme::MUTED))
-                                .child("Código de verificação — confirme que é idêntico na tela do outro computador:"),
+                                .child("Código desta conexão. Se quiser confirmar o computador, compare com o código de lá."),
                         )
                         .child(
                             div()
                                 .flex_none()
                                 .font_family(theme::code_family())
-                                .text_size(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(theme::TEXT_BRIGHT))
+                                .text_size(px(15.))
+                                .text_color(color(theme::TEXT))
                                 .child(verify),
                         ),
                 )
@@ -682,9 +667,9 @@ impl Workspace {
                     .child(div().min_w_0().ellipsis().child(format!("{} ({})", self.model_name(), EFFORTS[self.effort()]))),
             )
             .child(hint(if api {
-                "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."
+                "Cobrança por token. A leitura do cache custa 10% do preço de entrada. O app corta resultados grandes em cerca de 12 mil tokens e remove imagens antigas de ferramentas em lotes de 5, preservando as 3 mais recentes."
             } else {
-                "Usa o Claude Code instalado neste computador, com a sua conta do Claude. As ferramentas locais dele ficam desligadas: o Claude só age no computador remoto."
+                "Usa o login ou provedor configurado no Claude Code deste computador. Confira a cobrança no provedor. As ferramentas locais do CLI ficam desligadas."
             }))
             .when(!api && self.claude_online == Some(false), |d| {
                 d.child(
@@ -782,7 +767,7 @@ impl Workspace {
                             .rounded(px(6.))
                             .bg(color(theme::BG))
                             .border_1()
-                            .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                            .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER_STRONG }))
                             .cursor_text()
                             .text_size(theme::UI_TEXT)
                             .on_click(cx.listener(|this, _, window, cx| this.api_key_field.update(cx, |f, _| f.focus(window))))
@@ -869,11 +854,40 @@ impl Workspace {
                                     .ellipsis()
                                     .font_family(theme::code_family())
                                     .text_color(color(theme::TEXT))
-                                    .child(a.text.clone()),
+                                    .child(activity_label(a.state, &a.text)),
                             )
                     })),
             )
     }
+}
+
+fn host_status(error: bool, hosting: bool) -> (u32, &'static str) {
+    if hosting {
+        (theme::YELLOW, "Sessão remota ativa neste computador.")
+    } else if error {
+        (theme::RED, "Erro ao receber conexões.")
+    } else {
+        (theme::GREEN, "Pronto para receber conexões. Toda solicitação exige sua aprovação.")
+    }
+}
+
+fn activity_label(state: ActivityState, text: &str) -> String {
+    if state != ActivityState::Info {
+        if let Some((verb, detail)) = text.split_once(' ') {
+            let label = match verb {
+                "open" => "Abrir",
+                "browse" | "list" => "Listar",
+                "read" => "Ler",
+                "write" => "Escrever",
+                "edit" => "Editar",
+                "grep" => "Buscar texto",
+                "glob" => "Buscar arquivos",
+                _ => return text.to_string(),
+            };
+            return format!("{label} {detail}");
+        }
+    }
+    text.to_string()
 }
 
 fn card() -> gpui::Div {
@@ -925,4 +939,27 @@ fn error_line(text: String) -> AnyElement {
 
 fn dot(c: u32) -> impl IntoElement {
     div().size(px(8.)).flex_none().rounded_full().bg(color(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_status_puts_a_session_before_a_service_failure() {
+        assert_eq!(host_status(true, false), (theme::RED, "Erro ao receber conexões."));
+        assert_eq!(host_status(true, true), host_status(false, true));
+        assert_eq!(host_status(false, true).0, theme::YELLOW);
+        let (color, label) = host_status(false, false);
+        assert_eq!(color, theme::GREEN);
+        assert!(label.starts_with("Pronto"));
+    }
+
+    #[test]
+    fn localizes_only_operation_prefixes() {
+        assert_eq!(activity_label(ActivityState::Running, "browse  /a b"), "Listar  /a b");
+        assert_eq!(activity_label(ActivityState::Done, "open C:/open/ação"), "Abrir C:/open/ação");
+        assert_eq!(activity_label(ActivityState::Failed, "$ open a"), "$ open a");
+        assert_eq!(activity_label(ActivityState::Info, "open conectou"), "open conectou");
+    }
 }

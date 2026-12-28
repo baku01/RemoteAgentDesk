@@ -3,6 +3,7 @@ name = "rcd-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 # Installed updaters rely on this executable name inside Contents/MacOS.

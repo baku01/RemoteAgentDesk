@@ -2,6 +2,8 @@
 //! selectable Markdown, interactive collapsible tool cards, connected welcome state, and an
 //! integrated composer with model & reasoning effort controls.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,13 +16,12 @@ use serde_json::Value;
 
 use crate::highlight::Lang;
 use crate::icons::{icon, Icon};
-use crate::markdown::{highlighted_multiline, render_markdown};
+use crate::markdown::{highlighted_multiline, render_markdown, MarkdownCache};
 use crate::menus::{access_color, access_icon, Menu};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
-use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tooltip, Ellipsis as _};
+use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tab_stop, tooltip, Ellipsis as _};
 use crate::workspace::{bar, header_button, Workspace, EFFORTS};
-use rcd_core::protocol::Access;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -62,11 +63,14 @@ pub enum ThreadItem {
 }
 
 const PREVIEW_LINES: usize = 12;
+const ERROR_PREVIEW_LINES: usize = 6;
 
 /// The conversation and the virtualized list that displays it.
 pub struct Thread {
     items: Vec<ThreadItem>,
     list: ListState,
+    dirty: Cell<Option<usize>>,
+    markdown: RefCell<HashMap<usize, MarkdownCache>>,
 }
 
 impl Default for Thread {
@@ -74,6 +78,8 @@ impl Default for Thread {
         Self {
             items: Vec::new(),
             list: ListState::new(0, ListAlignment::Bottom, px(800.)),
+            dirty: Cell::default(),
+            markdown: RefCell::default(),
         }
     }
 }
@@ -87,6 +93,7 @@ impl Thread {
         let ix = self.items.len();
         self.items.push(item);
         self.list.splice(ix..ix, 1);
+        self.dirty.set(Some(ix));
     }
 
     /// Changes an item in place (streamed text/thinking, tool result, collapse toggle) and
@@ -94,13 +101,18 @@ impl Thread {
     pub fn update(&mut self, ix: usize, f: impl FnOnce(&mut ThreadItem)) {
         if let Some(item) = self.items.get_mut(ix) {
             f(item);
-            self.list.splice(ix..ix + 1, 1);
+            // Consecutive deltas before the next layout share one invalidation.
+            if self.dirty.replace(Some(ix)) != Some(ix) {
+                self.list.splice(ix..ix + 1, 1);
+            }
         }
     }
 
     pub fn clear(&mut self) {
         let len = self.items.len();
         self.items.clear();
+        self.dirty.set(None);
+        self.markdown.get_mut().clear();
         if len > 0 {
             self.list.splice(0..len, 0);
         }
@@ -125,6 +137,7 @@ impl Thread {
     }
 
     pub fn list_state(&self) -> ListState {
+        self.dirty.set(None);
         self.list.clone()
     }
 
@@ -281,17 +294,26 @@ impl Workspace {
         } else {
             let this = cx.entity().downgrade();
             let selection = self.selection.clone();
-            let items = list(remote.thread.list.clone(), move |ix, _, cx| {
+            let items = list(remote.thread.list_state(), move |ix, _, cx| {
                 let Some(workspace) = this.upgrade() else {
                     return div().into_any_element();
                 };
                 let ws = workspace.read(cx);
-                match ws.remote().and_then(|r| r.thread.items.get(ix)) {
+                let Some(thread) = ws.remote().map(|r| &r.thread) else {
+                    return div().into_any_element();
+                };
+                match thread.item(ix) {
                     Some(item) => div()
                         .px(px(18.))
                         .pt(px(if ix == 0 { 16. } else { 6. }))
                         .pb(px(8.))
-                        .child(render_item(ix, item, &this, &selection))
+                        .child(match item {
+                            ThreadItem::Assistant(text) => {
+                                let mut caches = thread.markdown.borrow_mut();
+                                render_assistant_message(ix, text, caches.entry(ix).or_default(), &this, &selection)
+                            }
+                            _ => render_item(ix, item, &this, &selection),
+                        })
                         .into_any_element(),
                     None => div().into_any_element(),
                 }
@@ -484,8 +506,8 @@ impl Workspace {
                 .id("stop")
                 .bg(color(theme::RED))
                 .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
-                .active(|s| s.opacity(0.7))
+                .hover(|s| s.bg(color(theme::RED_HOVER)))
+                .active(|s| s.bg(color(theme::RED_PRESSED)))
                 .tooltip(tooltip("Parar o Claude"))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .child(icon(Icon::Stop, color(theme::BG)).size(px(11.)))
@@ -495,13 +517,13 @@ impl Workspace {
                 .bg(color(if action_enabled { theme::ACCENT } else { theme::HOVER }))
                 .when(action_enabled, |d| {
                     d.cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .active(|s| s.opacity(0.7))
+                        .hover(|s| s.bg(color(theme::ACCENT_HOVER)))
+                        .active(|s| s.bg(color(theme::ACCENT_PRESSED)))
                         .tooltip(tooltip("Enviar mensagem (Enter)"))
                         .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))
                 })
                 .when(!action_enabled, |d| d.cursor_default())
-                .child(icon(Icon::ArrowUp, color(if action_enabled { 0x1b1d22 } else { theme::DIM })).size(px(14.)))
+                .child(icon(Icon::ArrowUp, color(if action_enabled { theme::BUTTON_INK } else { theme::DIM })).size(px(14.)))
         };
 
         div().flex_none().px(px(14.)).pt(px(6.)).pb(px(14.)).child(
@@ -514,8 +536,7 @@ impl Workspace {
                 .rounded(px(10.))
                 .bg(color(theme::ELEVATED))
                 .border_1()
-                .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
-                .when(closed, |d| d.opacity(0.55))
+                .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER_STRONG }))
                 // Image files dropped from Finder or Explorer are attached to the prompt.
                 .when(!closed, |d| {
                     d.drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.border_color(color(theme::ACCENT)).bg(color(theme::HOVER)))
@@ -606,7 +627,6 @@ impl Workspace {
             Menu::Effort => "composer-effort",
             Menu::Access => "composer-access",
         };
-        let warn_access = kind == Menu::Access && self.access == Access::FullAccess;
         let icon_color = match kind {
             Menu::Access => access_color(self.access),
             _ if open => theme::ACCENT,
@@ -614,16 +634,13 @@ impl Workspace {
         };
         let (bg, border, fg) = if open {
             (theme::HOVER_STRONG, theme::BORDER_STRONG, theme::TEXT_BRIGHT)
-        } else if warn_access {
-            (theme::WARNING_BG, theme::YELLOW, theme::YELLOW)
         } else {
             (theme::BAR, theme::BORDER, theme::MUTED)
         };
         div()
             .relative()
             .child(
-                div()
-                    .id(id)
+                tab_stop(div().id(id))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -643,7 +660,7 @@ impl Workspace {
                     .when(!open, |d| d.tooltip(tooltip(hint)))
                     .child(icon(glyph, color(icon_color)).size(px(12.)))
                     .child(value)
-                    .child(icon(Icon::ChevronDown, color(if warn_access { theme::YELLOW } else { theme::DIM })).size(px(10.)))
+                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(10.)))
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
             )
             .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, false)))
@@ -660,7 +677,7 @@ pub(crate) fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspac
             started_at,
             duration,
         } => render_thinking_block(ix, text, *finished, *collapsed, *started_at, *duration, ws, selection),
-        ThreadItem::Assistant(text) => render_assistant_message(ix, text, ws, selection),
+        ThreadItem::Assistant(text) => render_assistant_message(ix, text, &mut MarkdownCache::default(), ws, selection),
         ThreadItem::Notice { text, error } => render_notice(ix, text, *error, selection),
         // Right-aligned and as wide as its text, but never wider than the thread: in a narrow
         // pane the text wraps instead of running off the left edge.
@@ -717,7 +734,6 @@ fn render_user_message(
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
 ) -> AnyElement {
-    let copy_text = text.to_string();
     let sel_id = selection_key(("user", ix));
     let pictures = (!images.is_empty()).then(|| {
         div()
@@ -772,14 +788,19 @@ fn render_user_message(
                     d.child(SelectableText::new(sel_id, text.to_string(), selection.clone()))
                 }),
         )
-        .when(!copy_text.is_empty(), |d| {
-            d.child(copy_pill(("copy-user", ix), copy_text, "Mensagem copiada", ws))
+        .when(!text.is_empty(), |d| {
+            d.child(copy_pill(("copy-user", ix), text.len(), "Mensagem copiada", ws))
         })
         .into_any_element()
 }
 
-fn render_assistant_message(ix: usize, text: &str, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
-    let copy_text = text.to_string();
+fn render_assistant_message(
+    ix: usize,
+    text: &str,
+    cache: &mut MarkdownCache,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
     div()
         .id(("assistant-msg", ix))
         .group("msg")
@@ -802,9 +823,9 @@ fn render_assistant_message(ix: usize, text: &str, ws: &WeakEntity<Workspace>, s
                         .child(icon(Icon::Sparkle, color(theme::ACCENT)).size(px(12.)))
                         .child("Claude"),
                 )
-                .child(copy_pill(("copy-assistant", ix), copy_text, "Resposta copiada", ws)),
+                .child(copy_pill(("copy-assistant", ix), text.len(), "Resposta copiada", ws)),
         )
-        .child(render_markdown(ix, text, ws, selection))
+        .child(render_markdown(ix, text, cache, ws, selection))
         .into_any_element()
 }
 
@@ -835,10 +856,9 @@ fn render_thinking_block(
 
     let ws_toggle = ws.clone();
     let sel_id = selection_key(("thinking", ix));
-    let copy_text = text.to_string();
     let trimmed = text.trim();
     let preview_line = trimmed.lines().next().unwrap_or("");
-    let border_accent = if !finished { theme::PURPLE } else { theme::BORDER_STRONG };
+    let border_accent = if !finished { theme::PURPLE } else { theme::BORDER_SUBTLE };
 
     div()
         .id(("thinking-card", ix))
@@ -889,7 +909,7 @@ fn render_thinking_block(
                 })
                 .when(!collapsed || preview_line.is_empty(), |d| d.child(div().flex_1()))
                 .when(!trimmed.is_empty(), |d| {
-                    d.child(copy_pill(("copy-thinking", ix), copy_text, "Pensamento copiado", ws))
+                    d.child(copy_pill(("copy-thinking", ix), text.len(), "Pensamento copiado", ws))
                 })
                 .on_click(move |_, _, cx| {
                     let _ = ws_toggle.update(cx, |w, cx| w.toggle_thinking_collapsed(ix, cx));
@@ -931,7 +951,7 @@ pub fn usage_line(turn: &rcd_core::agent::Usage, requests: u32, conversation: &r
             .checked_div(input)
             .map(|percent| format!(" ({percent}% do cache)"))
             .unwrap_or_default();
-        format!("{} tokens de entrada{cached}, {} de saída", tokens(input), tokens(u.output))
+        format!("{}{cached}, {} de saída", input_tokens(input), tokens(u.output))
     };
     let requests = if requests == 1 {
         "1 pedido".to_string()
@@ -939,6 +959,14 @@ pub fn usage_line(turn: &rcd_core::agent::Usage, requests: u32, conversation: &r
         format!("{requests} pedidos")
     };
     format!("Turno: {}, {requests} · Conversa: {}", part(turn), part(conversation))
+}
+
+pub fn input_tokens(n: u64) -> String {
+    if n == 1 {
+        "1 token de entrada".into()
+    } else {
+        format!("{} tokens de entrada", tokens(n))
+    }
 }
 
 /// `850`, `12,3 mil`, `1,2 mi`.
@@ -978,7 +1006,14 @@ fn render_notice(ix: usize, text: &str, error: bool, selection: &Entity<TextSele
         .into_any_element()
 }
 
-fn copy_pill(id: impl Into<gpui::ElementId>, text: String, toast_msg: &'static str, ws: &WeakEntity<Workspace>) -> impl IntoElement {
+fn copy_prefix(item: &ThreadItem, len: usize) -> Option<&str> {
+    match item {
+        ThreadItem::User { text, .. } | ThreadItem::Assistant(text) | ThreadItem::Thinking { text, .. } => text.get(..len),
+        _ => None,
+    }
+}
+
+fn copy_pill(id: (&'static str, usize), len: usize, toast_msg: &'static str, ws: &WeakEntity<Workspace>) -> impl IntoElement {
     let ws = ws.clone();
     div()
         .id(id)
@@ -1001,9 +1036,12 @@ fn copy_pill(id: impl Into<gpui::ElementId>, text: String, toast_msg: &'static s
         .child("Copiar")
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            if ws.update(cx, |w, cx| w.copy_with_toast(text.clone(), toast_msg, cx)).is_err() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            }
+            let _ = ws.update(cx, |w, cx| {
+                let item = w.shown_thread_mut().and_then(|thread| thread.item(id.1));
+                if let Some(text) = item.and_then(|item| copy_prefix(item, len)).map(str::to_owned) {
+                    w.copy_with_toast(text, toast_msg, cx);
+                }
+            });
         })
 }
 
@@ -1248,7 +1286,7 @@ fn render_tool(
                             .rounded(px(5.))
                             .bg(color(theme::ELEVATED))
                             .border_1()
-                            .border_color(color(theme::BORDER_STRONG))
+                            .border_color(color(theme::BORDER_SUBTLE))
                             .shadow_md()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
@@ -1313,7 +1351,15 @@ fn render_tool(
                     selection,
                 ));
                 if !output.is_empty() {
-                    body = body.child(output_block(ix, output, state == ToolState::Failed, limit, expanded, ws, selection));
+                    body = body.child(output_block(
+                        ix,
+                        output,
+                        state == ToolState::Failed,
+                        PREVIEW_LINES,
+                        expanded,
+                        ws,
+                        selection,
+                    ));
                 }
             }
             "todo" => {
@@ -1321,12 +1367,20 @@ fn render_tool(
             }
             _ => {
                 if !output.is_empty() {
-                    body = body.child(output_block(ix, output, state == ToolState::Failed, limit, expanded, ws, selection));
+                    body = body.child(output_block(
+                        ix,
+                        output,
+                        state == ToolState::Failed,
+                        PREVIEW_LINES,
+                        expanded,
+                        ws,
+                        selection,
+                    ));
                 }
             }
         }
         if state == ToolState::Failed && !output.is_empty() && matches!(name, "edit" | "write") {
-            body = body.child(output_block(ix, output, true, 6, expanded, ws, selection));
+            body = body.child(output_block(ix, output, true, ERROR_PREVIEW_LINES, expanded, ws, selection));
         }
         card = card.child(body);
     }
@@ -1364,7 +1418,7 @@ fn expand_footer(ix: usize, hidden: usize, expanded: bool, ws: &WeakEntity<Works
     let label = if expanded {
         "Recolher".to_string()
     } else {
-        format!("Mostrar mais {hidden} linhas")
+        format!("Mostrar mais {}", crate::ui::line_count_label(hidden))
     };
     div()
         .id(("tool-more", ix))
@@ -1469,6 +1523,10 @@ fn code_snippet(
     frame.into_any_element()
 }
 
+fn diff_sides<'a>(old: &'a str, new: &'a str) -> [(&'static str, &'a str, u32); 2] {
+    [("Removido", old, theme::REMOVED_BG), ("Adicionado", new, theme::ADDED_BG)]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diff_block(
     ix: usize,
@@ -1484,7 +1542,7 @@ fn diff_block(
     let mut hidden = 0usize;
     let total_lines = old.lines().count().max(new.lines().count());
 
-    for (sub, (text, bg)) in [(old, theme::REMOVED_BG), (new, theme::ADDED_BG)].into_iter().enumerate() {
+    for (sub, (label, text, bg)) in diff_sides(old, new).into_iter().enumerate() {
         let (shown, rest) = preview(text, keep);
         hidden += rest;
         if shown.is_empty() {
@@ -1492,6 +1550,17 @@ fn diff_block(
         }
         let (joined, hl) = highlighted_multiline(lang, shown);
         let sel_id = selection_key(("tool-diff", ix, sub));
+        frame = frame.child(
+            div()
+                .px(px(10.))
+                .pt(px(4.))
+                .bg(color(bg))
+                .font_family(theme::ui_font())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(theme::UI_SMALL)
+                .text_color(color(theme::TEXT_BRIGHT))
+                .child(label),
+        );
         frame = frame.child(
             div()
                 .id(("tool-diff-scroll", ix * 10 + sub))
@@ -1509,6 +1578,11 @@ fn diff_block(
     frame.into_any_element()
 }
 
+fn output_preview(output: &str, keep: usize, expanded: bool) -> (&str, usize) {
+    let (short, extra) = preview(output, keep);
+    (if expanded { output } else { short }, extra)
+}
+
 fn output_block(
     ix: usize,
     output: &str,
@@ -1520,7 +1594,7 @@ fn output_block(
 ) -> AnyElement {
     let output = tidy_output(output);
     let output = output.as_str();
-    let (shown, hidden) = preview(output, keep);
+    let (shown, extra) = output_preview(output, keep, expanded);
     let sel_id = selection_key(("tool-out", ix));
     let text_color = color(if failed { theme::RED } else { theme::MUTED });
     let mut frame = code_frame(color(theme::BG)).text_size(px(12.5)).line_height(px(18.)).child(
@@ -1532,8 +1606,8 @@ fn output_block(
             .text_color(text_color)
             .child(SelectableText::new(sel_id, shown.to_string(), selection.clone()).nowrap()),
     );
-    if hidden > 0 || (expanded && output.lines().count() > PREVIEW_LINES) {
-        frame = frame.child(expand_footer(ix, hidden, expanded, ws));
+    if extra > 0 {
+        frame = frame.child(expand_footer(ix, extra, expanded, ws));
     }
     frame.into_any_element()
 }
@@ -1691,6 +1765,8 @@ mod tests {
         );
         assert_eq!(tokens(850), "850");
         assert_eq!(tokens(2_500_000), "2,5 mi");
+        assert_eq!(input_tokens(1), "1 token de entrada");
+        assert_eq!(input_tokens(2), "2 tokens de entrada");
     }
 
     #[test]
@@ -1702,6 +1778,62 @@ mod tests {
         assert_eq!(tidy_output(""), "");
         assert_eq!(tidy_output("\n\n"), "");
         assert_eq!(tidy_output("one"), "one");
+    }
+
+    #[test]
+    fn deltas_share_invalidation_and_copy_only_the_rendered_prefix() {
+        let mut thread = Thread::default();
+        thread.push(ThreadItem::Thinking {
+            text: String::new(),
+            finished: false,
+            collapsed: false,
+            started_at: Instant::now(),
+            duration: None,
+        });
+        thread.push(ThreadItem::Assistant(String::new()));
+        for ix in 0..2 {
+            let _ = thread.list_state();
+            assert_eq!(thread.dirty.get(), None);
+            for delta in ["  ação", "\r\n", "**texto**", "\t"] {
+                thread.update(ix, |item| match item {
+                    ThreadItem::Thinking { text, .. } | ThreadItem::Assistant(text) => text.push_str(delta),
+                    _ => unreachable!(),
+                });
+                assert_eq!(thread.dirty.get(), Some(ix));
+            }
+            let item = thread.item(ix).unwrap();
+            let full = "  ação\r\n**texto**\t";
+            assert_eq!(copy_prefix(item, "  ação".len()), Some("  ação"));
+            assert_eq!(copy_prefix(item, full.len()), Some(full));
+        }
+        thread.clear();
+        assert_eq!(thread.dirty.get(), None);
+    }
+
+    #[test]
+    fn diff_labels_stay_outside_the_selectable_content() {
+        for (old, new) in [("a", ""), ("", "b"), ("igual\na", "igual\nb")] {
+            let [removed, added] = diff_sides(old, new);
+            assert_eq!(removed, ("Removido", old, theme::REMOVED_BG));
+            assert_eq!(added, ("Adicionado", new, theme::ADDED_BG));
+        }
+    }
+
+    #[test]
+    fn edit_and_write_errors_expand_and_keep_the_collapse_footer() {
+        for count in [6, 7, 10, 13] {
+            let output = (1..=count).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+            for expanded in [false, true, false] {
+                let (shown, extra) = output_preview(&output, ERROR_PREVIEW_LINES, expanded);
+                assert_eq!(extra, count - 6);
+                assert_eq!(shown.lines().count(), if expanded { count } else { 6 });
+                if expanded {
+                    assert_eq!(shown, output);
+                }
+            }
+        }
+        assert_eq!(crate::ui::line_count_label(1), "1 linha");
+        assert_eq!(crate::ui::line_count_label(2), "2 linhas");
     }
 
     #[test]

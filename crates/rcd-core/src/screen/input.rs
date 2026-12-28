@@ -1,6 +1,8 @@
 //! Mouse and keyboard, through `enigo`. Positions are screen units: physical pixels on Windows
 //! (enigo switches the thread to per-monitor DPI awareness for them), points on macOS.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -10,10 +12,11 @@ use crate::protocol::{MouseButton, ScrollDirection};
 
 pub struct Input {
     enigo: Enigo,
+    allowed: Arc<AtomicBool>,
 }
 
 impl Input {
-    pub fn new() -> Result<Self> {
+    pub fn new(allowed: Arc<AtomicBool>) -> Result<Self> {
         let settings = Settings {
             // The app asks for its permissions at startup (`permissions`), not mid-session.
             open_prompt_to_get_permissions: false,
@@ -25,7 +28,7 @@ impl Input {
                  permission (System Settings → Privacy & Security)."
             )
         })?;
-        Ok(Self { enigo })
+        Ok(Self { enigo, allowed })
     }
 
     /// Puts the pointer at a screen position. On Windows through `SetCursorPos`: enigo 0.6.1
@@ -33,6 +36,7 @@ impl Input {
     /// misses on a second monitor; `SetCursorPos` takes the same physical pixels (the screen
     /// thread is per-monitor DPI aware) on any monitor, and posts the move apps react to.
     fn pointer(&mut self, x: i32, y: i32) -> Result<()> {
+        super::check(&self.allowed)?;
         #[cfg(windows)]
         {
             unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }.map_err(|e| anyhow!("moving the pointer: {e}"))?;
@@ -53,11 +57,11 @@ impl Input {
             MouseButton::Right => Button::Right,
             MouseButton::Middle => Button::Middle,
         };
-        for _ in 0..clicks.clamp(1, 3) {
+        repeat_clicks(&self.allowed, clicks, || {
             self.enigo.button(button, Direction::Click)?;
             pause(40);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Moves the pointer without clicking: hover menus, tooltips.
@@ -67,32 +71,35 @@ impl Input {
     }
 
     pub fn type_text(&mut self, text: &str) -> Result<()> {
-        // Line breaks as Enter, which every text field understands.
-        for (i, line) in text.split('\n').enumerate() {
-            if i > 0 {
-                self.enigo.key(Key::Return, Direction::Click)?;
+        type_chunks(&self.allowed, text, |chunk| {
+            match chunk {
+                Some(s) => self.enigo.text(s)?,
+                None => self.enigo.key(Key::Return, Direction::Click)?,
             }
-            let line = line.trim_end_matches('\r');
-            if !line.is_empty() {
-                self.enigo.text(line)?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Holds the modifiers, taps the last key, releases in reverse.
     pub fn keys(&mut self, combo: &str) -> Result<()> {
         let keys = parse_keys(combo)?.into_iter().map(physical).collect::<Result<Vec<_>>>()?;
         let (last, modifiers) = keys.split_last().ok_or_else(|| anyhow!("no key given"))?;
-        for k in modifiers {
+        let mut held = 0;
+        let pressed = modifiers.iter().try_for_each(|k| -> Result<()> {
+            super::check(&self.allowed)?;
             self.enigo.key(*k, Direction::Press)?;
-        }
-        let tapped = self.enigo.key(*last, Direction::Click);
-        for k in modifiers.iter().rev() {
+            held += 1;
+            Ok(())
+        });
+        let tapped = pressed.and_then(|()| {
+            super::check(&self.allowed)?;
+            self.enigo.key(*last, Direction::Click)?;
+            Ok(())
+        });
+        for k in modifiers[..held].iter().rev() {
             let _ = self.enigo.key(*k, Direction::Release);
         }
-        tapped?;
-        Ok(())
+        tapped
     }
 
     pub fn scroll(&mut self, at: Option<(i32, i32)>, direction: ScrollDirection, amount: i32) -> Result<()> {
@@ -108,6 +115,7 @@ impl Input {
             ScrollDirection::Right => (amount, Axis::Horizontal),
             ScrollDirection::Left => (-amount, Axis::Horizontal),
         };
+        super::check(&self.allowed)?;
         self.enigo.scroll(length, axis)?;
         Ok(())
     }
@@ -116,6 +124,7 @@ impl Input {
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
         self.pointer(from.0, from.1)?;
         pause(50);
+        super::check(&self.allowed)?;
         self.enigo.button(Button::Left, Direction::Press)?;
         let steps = 12;
         let mut moved = Ok(());
@@ -133,6 +142,32 @@ impl Input {
         released?;
         Ok(())
     }
+}
+
+fn repeat_clicks(allowed: &AtomicBool, clicks: u32, mut click: impl FnMut() -> Result<()>) -> Result<()> {
+    for _ in 0..clicks.clamp(1, 3) {
+        super::check(allowed)?;
+        click()?;
+    }
+    Ok(())
+}
+
+/// Keep even a single long line interruptible. None means an Enter keystroke.
+fn type_chunks(allowed: &AtomicBool, text: &str, mut send: impl FnMut(Option<&str>) -> Result<()>) -> Result<()> {
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            super::check(allowed)?;
+            send(None)?;
+        }
+        let mut rest = line.trim_end_matches('\r');
+        while !rest.is_empty() {
+            super::check(allowed)?;
+            let (chunk, next) = rest.split_at(rest.floor_char_boundary(32));
+            send(Some(chunk))?;
+            rest = next;
+        }
+    }
+    Ok(())
 }
 
 /// On macOS a character key becomes its fixed key code. For `Key::Unicode`, enigo 0.6 asks the
@@ -268,6 +303,40 @@ fn key(name: &str) -> Result<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revocation_stops_a_triple_click_after_the_first_click() {
+        let allowed = AtomicBool::new(true);
+        let mut count = 0;
+        let result = repeat_clicks(&allowed, 3, || {
+            count += 1;
+            allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn typing_stops_within_one_line_on_cancel_or_revocation() {
+        use std::sync::atomic::Ordering;
+
+        for revoke in [true, false] {
+            let allowed = AtomicBool::new(true);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut sent = Vec::new();
+            crate::tools::CANCELLED.sync_scope(cancelled.clone(), || {
+                let result = type_chunks(&allowed, &"日".repeat(100), |chunk| {
+                    sent.push(chunk.unwrap().to_string());
+                    allowed.store(!revoke, Ordering::SeqCst);
+                    cancelled.store(!revoke, Ordering::SeqCst);
+                    Ok(())
+                });
+                assert!(result.is_err());
+            });
+            assert_eq!(sent, ["日".repeat(10)]);
+        }
+    }
 
     #[test]
     fn parses_combinations() {

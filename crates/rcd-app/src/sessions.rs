@@ -12,7 +12,7 @@ use rcd_core::protocol::Image;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::thread::{render_item, Thread};
+use crate::thread::{render_item, Thread, ThreadItem};
 use crate::ui::{action_button, icon_button, spinner, tooltip, ButtonVariant, Ellipsis as _};
 use crate::workspace::{bar, header_button, ConnectState, Workspace};
 
@@ -48,6 +48,45 @@ pub fn preview(image: &Image) -> Option<Arc<gpui::Image>> {
     Some(Arc::new(gpui::Image::from_bytes(format, image.bytes()?)))
 }
 
+struct Transcript {
+    entries: Vec<history::Entry>,
+    pictures: Vec<(usize, Vec<Arc<gpui::Image>>)>,
+}
+
+impl Transcript {
+    fn prepare(messages: &[serde_json::Value]) -> Self {
+        let mut entries = history::transcript(messages);
+        let mut pictures = Vec::new();
+        for (ix, entry) in entries.iter_mut().enumerate() {
+            let images: Vec<_> = match entry {
+                history::Entry::User { images, .. } => images.drain(..).filter_map(|image| preview(&image)).collect(),
+                history::Entry::Tool { result: Some(result), .. } => {
+                    let image = result.image.take();
+                    image.as_ref().and_then(preview).into_iter().collect()
+                }
+                _ => continue,
+            };
+            if !images.is_empty() {
+                pictures.push((ix, images));
+            }
+        }
+        Self { entries, pictures }
+    }
+
+    fn into_thread(self) -> Thread {
+        // ListState belongs to the window. The heavy image decoding is already done.
+        let mut thread = Thread::from_transcript(self.entries);
+        for (ix, mut pictures) in self.pictures {
+            thread.update(ix, |item| match item {
+                ThreadItem::User { images, .. } => *images = pictures,
+                ThreadItem::Tool { image, .. } => *image = pictures.pop(),
+                _ => {}
+            });
+        }
+        thread
+    }
+}
+
 enum Source {
     File(PathBuf),
     Bytes(Vec<u8>),
@@ -77,6 +116,8 @@ impl Workspace {
     }
 
     pub fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        let connection = self.connection;
+        let conversation = self.conversation;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -85,7 +126,11 @@ impl Workspace {
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if this.connection == connection && this.conversation == conversation {
+                        this.attach_paths(paths, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -112,6 +157,8 @@ impl Workspace {
             }
         }
         let count = items.len();
+        let connection = self.connection;
+        let conversation = self.conversation;
         self.attaching += count;
         let work = self.rt.spawn_blocking(move || {
             items
@@ -133,6 +180,9 @@ impl Workspace {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let results = work.await.unwrap_or_else(|e| vec![Err(e.to_string())]);
             let _ = this.update(cx, |this, cx| {
+                if this.connection != connection || this.conversation != conversation {
+                    return;
+                }
                 this.attaching = this.attaching.saturating_sub(count);
                 let mut failed = None;
                 for result in results {
@@ -256,38 +306,92 @@ impl Workspace {
     // -----------------------------------------------------------------------------------------
     // Saved conversations
 
-    pub(crate) fn on_saved(&mut self, result: Result<SessionMeta, String>, cx: &mut Context<Self>) {
+    pub(crate) fn list_saved_sessions(&mut self, cx: &mut Context<Self>) {
+        let listing = self.rt.spawn_blocking(history::list);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(mut sessions) = listing.await {
+                let _ = this.update(cx, |this, cx| {
+                    sessions.retain(|m| !this.saved_sessions.iter().any(|saved| saved.id == m.id));
+                    this.saved_sessions.extend(sessions);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_saved(&mut self, title: &str, result: Result<SessionMeta, String>, current: bool, cx: &mut Context<Self>) {
         match result {
             Ok(meta) => {
-                if let ConnectState::Connected(remote) = &mut self.connect {
-                    remote.session_id = Some(meta.id.clone());
+                if current {
+                    if let Some(remote) = self.remote_mut() {
+                        remote.session_id = Some(meta.id.clone());
+                    }
                 }
                 self.saved_sessions.retain(|m| m.id != meta.id);
                 self.saved_sessions.insert(0, meta);
             }
             // A turn that never reached Claude leaves nothing to save.
             Err(e) if e.contains("ainda não tem mensagens") => {}
-            Err(e) => self.show_toast(format!("Não foi possível salvar a conversa: {e}"), theme::RED, cx),
+            Err(e) => self.show_toast(format!("Não foi possível salvar a conversa “{title}”: {e}"), theme::RED, cx),
         }
     }
 
     pub fn open_saved_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.load_conversation(id, None, cx);
+    }
+
+    pub(crate) fn restore_session(&mut self, host_id: &str, id: &str, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_mut() else { return };
+        if remote.info.id != host_id {
+            return;
+        }
+        remote.restoring = true;
+        remote.running = true;
+        self.load_conversation(id, Some(host_id.to_string()), cx);
+    }
+
+    fn load_conversation(&mut self, id: &str, host: Option<String>, cx: &mut Context<Self>) {
         let id = id.to_string();
-        let load = self
-            .rt
-            .spawn_blocking(move || history::load(&id).map(|(meta, messages)| (meta, history::transcript(&messages))));
+        let request = self.history_request.advance();
+        let connection = self.connection;
+        let conversation = self.conversation;
+        let resume = host.is_some();
+        let load = self.rt.spawn_blocking(move || {
+            let (meta, messages) = history::load(&id)?;
+            if meta.id != id || host.is_some_and(|host| host != meta.host_id) {
+                anyhow::bail!("a conversa não corresponde ao pedido");
+            }
+            let transcript = Transcript::prepare(&messages);
+            Ok::<_, anyhow::Error>((meta, transcript, resume.then_some(messages)))
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let loaded = load.await;
+            let loaded = load.await.map_err(anyhow::Error::from).and_then(|result| result);
             let _ = this.update(cx, |this, cx| {
+                if this.history_request != request || this.connection != connection || this.conversation != conversation {
+                    return;
+                }
+                if resume && this.remote().is_none_or(|r| !r.restoring || r.closed.is_some()) {
+                    return;
+                }
                 match loaded {
-                    Ok(Ok((meta, entries))) => {
+                    Ok((meta, transcript, Some(messages))) => this.restore_agent(meta, messages, transcript.into_thread(), cx),
+                    Ok((meta, transcript, None)) => {
+                        if !this.saved_sessions.iter().any(|m| m.id == meta.id) {
+                            return;
+                        }
                         this.history_view = Some(HistoryView {
                             meta,
-                            thread: Thread::from_transcript(entries),
+                            thread: transcript.into_thread(),
                         });
                     }
-                    Ok(Err(e)) => this.show_toast(format!("Não foi possível abrir a conversa: {e:#}"), theme::RED, cx),
-                    Err(e) => this.show_toast(format!("Não foi possível abrir a conversa: {e}"), theme::RED, cx),
+                    Err(e) => {
+                        if let Some(remote) = this.remote_mut() {
+                            remote.restoring = false;
+                            remote.running = false;
+                        }
+                        this.show_toast(format!("Não foi possível abrir a conversa: {e:#}"), theme::RED, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -296,23 +400,39 @@ impl Workspace {
     }
 
     pub fn close_saved_session(&mut self, cx: &mut Context<Self>) {
+        self.history_request.advance();
         self.history_view = None;
         self.selection.update(cx, |s, cx| s.clear(cx));
         cx.notify();
     }
 
     pub fn delete_saved_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        match history::delete(id) {
-            Ok(()) => {
-                self.saved_sessions.retain(|m| m.id != id);
-                if self.history_view.as_ref().is_some_and(|v| v.meta.id == id) {
-                    self.history_view = None;
+        self.history_request.advance();
+        let id = id.to_string();
+        let connection = self.connection;
+        let delete = self.rt.spawn_blocking(move || history::delete(&id).map(|()| id));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let result = delete.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(id) => {
+                        this.saved_sessions.retain(|m| m.id != id);
+                        if this.connection == connection {
+                            if this.history_view.as_ref().is_some_and(|v| v.meta.id == id) {
+                                this.history_view = None;
+                            }
+                            this.show_toast("Conversa apagada", theme::ACCENT, cx);
+                        }
+                    }
+                    Err(e) if this.connection == connection => {
+                        this.show_toast(format!("Não foi possível apagar a conversa: {e:#}"), theme::RED, cx);
+                    }
+                    Err(_) => {}
                 }
-                self.show_toast("Conversa apagada", theme::ACCENT, cx);
-            }
-            Err(e) => self.show_toast(format!("Não foi possível apagar a conversa: {e:#}"), theme::RED, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Connects to the conversation's computer; once accepted, the conversation continues there
@@ -603,7 +723,33 @@ fn when_label(then: u64, now: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::when_label;
+    use super::*;
+
+    #[test]
+    fn transcript_prepares_images_before_building_the_list() {
+        let messages = [
+            serde_json::json!({"role":"user","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}},
+                {"type":"text","text":"olá"}
+            ]}),
+            serde_json::json!({"role":"assistant","content":"resposta"}),
+            serde_json::json!({"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]}),
+            serde_json::json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"a","content":[
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"ZGVm"}}
+                ]}
+            ]}),
+        ];
+        let transcript = Transcript::prepare(&messages);
+        assert_eq!(transcript.pictures[0].1[0].bytes.as_slice(), b"abc");
+        assert_eq!(transcript.pictures[1].1[0].bytes.as_slice(), b"def");
+        let first = &transcript.entries[0];
+        assert!(matches!(first, history::Entry::User { images, .. } if images.is_empty()));
+        let thread = transcript.into_thread();
+        assert!(matches!(thread.item(0), Some(ThreadItem::User { images, .. }) if images.len() == 1));
+        assert!(matches!(thread.item(1), Some(ThreadItem::Assistant(s)) if s == "resposta"));
+        assert!(matches!(thread.item(2), Some(ThreadItem::Tool { image: Some(_), .. })));
+    }
 
     #[test]
     fn dates_read_relative_to_now() {

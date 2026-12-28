@@ -3,6 +3,7 @@ name = "rcd-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 # Everything that does not need a window: wire protocol, device identity, LAN discovery,
 # the host side (approval, remote tools, PTY) and the controller side (remote session and

@@ -70,6 +70,22 @@ fn parse_here(text: &str, id: &str) -> Option<(u16, [u8; 32])> {
 /// Looks for the host with `id` on every local IPv4 network (and on this machine), for up to
 /// `timeout`. Returns its session address and key.
 pub async fn discover(id: &str, discovery_port: u16, timeout: Duration) -> Result<Option<(SocketAddr, [u8; 32])>> {
+    let mut first = None;
+    discover_each(id, discovery_port, timeout, |addr, key| {
+        first = Some((addr, key));
+        true
+    })
+    .await?;
+    Ok(first)
+}
+
+/// Delivers answers as they arrive, until the caller returns true or the window closes.
+pub(crate) async fn discover_each(
+    id: &str,
+    discovery_port: u16,
+    timeout: Duration,
+    mut found: impl FnMut(SocketAddr, [u8; 32]) -> bool,
+) -> Result<()> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     socket.set_broadcast(true)?;
     let mut targets: Vec<SocketAddr> = vec![
@@ -108,14 +124,16 @@ pub async fn discover(id: &str, discovery_port: u16, timeout: Duration) -> Resul
             };
             let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
             if let Some((port, key)) = parse_here(text, id) {
-                return Ok(Some((SocketAddr::new(from.ip(), port), key)));
+                if found(SocketAddr::new(from.ip(), port), key) {
+                    return Ok(());
+                }
             }
         }
     }
     if cfg!(target_os = "macos") && network_sends_failed_with_no_route {
         anyhow::bail!(LOCAL_NETWORK_BLOCKED);
     }
-    Ok(None)
+    Ok(())
 }
 
 /// What to do when macOS blocks the local network for this app.
@@ -126,6 +144,48 @@ pub const LOCAL_NETWORK_BLOCKED: &str = "O macOS está bloqueando a rede local p
 mod tests {
     use super::*;
     use crate::identity::Identity;
+    use crate::net::{DhtMode, NetConfig, Node};
+
+    #[tokio::test]
+    async fn lan_tries_both_answers_without_cache_or_dht() {
+        let config = |discovery_port| NetConfig {
+            port: 0,
+            discovery_port,
+            stun_servers: Vec::new(),
+            dht: DhtMode::Off,
+            port_mapping: false,
+            host: false,
+            log: None,
+        };
+        for working_first in [false, true] {
+            let host = Node::start(Identity::generate(), config(None)).unwrap();
+            let mut incoming = host.take_incoming().unwrap();
+            let discovery = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dport = discovery.local_addr().unwrap().port();
+            let controller = Node::start(Identity::generate(), config(Some(dport))).unwrap();
+            let id = &host.identity().id;
+            let key = base64::engine::general_purpose::STANDARD.encode(host.identity().public_key());
+            let mut ports = [silent.local_addr().unwrap().port(), host.port()];
+            if working_first {
+                ports.reverse();
+            }
+            let serve = async {
+                let mut buf = [0; 256];
+                let (_, from) = discovery.recv_from(&mut buf).await.unwrap();
+                for port in [ports[0], ports[0], ports[1]] {
+                    let answer = format!("{HERE}{id} {port} {key}");
+                    discovery.send_to(answer.as_bytes(), from).await.unwrap();
+                }
+                incoming.recv().await.unwrap().await.unwrap()
+            };
+            let connect = controller.connect(id, |_| {});
+            let (_, result) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, connect) })
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap().conn.remote_address().port(), host.port());
+        }
+    }
 
     #[test]
     fn answers_must_carry_the_ids_key() {

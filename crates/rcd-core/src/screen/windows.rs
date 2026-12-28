@@ -11,6 +11,8 @@
 //! mouse, as cua-driver does: it works on covered windows and leaves the pointer alone.
 
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -39,6 +41,7 @@ pub fn dpi_aware() {
 }
 
 pub struct Tree {
+    allowed: Arc<AtomicBool>,
     automation: UIAutomation,
     cache: UICacheRequest,
     condition: UICondition,
@@ -49,7 +52,7 @@ pub struct Tree {
 impl Tree {
     /// Runs on the screen thread, which is per-monitor DPI aware (`dpi_aware`), so rectangles
     /// come in the physical pixels the mouse and `xcap` use.
-    pub fn new() -> Result<Self> {
+    pub fn new(allowed: Arc<AtomicBool>) -> Result<Self> {
         let automation = UIAutomation::new().context("starting UI Automation")?;
         let cache = automation.create_cache_request()?;
         for property in [
@@ -70,6 +73,7 @@ impl Tree {
         // The control view: what screen readers show, without layout-only panes.
         let condition = automation.get_control_view_walker()?.get_condition()?;
         Ok(Self {
+            allowed,
             automation,
             cache,
             condition,
@@ -92,6 +96,7 @@ impl Tree {
         let mut queue = VecDeque::from([root]);
         let (mut nodes, mut visited, mut truncated) = (Vec::new(), 0usize, false);
         while let Some(element) = queue.pop_front() {
+            super::check(&self.allowed)?;
             if visited >= MAX_VISITED || started.elapsed() > MAX_WALK_TIME {
                 truncated = true;
                 break;
@@ -117,16 +122,20 @@ impl Tree {
         let Some(element) = self.last.get(index) else { return Ok(false) };
         // A click selects a list item or tab; `Invoke` on one would open it (a double click).
         if let Ok(p) = element.get_pattern::<UISelectionItemPattern>() {
+            super::check(&self.allowed)?;
             return Ok(p.select().is_ok());
         }
         if let Ok(p) = element.get_pattern::<UITogglePattern>() {
+            super::check(&self.allowed)?;
             return Ok(p.toggle().is_ok());
         }
         if let Ok(p) = element.get_pattern::<UIInvokePattern>() {
-            return Ok(invoke(p));
+            return Ok(invoke(p, self.allowed.clone()));
         }
         if let Ok(p) = element.get_pattern::<UIExpandCollapsePattern>() {
-            let done = match p.get_state() {
+            let state = p.get_state();
+            super::check(&self.allowed)?;
+            let done = match state {
                 Ok(ExpandCollapseState::Expanded) => p.collapse(),
                 _ => p.expand(),
             };
@@ -142,6 +151,7 @@ impl Tree {
     /// Gives element `index` of the last read the keyboard focus (and its window the front).
     pub fn focus_element(&mut self, index: usize) -> Result<bool> {
         let Some(element) = self.last.get(index) else { return Ok(false) };
+        super::check(&self.allowed)?;
         Ok(element.set_focus().is_ok())
     }
 
@@ -152,9 +162,11 @@ impl Tree {
         // A minimized window takes the focus but stays on the taskbar.
         if window.minimized {
             if let Ok(p) = element.get_pattern::<UIWindowPattern>() {
+                super::check(&self.allowed)?;
                 let _ = p.set_window_visual_state(WindowVisualState::Normal);
             }
         }
+        super::check(&self.allowed)?;
         element.set_focus().context("bringing the window to the front")?;
         std::thread::sleep(Duration::from_millis(200));
         Ok(())
@@ -162,7 +174,7 @@ impl Tree {
 }
 
 /// `Invoke` on a helper thread, given up on after `INVOKE_WAIT` (see there).
-fn invoke(pattern: UIInvokePattern) -> bool {
+fn invoke(pattern: UIInvokePattern, allowed: Arc<AtomicBool>) -> bool {
     /// UI Automation objects live in the multithreaded apartment, where any thread of that
     /// apartment may use them; the helper joins it before touching the pattern.
     struct InApartment(UIInvokePattern);
@@ -176,10 +188,12 @@ fn invoke(pattern: UIInvokePattern) -> bool {
         }
     }
 
+    let cancelled = crate::tools::cancellation();
     let pattern = InApartment(pattern);
     let (done, wait) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("rcd-invoke".into()).spawn(move || {
-        let _ = done.send(pattern.invoke());
+        let active = allowed.load(std::sync::atomic::Ordering::SeqCst) && !cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = done.send(active && pattern.invoke());
     });
     if spawned.is_err() {
         return false;

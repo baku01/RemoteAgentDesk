@@ -6,44 +6,56 @@
 use std::ops::Range;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Entity, FontStyle, FontWeight, HighlightStyle, StrikethroughStyle, UnderlineStyle,
-    WeakEntity,
+    div, prelude::*, px, AnyElement, ClipboardItem, Entity, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle,
+    UnderlineStyle, WeakEntity,
 };
 
 use crate::highlight::{highlight_text, Lang};
 use crate::icons::{icon, Icon};
-use crate::selectable_text::{selection_key, SelectableText, TextSelection};
+use crate::selectable_text::{selection_key, Highlights, SelectableText, TextSelection};
 use crate::theme::{self, color};
 use crate::ui::Ellipsis as _;
 use crate::workspace::Workspace;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Block {
+pub enum Block<T = String> {
     Heading {
         level: u8,
-        text: String,
+        text: T,
     },
-    Paragraph(String),
+    Paragraph(T),
     ListItem {
         marker: String,
-        text: String,
+        text: T,
         indent: usize,
     },
-    Quote(String),
+    Quote(T),
     Code {
         lang_tag: String,
-        body: String,
+        body: T,
     },
     Rule,
     /// A GitHub table: the header row, then the body rows (each padded to the header's width).
     Table {
-        header: Vec<String>,
-        rows: Vec<Vec<String>>,
+        header: Vec<T>,
+        rows: Vec<Vec<T>>,
     },
 }
 
-pub fn parse_blocks(input: &str) -> Vec<Block> {
+#[cfg(test)]
+fn parse_blocks(input: &str) -> Vec<Block> {
+    parse_tail(input).0
+}
+
+#[derive(Default)]
+struct Boundary {
+    bytes: usize,
+    blocks: usize,
+}
+
+fn parse_tail(input: &str) -> (Vec<Block>, Boundary) {
     let mut blocks = Vec::new();
+    let mut stable = Boundary::default();
     let mut para = String::new();
     let mut quote = String::new();
     let mut code: Option<(String, String)> = None;
@@ -63,11 +75,22 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
         quote.clear();
     };
 
-    let lines: Vec<&str> = input.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let lines: Vec<&str> = input.split('\n').collect();
     let mut table: Option<(Vec<String>, Vec<Vec<String>>)> = None;
     let mut skip_delimiter = false;
 
-    for (line_ix, &line) in lines.iter().enumerate() {
+    let mut offset = 0;
+    for (line_ix, &raw) in lines.iter().enumerate() {
+        // Only restart between complete blocks. A pipe in an open paragraph may still
+        // become a table header when the delimiter arrives in the next delta.
+        if code.is_none() && table.is_none() && para.is_empty() && quote.is_empty() {
+            stable = Boundary {
+                bytes: offset,
+                blocks: blocks.len(),
+            };
+        }
+        offset += raw.len() + 1;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim_start();
 
         if skip_delimiter {
@@ -117,6 +140,10 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
         if let Some(rest) = trimmed.strip_prefix("```") {
             flush_para(&mut para, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
+            stable = Boundary {
+                bytes: offset - raw.len() - 1,
+                blocks: blocks.len(),
+            };
             code = Some((rest.trim().to_string(), String::new()));
             continue;
         }
@@ -182,7 +209,7 @@ pub fn parse_blocks(input: &str) -> Vec<Block> {
     }
     flush_quote(&mut quote, &mut blocks);
     flush_para(&mut para, &mut blocks);
-    blocks
+    (blocks, stable)
 }
 
 /// The cells of a table row (`| a | b |`), or `None` when the line is not one.
@@ -399,16 +426,106 @@ pub fn parse_inline(input: &str) -> (String, Vec<(Range<usize>, HighlightStyle)>
     (out, spans)
 }
 
+#[derive(Debug, PartialEq)]
+struct PreparedText {
+    source: SharedString,
+    plain: SharedString,
+    highlights: Highlights,
+}
+
+impl PreparedText {
+    fn new(source: String, (plain, spans): (String, Vec<(Range<usize>, HighlightStyle)>)) -> Self {
+        let same = source == plain;
+        let source = SharedString::from(source);
+        let plain = if same { source.clone() } else { plain.into() };
+        Self {
+            source,
+            plain,
+            highlights: spans.into(),
+        }
+    }
+
+    fn inline(source: String) -> Self {
+        let parsed = parse_inline(&source);
+        Self::new(source, parsed)
+    }
+
+    fn selectable(&self, id: u64, selection: &Entity<TextSelection>) -> SelectableText {
+        SelectableText::new(id, self.plain.clone(), selection.clone()).with_highlights(self.highlights.clone())
+    }
+}
+
+impl Block {
+    fn prepare(self) -> Block<PreparedText> {
+        match self {
+            Self::Heading { level, text } => Block::Heading {
+                level,
+                text: PreparedText::inline(text),
+            },
+            Self::Paragraph(text) => Block::Paragraph(PreparedText::inline(text)),
+            Self::ListItem { marker, text, indent } => Block::ListItem {
+                marker,
+                text: PreparedText::inline(text),
+                indent,
+            },
+            Self::Quote(text) => Block::Quote(PreparedText::inline(text)),
+            Self::Rule => Block::Rule,
+            Self::Table { header, rows } => {
+                let row = |cells: Vec<String>| cells.into_iter().map(PreparedText::inline).collect();
+                Block::Table {
+                    header: row(header),
+                    rows: rows.into_iter().map(row).collect(),
+                }
+            }
+            Self::Code { lang_tag, body } => {
+                let parsed = highlighted_multiline(Lang::from_fence(&lang_tag), &body);
+                Block::Code {
+                    lang_tag,
+                    body: PreparedText::new(body, parsed),
+                }
+            }
+        }
+    }
+}
+
+/// One append-only assistant message, retained until the conversation is cleared.
+#[derive(Default)]
+pub struct MarkdownCache {
+    len: usize,
+    stable: Boundary,
+    blocks: Vec<Block<PreparedText>>,
+}
+
+impl MarkdownCache {
+    fn update(&mut self, text: &str) {
+        if text.len() == self.len {
+            return;
+        }
+        let (tail, stable) = parse_tail(&text[self.stable.bytes..]);
+        self.blocks.truncate(self.stable.blocks);
+        self.blocks.extend(tail.into_iter().map(Block::prepare));
+        self.stable.bytes += stable.bytes;
+        self.stable.blocks += stable.blocks;
+        self.len = text.len();
+    }
+}
+
 /// Renders Markdown into GPUI elements where every text block and code fence is mouse-selectable.
-pub fn render_markdown(item_ix: usize, text: &str, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
-    let blocks = parse_blocks(text);
+pub fn render_markdown(
+    item_ix: usize,
+    text: &str,
+    cache: &mut MarkdownCache,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
+    cache.update(text);
+    let blocks = &cache.blocks;
     let mut elements: Vec<AnyElement> = Vec::with_capacity(blocks.len());
 
-    for (block_ix, block) in blocks.into_iter().enumerate() {
+    for (block_ix, block) in blocks.iter().enumerate() {
         let sel_id = selection_key(("md", item_ix, block_ix));
         let el = match block {
             Block::Heading { level, text } => {
-                let (plain, hl) = parse_inline(&text);
                 let (size, lh, pt) = match level {
                     1 => (px(18.), px(26.), px(6.)),
                     2 => (px(16.), px(24.), px(5.)),
@@ -421,67 +538,55 @@ pub fn render_markdown(item_ix: usize, text: &str, ws: &WeakEntity<Workspace>, s
                     .line_height(lh)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(theme::TEXT_BRIGHT))
-                    .child(SelectableText::new(sel_id, plain, selection.clone()).with_highlights(hl))
+                    .child(text.selectable(sel_id, selection))
                     .into_any_element()
             }
-            Block::Paragraph(text) => {
-                let (plain, hl) = parse_inline(&text);
-                div()
-                    .text_size(theme::PROSE_TEXT)
-                    .line_height(px(23.))
-                    .text_color(color(theme::TEXT))
-                    .child(SelectableText::new(sel_id, plain, selection.clone()).with_highlights(hl))
-                    .into_any_element()
-            }
-            Block::ListItem { marker, text, indent } => {
-                let (plain, hl) = parse_inline(&text);
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .pl(px(8. + indent as f32 * 16.))
-                    .text_size(theme::PROSE_TEXT)
-                    .line_height(px(23.))
-                    .child(div().flex_none().min_w(px(14.)).text_color(color(theme::ACCENT)).child(marker))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(color(theme::TEXT))
-                            .child(SelectableText::new(sel_id, plain, selection.clone()).with_highlights(hl)),
-                    )
-                    .into_any_element()
-            }
-            Block::Quote(text) => {
-                let (plain, hl) = parse_inline(&text);
-                div()
-                    .pl(px(12.))
-                    .py(px(4.))
-                    .border_l_2()
-                    .border_color(color(theme::ACCENT))
-                    .bg(color(theme::CARD))
-                    .rounded_r(px(4.))
-                    .text_size(theme::PROSE_TEXT)
-                    .line_height(px(22.))
-                    .text_color(color(theme::MUTED))
-                    .child(SelectableText::new(sel_id, plain, selection.clone()).with_highlights(hl))
-                    .into_any_element()
-            }
-            Block::Rule => div().w_full().h(px(1.)).my(px(4.)).bg(color(theme::BORDER)).into_any_element(),
-            Block::Table { header, rows } => render_table(item_ix, block_ix, &header, &rows, selection),
-            Block::Code { lang_tag, body } => {
-                let lang = Lang::from_fence(&lang_tag);
-                let label = if lang_tag.is_empty() { "código".to_string() } else { lang_tag };
-                render_selectable_code_card(
-                    sel_id,
-                    ("md-copy", item_ix * 1000 + block_ix),
-                    &label,
-                    lang,
-                    &body,
-                    None,
-                    ws,
-                    selection,
+            Block::Paragraph(text) => div()
+                .text_size(theme::PROSE_TEXT)
+                .line_height(px(23.))
+                .text_color(color(theme::TEXT))
+                .child(text.selectable(sel_id, selection))
+                .into_any_element(),
+            Block::ListItem { marker, text, indent } => div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .pl(px(8. + *indent as f32 * 16.))
+                .text_size(theme::PROSE_TEXT)
+                .line_height(px(23.))
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(px(14.))
+                        .text_color(color(theme::ACCENT))
+                        .child(marker.clone()),
                 )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(color(theme::TEXT))
+                        .child(text.selectable(sel_id, selection)),
+                )
+                .into_any_element(),
+            Block::Quote(text) => div()
+                .pl(px(12.))
+                .py(px(4.))
+                .border_l_2()
+                .border_color(color(theme::ACCENT))
+                .bg(color(theme::CARD))
+                .rounded_r(px(4.))
+                .text_size(theme::PROSE_TEXT)
+                .line_height(px(22.))
+                .text_color(color(theme::MUTED))
+                .child(text.selectable(sel_id, selection))
+                .into_any_element(),
+            Block::Rule => div().w_full().h(px(1.)).my(px(4.)).bg(color(theme::BORDER)).into_any_element(),
+            Block::Table { header, rows } => render_table(item_ix, block_ix, header, rows, selection),
+            Block::Code { lang_tag, body } => {
+                let label = if lang_tag.is_empty() { "código" } else { lang_tag };
+                let copy_id = ("md-copy", item_ix * 1000 + block_ix);
+                render_selectable_code_card(sel_id, copy_id, label, body, ws, selection)
             }
         };
         elements.push(el);
@@ -492,26 +597,31 @@ pub fn render_markdown(item_ix: usize, text: &str, ws: &WeakEntity<Workspace>, s
 
 /// A table whose columns share the width by how much text they hold, wrapping inside each
 /// cell instead of running off the pane.
-fn render_table(item_ix: usize, block_ix: usize, header: &[String], rows: &[Vec<String>], selection: &Entity<TextSelection>) -> AnyElement {
+fn render_table(
+    item_ix: usize,
+    block_ix: usize,
+    header: &[PreparedText],
+    rows: &[Vec<PreparedText>],
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
     let weights: Vec<f32> = (0..header.len())
         .map(|c| {
             let widest = std::iter::once(header.get(c))
                 .chain(rows.iter().map(|r| r.get(c)))
                 .flatten()
-                .map(|cell| cell.chars().count())
+                .map(|cell| cell.source.chars().count())
                 .max()
                 .unwrap_or(0);
             (widest as f32).clamp(4., 48.)
         })
         .collect();
-    let row = |row_ix: usize, cells: &[String], head: bool| {
+    let row = |row_ix: usize, cells: &[PreparedText], head: bool| {
         div()
             .flex()
             .w_full()
             .when(head, |d| d.bg(color(theme::BAR)))
             .when(row_ix > 0, |d| d.border_t_1().border_color(color(theme::BORDER)))
             .children(cells.iter().enumerate().map(|(c, cell)| {
-                let (plain, hl) = parse_inline(cell);
                 let sel_id = selection_key(("md-cell", item_ix, block_ix, row_ix, c));
                 let mut td = div()
                     .flex_basis(px(0.))
@@ -520,7 +630,7 @@ fn render_table(item_ix: usize, block_ix: usize, header: &[String], rows: &[Vec<
                     .py(px(6.))
                     .when(c > 0, |d| d.border_l_1().border_color(color(theme::BORDER)))
                     .when(head, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(color(theme::TEXT_BRIGHT)))
-                    .child(SelectableText::new(sel_id, plain, selection.clone()).with_highlights(hl));
+                    .child(cell.selectable(sel_id, selection));
                 td.style().flex_grow = Some(weights.get(c).copied().unwrap_or(4.));
                 td
             }))
@@ -566,26 +676,21 @@ pub fn highlighted_multiline(lang: Lang, text: &str) -> (String, Vec<(Range<usiz
 }
 
 /// Syntax-highlighted code block with a clean language header and a one-click Copy button.
-#[allow(clippy::too_many_arguments)]
-pub fn render_selectable_code_card(
+fn render_selectable_code_card(
     sel_id: u64,
     copy_id: impl Into<gpui::ElementId>,
     label: &str,
-    lang: Lang,
-    body: &str,
-    bg_override: Option<u32>,
+    body: &PreparedText,
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
 ) -> AnyElement {
-    let (joined, highlights) = highlighted_multiline(lang, body);
-    let copy_text = body.to_string();
+    let copy_text = body.source.clone();
     let ws_copy = ws.clone();
-    let bg = color(bg_override.unwrap_or(theme::CARD));
     div()
         .flex()
         .flex_col()
         .rounded(px(6.))
-        .bg(bg)
+        .bg(color(theme::CARD))
         .border_1()
         .border_color(color(theme::BORDER))
         .overflow_hidden()
@@ -629,10 +734,10 @@ pub fn render_selectable_code_card(
                         .child("Copiar")
                         .on_click(move |_, _, cx| {
                             if ws_copy
-                                .update(cx, |w, cx| w.copy_with_toast(copy_text.clone(), "Código copiado", cx))
+                                .update(cx, |w, cx| w.copy_with_toast(copy_text.to_string(), "Código copiado", cx))
                                 .is_err()
                             {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.to_string()));
                             }
                         }),
                 ),
@@ -647,11 +752,7 @@ pub fn render_selectable_code_card(
                 .text_size(theme::CODE_TEXT)
                 .line_height(theme::CODE_LINE)
                 .text_color(color(theme::TEXT))
-                .child(
-                    SelectableText::new(sel_id, joined, selection.clone())
-                        .with_highlights(highlights)
-                        .nowrap(),
-                ),
+                .child(body.selectable(sel_id, selection).nowrap()),
         )
         .into_any_element()
 }
@@ -659,6 +760,48 @@ pub fn render_selectable_code_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_blocks_match_full_parse_at_every_character_boundary() {
+        let input = "# Ação\r\n> citação\n> **fim**\ntexto\n| a | b |\n|---|:---:|\n| `á` | b \\| c |\n\n\
+                     - item\n---\n```rust\r\n\t/* é\n */ fn f() {}\r\n```\n**fim**\n\n```\naberto";
+        for step in [1, 3, 11] {
+            let mut cache = MarkdownCache::default();
+            let ends = input.char_indices().map(|(ix, _)| ix).step_by(step).chain([input.len()]);
+            for end in ends {
+                let prefix = &input[..end];
+                cache.update(prefix);
+                let expected = parse_blocks(prefix).into_iter().map(Block::prepare).collect::<Vec<_>>();
+                assert_eq!(cache.blocks, expected, "{prefix:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn closed_fence_reuses_highlights_and_preserves_copy_and_selection() {
+        let mut cache = MarkdownCache::default();
+        let mut input = String::from("```rust\r\n\tfn ação() {}\r\n```\n");
+        cache.update(&input);
+        let boundary = input.len();
+        let Block::Code { body, .. } = &cache.blocks[0] else {
+            panic!("missing code fence");
+        };
+        let source: &str = &body.source;
+        let plain: &str = &body.plain;
+        assert_eq!(source, "\tfn ação() {}");
+        assert_eq!(plain, "    fn ação() {}");
+        assert!(!body.highlights.is_empty());
+        let spans = body.highlights.clone();
+        for delta in ["a", "ç", "ão", "\n| A |", "\n|--|", "\n| B |"] {
+            input.push_str(delta);
+            cache.update(&input);
+            assert!(cache.stable.bytes >= boundary);
+            let Block::Code { body, .. } = &cache.blocks[0] else {
+                panic!("lost code fence");
+            };
+            assert!(std::rc::Rc::ptr_eq(&spans, &body.highlights));
+        }
+    }
 
     #[test]
     fn parses_headings_lists_quotes_rules_and_code() {

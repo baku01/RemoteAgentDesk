@@ -106,8 +106,8 @@ async fn fake_stun() -> String {
     addr
 }
 
-/// Accepts (or rejects) the next connection request, like a click in the dialog, and reports
-/// the verification code it showed.
+/// Accepts (or rejects) the next connection request and reports the verification code it showed.
+/// Unlike a click in the app, accepting leaves the screen out: the tests must not touch it.
 fn decide(
     events: mpsc::UnboundedReceiver<HostEvent>,
     accept: bool,
@@ -126,7 +126,8 @@ fn decide_with(
         while let Some(ev) = events.recv().await {
             match ev {
                 HostEvent::Incoming(req) => {
-                    assert_eq!(req.client_name, identity::machine_name());
+                    // A long name is cut (CI machines have those).
+                    assert!(identity::machine_name().starts_with(req.client_name.trim_end_matches('…')));
                     let _ = code_tx.send(req.code.clone());
                     match answer {
                         Some(screen) => req.accept(screen),
@@ -148,7 +149,7 @@ async fn connect(
     pair_controller: &Node,
     id: &str,
     statuses: &Statuses,
-) -> anyhow::Result<(RemoteSession, HostInfo, mpsc::UnboundedReceiver<SessionEvent>)> {
+) -> anyhow::Result<(RemoteSession, HostInfo, mpsc::Receiver<SessionEvent>)> {
     controller::connect(pair_controller, id, |s| statuses.lock().unwrap().push(s)).await
 }
 
@@ -287,7 +288,7 @@ async fn exercise_session(
     dir: &std::path::Path,
     session: RemoteSession,
     info: HostInfo,
-    mut session_events: mpsc::UnboundedReceiver<SessionEvent>,
+    mut session_events: mpsc::Receiver<SessionEvent>,
     mut events: mpsc::UnboundedReceiver<HostEvent>,
 ) {
     assert_eq!(info.root, dir.display().to_string());
@@ -377,6 +378,7 @@ async fn lan_session_runs_tools_terminal_and_can_be_ended() {
     assert!(statuses.lock().unwrap().contains(&ConnectStatus::Found { lan: true }));
     assert_eq!(Some(codes.recv().await.unwrap()), shown_code(&statuses));
     assert_eq!(session.code(), shown_code(&statuses).unwrap());
+    assert_eq!(session.access(), Access::FullAccess);
     exercise_session(pair, dir.path(), session, info, session_events, events).await;
 }
 
@@ -752,9 +754,9 @@ async fn agent_calls_the_anthropic_api_directly() {
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
 }
 
-/// Screen control is the host user's decision: refused in a session accepted without it, and
-/// refused again as soon as they take it back. No screen op runs here before that, so the test
-/// never touches the real screen.
+/// The host enforces what was accepted: the screen is refused in a session without it (the app
+/// always includes it), and refused again as soon as the host's user takes it back. No screen op
+/// runs here before that, so the test never touches the real screen.
 #[tokio::test]
 async fn screen_tools_need_the_hosts_permission_and_stop_when_taken_back() {
     use rcd_core::protocol::{Op, ScreenAction};
@@ -813,7 +815,7 @@ printf '%s\n' "$@" > "$here/args.txt"
 read -r init; printf '%s\n' "$init" > "$here/init.txt"
 read -r user; printf '%s\n' "$user" > "$here/user1.txt"
 echo '{"type":"system","subtype":"init","session_id":"S1","tools":["mcp__rcd__edit"]}'
-echo '{"type":"control_request","request_id":"c0","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}}}'
+echo '{"type":"control_request","request_id":"c0","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"fake-claude","version":"1"},"capabilities":{}}}}}'
 read -r r; printf '%s\n' "$r" > "$here/initialize.txt"
 echo '{"type":"control_request","request_id":"c1","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","method":"notifications/initialized"}}}'
 read -r r
@@ -915,7 +917,10 @@ async fn agent_drives_the_claude_code_cli() {
     let user = json_log("user1.txt");
     assert_eq!(user["type"], "user");
     assert_eq!(user["message"]["content"][0]["text"], "troque dois por 2");
-    assert_eq!(json_log("initialize.txt")["response"]["response"]["mcp_response"]["id"], 0);
+    let initialized = json_log("initialize.txt");
+    let rpc = &initialized["response"]["response"]["mcp_response"];
+    assert_eq!(rpc["id"], 0);
+    assert_eq!(rpc["result"]["protocolVersion"], "2025-11-25");
     let list = json_log("list.txt");
     assert_eq!(list["response"]["request_id"], "c2");
     let tools = list["response"]["response"]["mcp_response"]["result"]["tools"].as_array().unwrap();
