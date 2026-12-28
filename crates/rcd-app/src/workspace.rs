@@ -71,6 +71,40 @@ struct ResizeDrag {
     start_value: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Approval {
+    #[default]
+    Reject,
+    Screen,
+    Grant,
+    Accept,
+}
+
+impl Approval {
+    fn activation(self, event: &gpui::KeyDownEvent) -> Option<Self> {
+        let key = &event.keystroke;
+        let mods = &key.modifiers;
+        if event.is_held {
+            return None;
+        }
+        match key.key.as_str() {
+            "escape" => Some(Self::Reject),
+            "enter" | "space" if !mods.control && !mods.platform && !mods.alt && !mods.shift => Some(self),
+            _ => None,
+        }
+    }
+
+    fn step(self, back: bool, grant: bool) -> Self {
+        match (self, back) {
+            (Self::Reject, false) | (Self::Grant, true) => Self::Screen,
+            (Self::Screen, false) | (Self::Accept, true) if grant => Self::Grant,
+            (Self::Screen, false) | (Self::Grant, false) | (Self::Reject, true) => Self::Accept,
+            (Self::Accept, true) => Self::Screen,
+            (Self::Screen, true) | (Self::Accept, false) => Self::Reject,
+        }
+    }
+}
+
 pub enum ConnectState {
     Idle {
         error: Option<String>,
@@ -85,9 +119,25 @@ pub enum ConnectState {
     Connected(Box<Remote>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Generation(u64);
+
+impl Generation {
+    pub(crate) fn advance(&mut self) -> Self {
+        self.0 += 1;
+        *self
+    }
+
+    fn receive<T>(self, origin: Self, value: T) -> Option<T> {
+        (self == origin).then_some(value)
+    }
+}
+
 /// An accepted session with a remote host.
 pub struct Remote {
     pub session: RemoteSession,
+    _events: Task<()>,
+    pub(crate) restoring: bool,
     pub info: HostInfo,
     agent: mpsc::UnboundedSender<AgentCommand>,
     pub running: bool,
@@ -111,6 +161,7 @@ pub struct Remote {
 
 enum AgentCommand {
     Prompt {
+        conversation: Generation,
         text: String,
         /// Attached to the prompt, ready for the API (see `rcd_core::images`).
         images: Vec<Image>,
@@ -121,6 +172,7 @@ enum AgentCommand {
     Reset,
     /// Continue a saved conversation.
     Restore {
+        conversation: Generation,
         meta: SessionMeta,
         messages: Vec<serde_json::Value>,
     },
@@ -130,11 +182,11 @@ enum AgentCommand {
 enum Update {
     Host(HostEvent),
     Net(NetStatus),
-    Agent(AgentEvent),
-    TurnDone(Option<String>),
-    Session(SessionEvent),
+    Agent(Generation, AgentEvent),
+    TurnDone(Generation, Option<String>),
+    Restored(Generation),
     /// The conversation was saved after a turn, or could not be. Boxed: the largest variant.
-    Saved(Box<Result<SessionMeta, String>>),
+    Saved(Generation, Box<Result<SessionMeta, String>>),
 }
 
 pub struct Workspace {
@@ -148,6 +200,11 @@ pub struct Workspace {
     pub incoming: Option<ConnectionRequest>,
     /// The approval dialog's "let Claude see and use the screen" box; off for every request.
     pub approve_screen: bool,
+    approval: Approval,
+    approval_request: Generation,
+    modal_focus: FocusHandle,
+    approval_scroll: gpui::ScrollHandle,
+    previous_focus: Option<FocusHandle>,
     pub hosting: Option<String>,
     /// The current session may see and use this computer's screen.
     pub hosting_screen: bool,
@@ -174,6 +231,9 @@ pub struct Workspace {
     pub editor_focus: FocusHandle,
     pub find: FindState,
     pub connect: ConnectState,
+    pub(crate) connection: Generation,
+    pub(crate) conversation: Generation,
+    pub(crate) history_request: Generation,
     /// The models to choose from: what the service listed, or a fallback until it does.
     pub models: Vec<ModelInfo>,
     /// Why the service's list could not be had.
@@ -280,7 +340,6 @@ impl Workspace {
             .and_then(|e| EFFORTS.iter().position(|x| *x == e))
             .unwrap_or(DEFAULT_EFFORT);
         let menus = crate::menus::MenuState::new(window, cx);
-        let recent_hosts = recent_hosts::load();
 
         let mut this = Self {
             rt,
@@ -292,11 +351,16 @@ impl Workspace {
             host: None,
             incoming: None,
             approve_screen: false,
+            approval: Approval::default(),
+            approval_request: Generation::default(),
+            modal_focus: cx.focus_handle(),
+            approval_scroll: gpui::ScrollHandle::new(),
+            previous_focus: None,
             hosting: None,
             hosting_screen: false,
             host_log: Vec::new(),
             host_error: None,
-            recent_hosts,
+            recent_hosts: Vec::new(),
             claude,
             claude_online: None,
             claude_version: None,
@@ -310,6 +374,9 @@ impl Workspace {
             editor_focus: cx.focus_handle(),
             find,
             connect: ConnectState::Idle { error: None },
+            connection: Generation::default(),
+            conversation: Generation::default(),
+            history_request: Generation::default(),
             models: with_model(models::fallback(), &config.model),
             models_error: None,
             model: config.model,
@@ -332,7 +399,7 @@ impl Workspace {
             toast_seq: 0,
             _toast_reset: None,
             lightbox: None,
-            saved_sessions: history::list(),
+            saved_sessions: Vec::new(),
             show_all_sessions: false,
             history_view: None,
             resume_after_connect: None,
@@ -343,6 +410,8 @@ impl Workspace {
             _update_checks: None,
             _subscriptions: subscriptions,
         };
+        this.list_saved_sessions(cx);
+        this.list_recent_hosts(cx);
         this.start_host(window, cx);
         this.check_permissions(None, cx);
         this.check_claude_status(cx);
@@ -354,10 +423,11 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------
     // Tokio -> window
 
-    fn pump(&self, mut rx: mpsc::UnboundedReceiver<Update>, window: &mut Window, cx: &mut Context<Self>) {
+    fn pump(&self, mut rx: mpsc::UnboundedReceiver<Update>, origin: Option<Generation>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
             while let Some(update) = rx.recv().await {
-                if this.update_in(cx, |this, window, cx| this.apply(update, window, cx)).is_err() {
+                let result = this.update_in(cx, |this, window, cx| this.apply(update, origin, window, cx));
+                if result.is_err() {
                     break;
                 }
             }
@@ -365,13 +435,21 @@ impl Workspace {
         .detach();
     }
 
-    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal_only = matches!(update, Update::Session(SessionEvent::PtyOutput(_) | SessionEvent::PtyExit(_)));
+    fn apply(&mut self, update: Update, origin: Option<Generation>, window: &mut Window, cx: &mut Context<Self>) {
+        let connection = self.connection;
+        let conversation = self.conversation;
+        let current = |id| origin == Some(connection) && id == conversation;
         match update {
-            Update::Host(ev) => self.on_host_event(ev, window),
+            Update::Host(ev) => self.on_host_event(ev, window, cx),
             Update::Net(status) => self.net = status,
-            Update::Agent(ev) => self.on_agent_event(ev, cx),
-            Update::TurnDone(error) => {
+            Update::Agent(id, ev) if current(id) => self.on_agent_event(ev, cx),
+            Update::Restored(id) if current(id) => {
+                if let Some(remote) = self.remote_mut() {
+                    remote.restoring = false;
+                    remote.running = false;
+                }
+            }
+            Update::TurnDone(id, error) if current(id) => {
                 if let ConnectState::Connected(remote) = &mut self.connect {
                     remote.running = false;
                     // Close any thinking block that was interrupted mid-stream.
@@ -401,14 +479,11 @@ impl Workspace {
                         remote.turn_requests = 0;
                     }
                 }
-                self.composer.update(cx, |f, _| f.focus(window));
             }
-            Update::Session(ev) => self.on_session_event(ev, cx),
-            Update::Saved(result) => self.on_saved(*result, cx),
+            Update::Saved(id, result) => self.on_saved(*result, current(id), cx),
+            _ => return,
         }
-        if !terminal_only {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -663,22 +738,27 @@ impl Workspace {
                 }
             }
         });
-        self.pump(rx, window, cx);
+        self.pump(rx, None, window, cx);
         self.host = Some(handle);
         self.node = Some(node);
     }
 
-    fn on_host_event(&mut self, ev: HostEvent, window: &mut Window) {
+    fn on_host_event(&mut self, ev: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             HostEvent::Incoming(req) => {
                 if let Some(old) = self.incoming.replace(req) {
                     old.reject();
                 }
+                self.approval_request.advance();
+                self.approval = Approval::default();
+                self.approval_scroll = gpui::ScrollHandle::new();
                 self.approve_screen = false;
+                self.focus_modal(window, cx);
                 window.activate_window();
             }
             HostEvent::RequestWithdrawn { reason } => {
                 self.incoming = None;
+                self.restore_focus(window);
                 self.log_host(reason);
             }
             HostEvent::SessionStarted {
@@ -754,14 +834,71 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+    fn modal(&self) -> bool {
+        self.incoming.is_some() || self.lightbox.is_some()
+    }
+
+    fn focus_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize = None;
+        self.close_menu(window, cx);
+        if !self.modal_focus.is_focused(window) {
+            self.previous_focus = window.focused(cx);
+            window.focus(&self.modal_focus);
+        }
+    }
+
+    fn restore_focus(&mut self, window: &mut Window) {
+        if !self.modal() && self.modal_focus.is_focused(window) {
+            if let Some(previous) = self.previous_focus.take() {
+                window.focus(&previous);
+            } else {
+                window.blur();
+            }
+        }
+    }
+
+    fn modal_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if !self.modal_focus.is_focused(window) || event.is_held {
+            return;
+        }
+        let key = &event.keystroke;
+        if self.incoming.is_none() {
+            if matches!(key.key.as_str(), "escape" | "enter" | "space") {
+                self.close_lightbox(window, cx);
+            }
+            return;
+        }
+        let grant = self.approve_screen && !rcd_core::permissions::accessibility_allowed();
+        if key.key == "tab" {
+            self.approval = self.approval.step(key.modifiers.shift, grant);
+            if matches!(self.approval, Approval::Screen | Approval::Grant) {
+                self.approval_scroll.scroll_to_bottom();
+            } else {
+                self.approval_scroll.scroll_to_item(0);
+            }
+        } else if let Some(target) = self.approval.activation(event) {
+            match target {
+                Approval::Reject => self.decide_incoming(false, window, cx),
+                Approval::Accept => self.decide_incoming(true, window, cx),
+                Approval::Screen => self.approve_screen = !self.approve_screen,
+                Approval::Grant if grant => self.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx),
+                Approval::Grant => self.approval = Approval::Screen,
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lightbox.take().is_some() {
+            self.restore_focus(window);
             cx.notify();
         }
     }
 
-    pub fn decide_incoming(&mut self, accept: bool, cx: &mut Context<Self>) {
+    fn decide_incoming(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(req) = self.incoming.take() {
+            self.restore_focus(window);
             if accept {
                 req.accept(self.approve_screen)
             } else {
@@ -795,6 +932,22 @@ impl Workspace {
         self.start_connect(window, cx);
     }
 
+    fn list_recent_hosts(&self, cx: &mut Context<Self>) {
+        let connection = self.connection;
+        let hosts = self.rt.spawn_blocking(recent_hosts::load);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(hosts) = hosts.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.connection == connection {
+                        this.recent_hosts = hosts;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn remove_recent_host(&mut self, id: &str, cx: &mut Context<Self>) {
         recent_hosts::remove(id);
         self.recent_hosts.retain(|h| h.id != id);
@@ -802,7 +955,7 @@ impl Workspace {
     }
 
     pub fn start_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.connect, ConnectState::Connecting { .. } | ConnectState::Connected(_)) {
+        if self.modal() || matches!(self.connect, ConnectState::Connecting { .. } | ConnectState::Connected(_)) {
             return;
         }
         // Set again by `resume_saved_session` right after this, for its own connection only.
@@ -833,6 +986,8 @@ impl Workspace {
             return;
         };
         let (status_tx, mut status_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
+        let connection = self.connection.advance();
+        self.history_request.advance();
         let target = id.clone();
         let connecting = self.rt.spawn(async move {
             controller::connect(&node, &target, |s| {
@@ -861,6 +1016,9 @@ impl Workspace {
                 async move {
                     while let Some((status, code)) = status_rx.recv().await {
                         let _ = this.update(&mut cx, |this, cx| {
+                            if this.connection != connection {
+                                return;
+                            }
                             if let ConnectState::Connecting {
                                 status: s,
                                 verification_code,
@@ -877,6 +1035,9 @@ impl Workspace {
             };
             let (result, _) = join(connecting, status_pump).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.connection != connection {
+                    return;
+                }
                 match result {
                     Ok(Ok((session, info, events))) => this.connected(session, info, events, window, cx),
                     Ok(Err(e)) => {
@@ -905,6 +1066,7 @@ impl Workspace {
     pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
         if let ConnectState::Connecting { attempt, .. } = &self.connect {
             attempt.abort();
+            self.connection.advance();
         }
         self.resume_after_connect = None;
         self.connect = ConnectState::Idle { error: None };
@@ -920,11 +1082,32 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let session_tx = tx.clone();
-        self.rt.spawn(async move {
-            while let Some(ev) = events.recv().await {
-                if session_tx.send(Update::Session(ev)).is_err() {
+        let connection = self.connection;
+        self.conversation.advance();
+        let event_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let mut pending = None;
+            loop {
+                let event = match pending.take() {
+                    Some(event) => event,
+                    None => match events.recv().await {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
+                let event = terminal_batch(event, &mut pending, || events.try_recv().ok());
+                let output = matches!(event, SessionEvent::PtyOutput(_));
+                let applied = this.update(cx, |this, cx| {
+                    let Some(event) = this.connection.receive(connection, event) else {
+                        return false;
+                    };
+                    this.on_session_event(event, cx);
+                    true
+                });
+                if !matches!(applied, Ok(true)) {
                     break;
+                }
+                if output && matches!(pending, None | Some(SessionEvent::PtyOutput(_))) {
+                    cx.background_executor().timer(Duration::from_millis(1)).await;
                 }
             }
         });
@@ -935,10 +1118,12 @@ impl Workspace {
         config.effort = Some(EFFORTS[self.effort()].into());
         self.rt
             .spawn(agent_loop(Agent::new(config, &info), info.clone(), session.clone(), agent_rx, tx));
-        self.pump(rx, window, cx);
+        self.pump(rx, Some(connection), window, cx);
 
         let remote = Box::new(Remote {
             session,
+            _events: event_task,
+            restoring: false,
             tree: Tree::new(info.root.clone(), info.os == "Windows"),
             info,
             agent: agent_tx,
@@ -956,60 +1141,76 @@ impl Workspace {
         });
         let root = remote.info.root.clone();
         self.connect = ConnectState::Connected(remote);
+        self.history_request.advance();
         self.history_view = None;
         if let Some((host_id, session)) = self.resume_after_connect.take() {
             self.restore_session(&host_id, &session, cx);
         }
-        self.recent_hosts = recent_hosts::load();
         self.tree_filter.update(cx, |f, cx| f.set_text("", cx));
         self.find.open = false;
-        self.find.matches.clear();
+        self.find.clear();
         self.load_dir(root, cx);
         self.check_claude_status(cx);
-        self.composer.update(cx, |f, _| f.focus(window));
+        if self.modal() {
+            self.previous_focus = Some(self.composer.focus_handle(cx));
+        } else {
+            self.composer.update(cx, |f, _| f.focus(window));
+        }
     }
 
-    /// Continues saved conversation `id` in the session just opened, if it is with `host_id`
-    /// (see `resume_saved_session`): the thread shows it again and the agent picks it up.
-    fn restore_session(&mut self, host_id: &str, id: &str, cx: &mut Context<Self>) {
-        let loaded = history::load(id);
+    pub(crate) fn restore_agent(&mut self, meta: SessionMeta, messages: Vec<serde_json::Value>, thread: Thread, cx: &mut Context<Self>) {
+        let conversation = self.conversation;
         let Some(remote) = self.remote_mut() else { return };
-        if remote.info.id != host_id {
+        let text = format!("Conversa retomada: {}", meta.title);
+        let usage = meta.usage;
+        let id = meta.id.clone();
+        let command = AgentCommand::Restore {
+            conversation,
+            meta,
+            messages,
+        };
+        if remote.agent.send(command).is_err() {
+            remote.running = false;
+            remote.restoring = false;
+            self.show_toast("Não foi possível retomar a conversa.", theme::RED, cx);
             return;
         }
-        match loaded {
-            Ok((meta, messages)) => {
-                remote.thread = Thread::from_transcript(history::transcript(&messages));
-                remote.conversation_usage = meta.usage;
-                remote.session_id = Some(meta.id.clone());
-                let text = format!("Conversa retomada: {}", meta.title);
-                let _ = remote.agent.send(AgentCommand::Restore { meta, messages });
-                remote.thread.push(ThreadItem::Notice { text, error: false });
-                remote.thread.scroll_to_end();
-                self.show_toast("Conversa retomada", theme::GREEN, cx);
-            }
-            Err(e) => self.show_toast(format!("Não foi possível retomar a conversa: {e:#}"), theme::RED, cx),
-        }
+        remote.thread = thread;
+        remote.conversation_usage = usage;
+        remote.session_id = Some(id);
+        remote.thread.push(ThreadItem::Notice { text, error: false });
+        remote.thread.scroll_to_end();
+        self.show_toast("Conversa retomada", theme::GREEN, cx);
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.connection.advance();
+        self.conversation.advance();
+        self.attaching = 0;
+        self.attachments.clear();
         if let ConnectState::Connected(remote) = &self.connect {
             let _ = remote.agent.send(AgentCommand::Cancel);
+            // C3: remote.session.close();
         }
         self.find.open = false;
-        self.find.matches.clear();
+        self.find.clear();
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.connect = ConnectState::Idle { error: None };
+        self.list_recent_hosts(cx);
         cx.notify();
     }
 
     pub fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conversation.advance();
+        self.attaching = 0;
+        self.attachments.clear();
         let Some(remote) = self.remote_mut() else { return };
         if remote.running {
             let _ = remote.agent.send(AgentCommand::Cancel);
             remote.running = false;
         }
         let _ = remote.agent.send(AgentCommand::Reset);
+        remote.restoring = false;
         remote.thread.clear();
         remote.conversation_usage = Usage::default();
         remote.session_id = None;
@@ -1035,6 +1236,7 @@ impl Workspace {
     pub fn call_remote(&self, op: Op, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Outcome, &mut Context<Self>) + 'static) {
         let Some(remote) = self.remote() else { return };
         let session = remote.session.clone();
+        let connection = self.connection;
         let call = self.rt.spawn(async move { session.call(op).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = match call.await {
@@ -1043,6 +1245,9 @@ impl Workspace {
                 Err(e) => Outcome::err(e.to_string()),
             };
             let _ = this.update(cx, |this, cx| {
+                let Some(outcome) = this.connection.receive(connection, outcome) else {
+                    return;
+                };
                 done(this, outcome, cx);
                 cx.notify();
             });
@@ -1077,6 +1282,9 @@ impl Workspace {
     }
 
     pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() {
+            return;
+        }
         let text = self.composer.read(cx).text().trim().to_string();
         let (model, effort) = (self.model.clone(), EFFORTS[self.effort()].to_string());
         // Not while an attachment is still being prepared: it would go with the next prompt.
@@ -1086,6 +1294,7 @@ impl Workspace {
         if (text.is_empty() && !has_images) || attaching || remote.running || remote.closed.is_some() {
             return;
         }
+        let conversation = self.conversation;
         let attachments = std::mem::take(&mut self.attachments);
         let Some(remote) = self.remote_mut() else { return };
         remote.thread.push(ThreadItem::User {
@@ -1097,6 +1306,7 @@ impl Workspace {
         remote.turn_usage = Usage::default();
         remote.turn_requests = 0;
         let _ = remote.agent.send(AgentCommand::Prompt {
+            conversation,
             text: text.clone(),
             images: attachments.into_iter().map(|a| a.image).collect(),
             model,
@@ -1121,7 +1331,18 @@ impl Workspace {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if let Some(remote) = self.remote() {
+        if self.remote().is_some_and(|r| r.restoring) {
+            self.conversation.advance();
+            self.attaching = 0;
+            if let Some(remote) = self.remote_mut() {
+                remote.restoring = false;
+                remote.running = false;
+                let _ = remote.agent.send(AgentCommand::Reset);
+                remote.thread.clear();
+                remote.session_id = None;
+                remote.conversation_usage = Usage::default();
+            }
+        } else if let Some(remote) = self.remote() {
             if remote.running {
                 let _ = remote.agent.send(AgentCommand::Cancel);
             }
@@ -1224,6 +1445,17 @@ impl Workspace {
                 let picture = image.as_ref().and_then(crate::sessions::preview);
                 let found = remote.thread.rposition(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id));
                 if let Some(ix) = found {
+                    if let Some(ThreadItem::Tool { name, input, .. }) = remote.thread.item(ix) {
+                        if ok && name == "read" {
+                            if let Some(path) = input["path"].as_str() {
+                                let path = remote.tree.absolute(path);
+                                if remote.tabs.iter().any(|tab| tab.path == path && tab.differs_from_read(&output)) {
+                                    open = Some(path);
+                                    refresh_tree = true;
+                                }
+                            }
+                        }
+                    }
                     remote.thread.update(ix, |item| {
                         if let ThreadItem::Tool {
                             name,
@@ -1250,9 +1482,13 @@ impl Workspace {
             }
         }
         if let Some(path) = open {
-            self.open_file(&path, cx);
-        }
-        if refresh_tree {
+            if refresh_tree {
+                let parent = remote.tree.refresh_parent(&path);
+                self.load_dir(parent, cx);
+            }
+            self.show_file(&path, refresh_tree, cx);
+        } else if refresh_tree {
+            self.invalidate_files(cx);
             self.refresh_tree(cx);
         }
     }
@@ -1272,6 +1508,8 @@ impl Workspace {
             }
             SessionEvent::Closed(reason) => {
                 remote.running = false;
+                remote.restoring = false;
+                cx.notify();
                 remote.thread.push(ThreadItem::Notice {
                     text: format!("Sessão encerrada: {reason}"),
                     error: true,
@@ -1318,11 +1556,10 @@ impl Workspace {
     fn on_resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = &self.resize else { return };
         let dx = f32::from(ev.position.x - drag.start_x);
-        let viewport_w = f32::from(window.viewport_size().width).max(400.);
+        let viewport_w = f32::from(window.viewport_size().width);
         match drag.target {
             ResizeTarget::ThreadEditor => {
-                let tree_w = if self.panels.files { self.tree_width } else { 0. };
-                let avail = (viewport_w - tree_w).max(320.);
+                let (_, avail) = pane_widths(viewport_w, self.tree_width, true, self.panels.files);
                 self.thread_ratio = (drag.start_value + dx / avail).clamp(0.25, 0.78);
             }
             ResizeTarget::EditorTree => {
@@ -1331,6 +1568,18 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+const DIVIDER: f32 = 5.;
+const MIN_THREAD: f32 = 280.;
+const MIN_EDITOR: f32 = 300.;
+
+fn pane_widths(viewport: f32, tree: f32, editor: bool, files: bool) -> (f32, f32) {
+    let usable = viewport - DIVIDER * (editor as u8 + files as u8) as f32;
+    let min_main = MIN_THREAD + if editor { MIN_EDITOR } else { 0. };
+    let max_tree = (usable - min_main).max(0.);
+    let tree = if files { tree.min(max_tree) } else { 0. };
+    (tree, (usable - tree).max(min_main))
 }
 
 fn directories_home() -> std::path::PathBuf {
@@ -1368,6 +1617,25 @@ async fn join<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A:
     (ra.unwrap(), rb.unwrap())
 }
 
+const TERMINAL_BATCH_BYTES: usize = 64 * 1024;
+
+fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next: impl FnMut() -> Option<SessionEvent>) -> SessionEvent {
+    let SessionEvent::PtyOutput(mut data) = ev else { return ev };
+    for _ in 1..64 {
+        if data.len() >= TERMINAL_BATCH_BYTES {
+            break;
+        }
+        match next() {
+            Some(SessionEvent::PtyOutput(bytes)) if data.len() + bytes.len() <= TERMINAL_BATCH_BYTES => data.extend(bytes),
+            other => {
+                *pending = other;
+                break;
+            }
+        }
+    }
+    SessionEvent::PtyOutput(data)
+}
+
 /// Runs the agent for one remote session, and saves the conversation after every turn (see
 /// `history`), whatever way the turn ended.
 async fn agent_loop(
@@ -1386,14 +1654,20 @@ async fn agent_loop(
                 record = None;
                 continue;
             }
-            AgentCommand::Restore { meta, messages } => {
+            AgentCommand::Restore {
+                conversation,
+                meta,
+                messages,
+            } => {
                 agent.restore(messages);
                 agent.set_cli_session(meta.cli_session.clone());
                 record = Some(meta);
+                let _ = updates.send(Update::Restored(conversation));
                 continue;
             }
             AgentCommand::Cancel => continue,
             AgentCommand::Prompt {
+                conversation,
                 text,
                 images,
                 model,
@@ -1411,7 +1685,7 @@ async fn agent_loop(
                             if let AgentEvent::Usage(u) = &ev {
                                 usage.add(u);
                             }
-                            let _ = updates.send(Update::Agent(ev));
+                            let _ = updates.send(Update::Agent(conversation, ev));
                         }
                         usage
                     })
@@ -1442,13 +1716,13 @@ async fn agent_loop(
                         meta.cli_session = Some(id.to_string());
                     }
                     let saved = save_conversation(meta.clone(), agent.messages().to_vec()).await;
-                    let _ = updates.send(Update::Saved(Box::new(saved)));
+                    let _ = updates.send(Update::Saved(conversation, Box::new(saved)));
                 }
                 if reset_after {
                     agent.clear_history();
                     record = None;
                 }
-                if updates.send(Update::TurnDone(error)).is_err() {
+                if updates.send(Update::TurnDone(conversation, error)).is_err() {
                     break;
                 }
             }
@@ -1518,6 +1792,13 @@ pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, pr
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal = self.modal();
+        if self.incoming.is_some() && self.approval == Approval::Grant && rcd_core::permissions::accessibility_allowed() {
+            self.approval = Approval::Screen;
+        }
+        if modal {
+            self.focus_modal(window, cx);
+        }
         let title_bar = self.render_title_bar(window, cx);
         let body = if self.remote().is_some() {
             self.render_session(window, cx).into_any_element()
@@ -1532,23 +1813,23 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .size_full()
-            .key_context("Workspace")
-            .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
-            .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
-            .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
-            .on_action(cx.listener(|this, _: &EditorFind, window, cx| this.open_find(window, cx)))
-            .on_action(cx.listener(|this, _: &EditorCloseFind, window, cx| {
-                if this.lightbox.is_some() {
-                    this.close_lightbox(cx);
-                } else if this.incoming.is_some() {
-                    this.decide_incoming(false, cx);
-                } else if this.find.open {
-                    this.close_find(window, cx);
-                } else if this.menu.is_some() {
-                    this.close_menu(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &EditorCloseTab, _, cx| this.close_active_tab(cx)))
+            .when(!modal, |d| {
+                d.key_context("Workspace")
+                    .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
+                    .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
+                    .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
+                    .on_action(cx.listener(|this, _: &EditorFind, window, cx| this.open_find(window, cx)))
+                    .on_action(cx.listener(|this, _: &EditorCloseFind, window, cx| {
+                        if this.menu.is_some() {
+                            this.close_menu(window, cx);
+                        } else if this.find.open && this.file_visible() {
+                            this.close_find(window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(cx.listener(|this, _: &EditorCloseTab, _, cx| this.close_active_tab(cx)))
+            })
             .when(resizing, |d| {
                 d.cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_move(cx.listener(Self::on_resize_move))
@@ -1579,7 +1860,7 @@ impl Render for Workspace {
                 d.child(self.render_lightbox(img.clone(), cap.clone(), window, cx))
             })
             .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
-            .when_some(self.toast.as_ref(), |d, (id, msg, accent)| {
+            .when_some(self.toast.as_ref().filter(|_| !modal), |d, (id, msg, accent)| {
                 d.child(
                     div()
                         .absolute()
@@ -1596,7 +1877,7 @@ impl Workspace {
         let active = self.resize.as_ref().is_some_and(|r| r.target == target);
         div()
             .id(id)
-            .w(px(5.))
+            .w(px(DIVIDER))
             .h_full()
             .flex()
             .flex_none()
@@ -1605,10 +1886,13 @@ impl Workspace {
             .group("split")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     let start_value = match target {
                         ResizeTarget::ThreadEditor => this.thread_ratio,
-                        ResizeTarget::EditorTree => this.tree_width,
+                        ResizeTarget::EditorTree => {
+                            let width = f32::from(window.viewport_size().width);
+                            pane_widths(width, this.tree_width, this.panels.editor, true).0
+                        }
                     };
                     this.resize = Some(ResizeDrag {
                         target,
@@ -1632,13 +1916,8 @@ impl Workspace {
     fn render_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (show_editor, show_files) = (self.panels.editor, self.panels.files);
         let viewport_w = f32::from(window.viewport_size().width).max(600.);
-        let tree_w = if show_files { self.tree_width } else { 0. };
-        let main_w = (viewport_w - tree_w).max(320.);
-        let thread_w = if show_editor {
-            Some(px((main_w * self.thread_ratio).clamp(280., (main_w - 260.).max(280.))))
-        } else {
-            None
-        };
+        let (tree_w, main_w) = pane_widths(viewport_w, self.tree_width, show_editor, show_files);
+        let thread_w = show_editor.then(|| px((main_w * self.thread_ratio).clamp(MIN_THREAD, main_w - MIN_EDITOR)));
 
         let thread_pane = div()
             .flex()
@@ -1650,7 +1929,7 @@ impl Workspace {
             })
             .child(self.render_thread_pane(window, cx));
 
-        let tree_width = px(self.tree_width);
+        let tree_width = px(tree_w);
         div()
             .flex()
             .flex_1()
@@ -1682,6 +1961,9 @@ impl Workspace {
         let img_h = (window.viewport_size().height - px(140.)).clamp(px(200.), px(720.));
         div()
             .id("screenshot-lightbox")
+            .when(self.incoming.is_none(), |d| {
+                d.track_focus(&self.modal_focus).on_key_down(cx.listener(Self::modal_key))
+            })
             .absolute()
             .inset_0()
             .flex()
@@ -1691,7 +1973,7 @@ impl Workspace {
             .p(px(24.))
             .bg(gpui::hsla(0., 0., 0., 0.78))
             .occlude()
-            .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)))
             .child(enter(
                 div()
                     .id("lightbox-card")
@@ -1740,7 +2022,7 @@ impl Workspace {
                             .child(
                                 icon_button("close-lightbox", Icon::Close, false)
                                     .tooltip(tooltip("Fechar visualização (Esc)"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_lightbox(window, cx))),
                             ),
                     )
                     .child(
@@ -1775,7 +2057,9 @@ impl Workspace {
                     .bg(color(if on { theme::WARNING_BG } else { theme::HOVER }))
             })
             .active(|s| s.opacity(0.92))
+            .when(self.approval == Approval::Screen, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.approval = Approval::Screen;
                 this.approve_screen = !this.approve_screen;
                 cx.notify();
             }))
@@ -1846,6 +2130,7 @@ impl Workspace {
                                         .h(px(24.))
                                         .px(px(8.))
                                         .text_size(px(11.5))
+                                        .when(self.approval == Approval::Grant, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx);
@@ -1863,6 +2148,7 @@ impl Workspace {
         // measured at its real width, so the card is as tall as its wrapped text.
         let body = div()
             .id("approval-body")
+            .track_scroll(&self.approval_scroll)
             .flex()
             .flex_col()
             .gap(px(14.))
@@ -1931,6 +2217,7 @@ impl Workspace {
                 req.client_name
             )))
             .child(div().flex_none().child(self.render_screen_option(cx)));
+        let request = self.approval_request;
         let footer = div()
             .flex()
             .flex_none()
@@ -1940,10 +2227,28 @@ impl Workspace {
             .py(px(14.))
             .border_t_1()
             .border_color(color(theme::BORDER))
-            .child(button("reject", "Recusar (Esc)", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
-            .child(button("accept", "Aceitar acesso", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx))));
+            .child(
+                button("reject", "Recusar (Esc)", false)
+                    .when(self.approval == Approval::Reject, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.approval_request == request {
+                            this.decide_incoming(false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                button("accept", "Aceitar acesso", true)
+                    .when(self.approval == Approval::Accept, |d| d.border_2().border_color(color(theme::TEXT_BRIGHT)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.approval_request == request {
+                            this.decide_incoming(true, window, cx);
+                        }
+                    })),
+            );
         div()
-            .id("approval-backdrop")
+            .id(("approval-backdrop", self.approval_request.0 as usize))
+            .track_focus(&self.modal_focus)
+            .on_key_down(cx.listener(Self::modal_key))
             .absolute()
             .inset_0()
             .flex()
@@ -1977,6 +2282,80 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_replies_and_close_events_expire_even_for_the_same_host_and_root() {
+        let mut connection = Generation::default();
+        let a = connection.advance();
+        let listing = ("/src", "arquivo de A");
+        let closed = SessionEvent::Closed("fim de A".into());
+        connection.advance();
+        assert!(connection.receive(a, listing).is_none());
+        let b = connection.advance();
+        assert_eq!(connection.receive(b, ("/src", "B")), Some(("/src", "B")));
+        assert!(connection.receive(a, listing).is_none());
+        assert!(connection.receive(a, closed).is_none());
+        assert!(connection.receive(a, SessionEvent::PtyOutput(vec![1])).is_none());
+        assert_eq!(connection.receive(b, "resposta"), Some("resposta"));
+    }
+
+    #[test]
+    fn approval_starts_on_reject_and_tabs_wrap_in_both_directions() {
+        use Approval::*;
+        assert_eq!(Approval::default(), Reject);
+        let press = |key: &str, is_held| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held,
+        };
+        assert_eq!(Reject.activation(&press("enter", false)), Some(Reject));
+        assert_eq!(Accept.activation(&press("enter", true)), None);
+        assert_eq!(Accept.activation(&press("ctrl-enter", false)), None);
+        assert_eq!(Accept.activation(&press("escape", false)), Some(Reject));
+        assert_eq!(Accept.activation(&press("space", false)), Some(Accept));
+        for grant in [false, true] {
+            let mut target = Reject;
+            for next in [Screen, Grant, Accept, Reject] {
+                if next == Grant && !grant {
+                    continue;
+                }
+                assert_eq!(target.step(false, grant), next);
+                assert_eq!(next.step(true, grant), target);
+                target = next;
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_batches_respect_byte_limit_and_event_order() {
+        use SessionEvent::*;
+        let mut queue = [
+            PtyOutput(vec![2, 3]),
+            PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2]),
+            PtyExit(Some(0)),
+            Closed("fim".into()),
+        ]
+        .into_iter();
+        let mut pending = None;
+        let batch = terminal_batch(PtyOutput(vec![1]), &mut pending, || queue.next());
+        assert_eq!(batch, PtyOutput(vec![1, 2, 3]));
+        let batch = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert_eq!(batch, PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2]));
+        let exit = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert_eq!(exit, PtyExit(Some(0)));
+        assert_eq!(queue.next(), Some(Closed("fim".into())));
+    }
+
+    #[test]
+    fn narrow_panes_reserve_both_dividers_and_the_editor() {
+        for requested in [180., 252., 440.] {
+            let (tree, main) = pane_widths(900., requested, true, true);
+            assert_eq!(tree + main + 2. * DIVIDER, 900.);
+            assert!(tree <= requested);
+            assert!(main - MIN_THREAD >= MIN_EDITOR);
+        }
+        assert_eq!(pane_widths(900., 440., false, true), (440., 455.));
+        assert_eq!(pane_widths(900., 440., true, false), (0., 895.));
+    }
 
     #[test]
     fn effort_menu_default_is_the_agents() {

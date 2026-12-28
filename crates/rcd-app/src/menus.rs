@@ -53,6 +53,7 @@ pub struct OpenMenu {
 
 pub struct MenuState {
     focus: FocusHandle,
+    previous: Option<FocusHandle>,
     model_filter: Entity<TextField>,
     /// The rows, which scroll when the service lists many models.
     scroll: ScrollHandle,
@@ -81,6 +82,7 @@ impl MenuState {
         });
         Self {
             focus: cx.focus_handle(),
+            previous: None,
             model_filter,
             scroll: ScrollHandle::new(),
             openings: 0,
@@ -103,6 +105,9 @@ impl Workspace {
     pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
         self.panels.files = !self.panels.files;
         self.panels.files_shown += self.panels.files as usize;
+        if self.panels.files {
+            self.flush_tree(cx);
+        }
         cx.notify();
     }
 
@@ -144,6 +149,9 @@ impl Workspace {
                 return; // this click is the one that just closed it
             }
         }
+        if self.menu.is_none() {
+            self.menus.previous = window.focused(cx);
+        }
         if kind == Menu::Model {
             self.menus.model_filter.update(cx, |f, cx| f.set_text("", cx));
         }
@@ -165,7 +173,11 @@ impl Workspace {
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
-            // Back to where the user types next.
+            if let Some(previous) = self.menus.previous.take() {
+                window.focus(&previous);
+                cx.notify();
+                return;
+            }
             let field = if matches!(self.connect, ConnectState::Connected(_)) {
                 &self.composer
             } else {
