@@ -212,9 +212,7 @@ impl Workspace {
                                 "Retirar controle da tela",
                                 ButtonVariant::Warning,
                             )
-                            .tooltip(tooltip(
-                                "Impedir que a IA veja ou controle a tela, mantendo a sessão de arquivos",
-                            ))
+                            .tooltip(tooltip("Impedir que a IA veja ou controle a tela, mantendo a sessão de arquivos"))
                             .on_click(cx.listener(|this, _, _, cx| this.stop_screen_control(cx))),
                         )
                     })
