@@ -1,0 +1,15 @@
+[
+  {
+    "role": "user",
+    "content": "oi"
+  },
+  {
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Olá."
+      }
+    ]
+  }
+]

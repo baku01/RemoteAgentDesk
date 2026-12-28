@@ -1,0 +1,65 @@
+{
+  "version": "0.180.0",
+  "initialize": [[{ "home": true }]],
+  "account/read": [
+    [
+      {
+        "result": {
+          "account": { "type": "chatgpt", "email": "ana@example.com", "planType": "plus", "workspaceName": null },
+          "userId": "user-1",
+          "requiresOpenaiAuth": true,
+          "workspaceRouting": null
+        }
+      }
+    ]
+  ],
+  "model/list": [
+    [
+      {
+        "result": {
+          "data": [
+            {
+              "id": "test-codex",
+              "model": "test-codex",
+              "displayName": "Test Codex",
+              "description": "",
+              "hidden": false,
+              "isDefault": true,
+              "inputModalities": ["text", "image"],
+              "defaultReasoningEffort": "medium",
+              "supportedReasoningEfforts": [
+                { "reasoningEffort": "low", "description": "" },
+                { "reasoningEffort": "medium", "description": "" }
+              ]
+            },
+            {
+              "id": "test-text",
+              "model": "test-text",
+              "displayName": "Test Text",
+              "description": "",
+              "hidden": false,
+              "isDefault": false,
+              "inputModalities": ["text"],
+              "defaultReasoningEffort": "low",
+              "supportedReasoningEfforts": [{ "reasoningEffort": "low", "description": "" }]
+            }
+          ],
+          "nextCursor": null
+        }
+      }
+    ]
+  ],
+  "thread/start": [
+    [
+      {
+        "result": {
+          "isolatedDynamicTools": true,
+          "thread": { "id": "thread-1" },
+          "model": "test-codex",
+          "modelProvider": "openai",
+          "reasoningEffort": "medium"
+        }
+      }
+    ]
+  ]
+}

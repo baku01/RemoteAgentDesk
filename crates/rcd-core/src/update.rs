@@ -12,7 +12,8 @@
 //! to that signature; an executable swapped into the bundle would need re-signing on this Mac,
 //! which can only be ad hoc and would make every update a new app to those permissions.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
@@ -216,22 +217,51 @@ fn staging_path() -> Result<PathBuf> {
     )))
 }
 
-/// Starts the (updated) executable again; the caller then quits.
-pub fn restart() -> Result<()> {
+/// Starts the (updated) executable again. For when this process is done with everything they would
+/// share: the network port, the saved conversations and the Codex CLI's folder.
+pub struct Restart(Command);
+
+impl Restart {
+    pub fn start(mut self) -> Result<()> {
+        self.0.spawn()?;
+        Ok(())
+    }
+}
+
+/// Gets it ready. Fails if there is nothing to start, while the caller can still go on.
+pub fn restart() -> Result<Restart> {
+    let exe = std::env::current_exe()?;
+    startable(&exe)?;
     // Through LaunchServices: macOS then attributes the new process to the app itself, not to
     // this one, and checks the screen permissions against the new signature.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = macos::app_bundle() {
-        std::process::Command::new("open")
-            .arg("-n")
-            .arg(&bundle)
-            .arg("--args")
-            .args(std::env::args_os().skip(1))
-            .spawn()?;
-        return Ok(());
+        use std::os::unix::process::CommandExt as _;
+
+        let mut open = Command::new("open");
+        open.arg("-n").arg(&bundle).arg("--args").args(std::env::args_os().skip(1));
+        // This process ends right after: launchd may then kill what is left of its group.
+        open.process_group(0);
+        return Ok(Restart(open));
     }
-    let exe = std::env::current_exe()?;
-    std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn()?;
+    let mut command = Command::new(exe);
+    command.args(std::env::args_os().skip(1));
+    Ok(Restart(command))
+}
+
+fn startable(exe: &Path) -> Result<()> {
+    let file = std::fs::File::open(exe).with_context(|| format!("abrindo {}", exe.display()))?;
+    let info = file.metadata()?;
+    #[cfg(unix)]
+    let allowed = {
+        use std::os::unix::fs::PermissionsExt;
+        info.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let allowed = true;
+    if !info.is_file() || !allowed {
+        bail!("{} não é um executável", exe.display());
+    }
     Ok(())
 }
 
@@ -396,6 +426,20 @@ mod tests {
         assert!(select(release(CURRENT_VERSION, &all[..2]), true).is_none());
         // Never an older one.
         assert!(select(release("v0.0.1", &all), true).is_none());
+    }
+
+    #[test]
+    fn restarting_needs_something_to_start() {
+        assert!(startable(&std::env::current_exe().unwrap()).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(startable(dir.path()).is_err());
+        assert!(startable(&dir.path().join("gone")).is_err());
+        #[cfg(unix)]
+        {
+            let file = dir.path().join("text");
+            std::fs::write(&file, "x").unwrap();
+            assert!(startable(&file).is_err());
+        }
     }
 
     #[test]

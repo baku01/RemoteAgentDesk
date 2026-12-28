@@ -1,17 +1,20 @@
-//! The collapsible panes (editor and file tree) and the status bar's popover menus (model and
-//! thinking effort). A menu is driven by the mouse and the keyboard alike: arrows move one
-//! shared highlight, Enter picks, Esc or a click elsewhere closes.
+//! The collapsible panes (editor and file tree) and the message box's popover menus (service,
+//! model, thinking effort and access). A menu is driven by the mouse and the keyboard alike:
+//! arrows move one shared highlight, Enter picks, Esc or a click elsewhere closes.
 
 use std::time::{Duration, Instant};
 
 use gpui::{actions, div, prelude::*, px, Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, Window};
 
+use crate::home::experimental_mark;
 use crate::icons::{icon, Icon};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
+use crate::thread::effort_label;
 use crate::ui::{enter, menu_item, menu_title, popover};
-use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS};
+use crate::workspace::{ConnectState, Workspace};
 use rcd_core::agent::models::ModelInfo;
+use rcd_core::agent::{self, Backend};
 use rcd_core::protocol::Access;
 
 actions!(remote_agent_desk, [ToggleEditor, ToggleFiles]);
@@ -38,6 +41,7 @@ impl Default for Panels {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
+    Service,
     Model,
     Effort,
     Access,
@@ -115,7 +119,7 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------
     // Menus
 
-    /// The choices `kind` lists right now, as indices into `models` or `EFFORTS`.
+    /// The choices `kind` lists right now, as indices into what it lists.
     fn menu_entries(&self, kind: Menu, cx: &Context<Self>) -> Vec<usize> {
         match kind {
             Menu::Model => {
@@ -123,21 +127,26 @@ impl Workspace {
                 let matches = |m: &ModelInfo| m.id.contains(&filter) || m.name.to_lowercase().contains(&filter);
                 (0..self.models.len()).filter(|&i| matches(&self.models[i])).collect()
             }
-            // The default first, as Delta lists it.
-            Menu::Effort => std::iter::once(DEFAULT_EFFORT)
-                .chain((0..EFFORTS.len()).filter(|&i| i != DEFAULT_EFFORT))
-                .filter(|&i| self.accepts_effort(i))
-                .collect(),
+            Menu::Service => (0..Backend::OFFERED.len()).collect(),
+            Menu::Effort => (0..self.efforts().len()).collect(),
             Menu::Access => (0..Access::ALL.len()).collect(),
         }
     }
 
     fn current(&self, kind: Menu) -> usize {
-        match kind {
-            Menu::Model => self.models.iter().position(|m| m.id == self.model).unwrap_or(0),
-            Menu::Effort => self.effort(),
-            Menu::Access => Access::ALL.iter().position(|a| *a == self.access).unwrap_or(0),
-        }
+        let position = match kind {
+            Menu::Service => {
+                let backend = self.agent_config().backend;
+                Backend::OFFERED.iter().position(|b| *b == backend)
+            }
+            Menu::Model => self.models.iter().position(|m| m.id == self.model),
+            Menu::Effort => {
+                let effort = self.effort();
+                self.efforts().iter().position(|e| *e == effort)
+            }
+            Menu::Access => Access::ALL.iter().position(|a| *a == self.access),
+        };
+        position.unwrap_or(0)
     }
 
     pub fn toggle_menu(&mut self, kind: Menu, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,7 +176,7 @@ impl Workspace {
         });
         match kind {
             Menu::Model => self.menus.model_filter.update(cx, |f, _| f.focus(window)),
-            Menu::Effort | Menu::Access => window.focus(&self.menus.focus),
+            Menu::Service | Menu::Effort | Menu::Access => window.focus(&self.menus.focus),
         }
         cx.notify();
     }
@@ -230,7 +239,12 @@ impl Workspace {
                     self.model.clone_from(&model.id);
                 }
             }
-            Menu::Effort => self.effort_ix = choice,
+            Menu::Service => self.set_backend(Backend::OFFERED[choice], cx),
+            Menu::Effort => {
+                if let Some(effort) = self.efforts().get(choice) {
+                    self.chosen_effort = effort.map(String::from);
+                }
+            }
             Menu::Access => {
                 let next = Access::ALL[choice];
                 let changed = self.access != next;
@@ -254,7 +268,7 @@ impl Workspace {
             "up" => self.menu_move(-1, cx),
             "down" => self.menu_move(1, cx),
             // In the model menu Enter reaches the filter field first, which submits.
-            "enter" if matches!(kind, Some(Menu::Effort | Menu::Access)) => self.menu_confirm(window, cx),
+            "enter" if matches!(kind, Some(Menu::Service | Menu::Effort | Menu::Access)) => self.menu_confirm(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -265,6 +279,7 @@ impl Workspace {
         let menu = self.menu.as_ref().filter(|m| m.kind == kind)?;
         let current = self.current(kind);
         let entries = self.menu_entries(kind, cx);
+        let efforts = self.efforts();
         let rows = entries.iter().enumerate().map(|(pos, &choice)| {
             let label = match kind {
                 Menu::Model => {
@@ -277,9 +292,26 @@ impl Workspace {
                             d.child(div().text_color(color(theme::DIM)).child(model.id.clone()))
                         })
                 }
-                Menu::Effort => div().flex().gap(px(6.)).child(EFFORTS[choice]).when(choice == DEFAULT_EFFORT, |d| {
-                    d.child(div().text_color(color(theme::MUTED)).child("(padrão)"))
-                }),
+                Menu::Service => {
+                    let service = Backend::OFFERED[choice];
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(service_icon(service), color(theme::MUTED)).size(px(13.)))
+                        .child(service.name())
+                        .when(service.experimental(), |d| d.child(experimental_mark()))
+                }
+                Menu::Effort => {
+                    let effort = efforts[choice];
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(effort_label(effort))
+                        .when(effort == Some(agent::DEFAULT_EFFORT) && !efforts.contains(&None), |d| {
+                            d.child(div().text_color(color(theme::MUTED)).child("(padrão)"))
+                        })
+                }
                 Menu::Access => {
                     let mode = Access::ALL[choice];
                     div()
@@ -302,11 +334,20 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(kind, choice, window, cx)))
         });
 
-        let model_provider = if self.claude_config().backend == rcd_core::agent::Backend::Anthropic {
-            "Claude (API da Anthropic)"
-        } else {
-            "Claude (Claude Code CLI)"
-        };
+        // The home screen, where the account also is, does not show during a session.
+        let codex = kind == Menu::Service && self.agent_config().backend == Backend::CodexCli;
+        let account = codex.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .mt(px(4.))
+                .p(px(8.))
+                .border_t_1()
+                .border_color(color(theme::BORDER))
+                .child(self.codex_state().1)
+                .child(self.render_codex_account(cx))
+        });
         let body = popover()
             .id("menu")
             .track_focus(&self.menus.focus)
@@ -329,9 +370,10 @@ impl Workspace {
                             .child(icon(Icon::Search, color(theme::DIM)).size(px(13.)))
                             .child(div().flex_1().min_w_0().overflow_hidden().child(self.menus.model_filter.clone())),
                     )
-                    .child(menu_title(model_provider)),
+                    .child(menu_title(self.agent_config().backend.name())),
+                Menu::Service => d.w(px(270.)).child(menu_title("Serviço de IA")),
                 Menu::Effort => d.w(px(220.)).child(menu_title("Esforço de raciocínio")),
-                Menu::Access => d.w(px(270.)).child(menu_title("Acesso do Claude")),
+                Menu::Access => d.w(px(270.)).child(menu_title("Acesso da IA")),
             })
             .child(
                 div()
@@ -343,6 +385,7 @@ impl Workspace {
                     .track_scroll(&self.menus.scroll)
                     .children(rows),
             )
+            .children(account)
             .when_some(self.models_error.clone().filter(|_| kind == Menu::Model), |d, error| {
                 d.child(
                     div()
@@ -398,6 +441,14 @@ impl Workspace {
                 )
             });
         Some(enter(body, ("menu-enter", menu.id), 6.))
+    }
+}
+
+/// A program on this computer, or an API with its key.
+pub fn service_icon(service: Backend) -> Icon {
+    match service {
+        Backend::ClaudeCode | Backend::CodexCli => Icon::Terminal,
+        Backend::Anthropic | Backend::OpenAi => Icon::Key,
     }
 }
 

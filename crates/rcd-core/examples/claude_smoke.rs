@@ -55,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
     let printer = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
             match ev {
+                AgentEvent::Notice(t) => eprintln!("\n[notice] {t}"),
                 AgentEvent::TextDelta(t) => eprint!("{t}"),
                 AgentEvent::ThinkingStarted => eprint!("\n[thinking] "),
                 AgentEvent::ThinkingDelta(t) => eprint!("{t}"),

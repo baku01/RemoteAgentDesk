@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, PathPromptOptions, SharedString, WeakEntity, Window};
+use rcd_core::agent::models;
+use rcd_core::history::snapshot::{self, Conversation};
 use rcd_core::history::{self, SessionMeta};
 use rcd_core::images;
 use rcd_core::protocol::Image;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::thread::{render_item, Thread, ThreadItem};
+use crate::thread::{author_label, render_item, Thread, ThreadItem};
 use crate::ui::{action_button, icon_button, spinner, tooltip, ButtonVariant, Ellipsis as _};
 use crate::workspace::{bar, header_button, ConnectState, Workspace};
 
@@ -32,9 +34,10 @@ pub struct HistoryView {
 }
 
 /// An image attached to the next prompt.
+#[derive(Clone)]
 pub struct Attachment {
     pub name: String,
-    /// What Claude gets.
+    /// What the model gets.
     pub image: Image,
     /// What the composer and the thread show (the same bytes).
     pub preview: Arc<gpui::Image>,
@@ -49,15 +52,20 @@ pub fn preview(image: &Image) -> Option<Arc<gpui::Image>> {
 }
 
 struct Transcript {
-    entries: Vec<history::Entry>,
+    /// With who answered in that part of the conversation.
+    entries: Vec<(SharedString, history::Entry)>,
     pictures: Vec<(usize, Vec<Arc<gpui::Image>>)>,
 }
 
 impl Transcript {
-    fn prepare(messages: &[serde_json::Value]) -> Self {
-        let mut entries = history::transcript(messages);
+    fn prepare(conversation: &Conversation) -> Self {
+        let mut entries = Vec::new();
+        for (author, stretch) in conversation.stretches() {
+            let author = author_label(author.backend, &models::name(&author.model));
+            entries.extend(stretch.into_iter().map(|entry| (author.clone(), entry)));
+        }
         let mut pictures = Vec::new();
-        for (ix, entry) in entries.iter_mut().enumerate() {
+        for (ix, (_, entry)) in entries.iter_mut().enumerate() {
             let images: Vec<_> = match entry {
                 history::Entry::User { images, .. } => images.drain(..).filter_map(|image| preview(&image)).collect(),
                 history::Entry::Tool { result: Some(result), .. } => {
@@ -331,8 +339,6 @@ impl Workspace {
                 self.saved_sessions.retain(|m| m.id != meta.id);
                 self.saved_sessions.insert(0, meta);
             }
-            // A turn that never reached Claude leaves nothing to save.
-            Err(e) if e.contains("ainda não tem mensagens") => {}
             Err(e) => self.show_toast(format!("Não foi possível salvar a conversa “{title}”: {e}"), theme::RED, cx),
         }
     }
@@ -358,12 +364,13 @@ impl Workspace {
         let conversation = self.conversation;
         let resume = host.is_some();
         let load = self.rt.spawn_blocking(move || {
-            let (meta, messages) = history::load(&id)?;
+            let conversation = snapshot::open_in(&history::dir()?, &id)?;
+            let meta = conversation.index.meta.clone();
             if meta.id != id || host.is_some_and(|host| host != meta.host_id) {
                 anyhow::bail!("a conversa não corresponde ao pedido");
             }
-            let transcript = Transcript::prepare(&messages);
-            Ok::<_, anyhow::Error>((meta, transcript, resume.then_some(messages)))
+            let transcript = Transcript::prepare(&conversation);
+            Ok::<_, anyhow::Error>((meta, transcript, resume.then(|| Box::new(conversation))))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let loaded = load.await.map_err(anyhow::Error::from).and_then(|result| result);
@@ -375,7 +382,7 @@ impl Workspace {
                     return;
                 }
                 match loaded {
-                    Ok((meta, transcript, Some(messages))) => this.restore_agent(meta, messages, transcript.into_thread(), cx),
+                    Ok((_, transcript, Some(saved))) => this.restore_agent(saved, transcript.into_thread(), cx),
                     Ok((meta, transcript, None)) => {
                         if !this.saved_sessions.iter().any(|m| m.id == meta.id) {
                             return;
@@ -498,9 +505,10 @@ impl Workspace {
                                 .child(meta.title.clone()),
                         )
                         .child(div().ellipsis().text_size(px(11.)).text_color(color(theme::DIM)).child(format!(
-                            "{} · {turns} · {}",
+                            "{} · {turns} · {}{}",
                             meta.host_name,
-                            when_label(meta.updated_at, now)
+                            when_label(meta.updated_at, now),
+                            model_label(meta)
                         ))),
                 )
                 .when(!connecting, |d| {
@@ -593,11 +601,12 @@ impl Workspace {
         let meta = &view.meta;
         let id = meta.id.clone();
         let subtitle = format!(
-            "{} ({}) · {} · {}",
+            "{} ({}) · {} · {}{}",
             meta.host_name,
             meta.host_os,
             rcd_core::identity::format_id(&meta.host_id),
-            when_label(meta.updated_at, history::now())
+            when_label(meta.updated_at, history::now()),
+            model_label(meta)
         );
         // Lined up with the conversation's column below it.
         let header_row = div()
@@ -702,6 +711,14 @@ fn read_image_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// ` · Opus 5.5`: tells a conversation from its copy with another service.
+fn model_label(meta: &SessionMeta) -> String {
+    match meta.model.as_str() {
+        "" => String::new(),
+        model => format!(" · {}", models::name(model)),
+    }
+}
+
 /// `agora`, `há 5 min`, `há 3 h`, `ontem`, `há 4 dias`, `há 2 semanas`, `há 3 meses`.
 fn when_label(then: u64, now: u64) -> String {
     let secs = now.saturating_sub(then);
@@ -723,11 +740,22 @@ fn when_label(then: u64, now: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rcd_core::agent::Backend;
+    use rcd_core::history::snapshot::Index;
+
     use super::*;
 
     #[test]
     fn transcript_prepares_images_before_building_the_list() {
-        let messages = [
+        let host = rcd_core::protocol::HostInfo {
+            id: "123456789".into(),
+            name: "pc".into(),
+            os: "Windows".into(),
+            root: "C:\\".into(),
+            shell: "powershell".into(),
+            screen: false,
+        };
+        let messages = vec![
             serde_json::json!({"role":"user","content":[
                 {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}},
                 {"type":"text","text":"olá"}
@@ -740,14 +768,24 @@ mod tests {
                 ]}
             ]}),
         ];
-        let transcript = Transcript::prepare(&messages);
+        let mut index = Index::new(SessionMeta::new(&host, "olá", 1, "m"), Backend::Anthropic, None);
+        index.answered_by(0, Backend::Anthropic, "claude-opus-5-5");
+        let transcript = Transcript::prepare(&Conversation {
+            index,
+            messages,
+            native: None,
+            recovered: false,
+        });
         assert_eq!(transcript.pictures[0].1[0].bytes.as_slice(), b"abc");
         assert_eq!(transcript.pictures[1].1[0].bytes.as_slice(), b"def");
-        let first = &transcript.entries[0];
+        let (_, first) = &transcript.entries[0];
         assert!(matches!(first, history::Entry::User { images, .. } if images.is_empty()));
         let thread = transcript.into_thread();
         assert!(matches!(thread.item(0), Some(ThreadItem::User { images, .. }) if images.len() == 1));
-        assert!(matches!(thread.item(1), Some(ThreadItem::Assistant(s)) if s == "resposta"));
+        let Some(ThreadItem::Assistant { text, author }) = thread.item(1) else {
+            panic!("no answer");
+        };
+        assert_eq!((text.as_str(), author.as_ref()), ("resposta", "Claude · Opus 5.5"));
         assert!(matches!(thread.item(2), Some(ThreadItem::Tool { image: Some(_), .. })));
     }
 

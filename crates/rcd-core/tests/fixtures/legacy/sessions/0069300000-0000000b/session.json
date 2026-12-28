@@ -1,0 +1,19 @@
+{
+  "id": "0069300000-0000000b",
+  "title": "o que tem na foto?",
+  "host_id": "123456789",
+  "host_name": "pc",
+  "host_os": "Windows",
+  "root": "C:\\work",
+  "model": "claude-opus-5-5",
+  "created_at": 1764753408,
+  "updated_at": 1764753468,
+  "turns": 1,
+  "usage": {
+    "input": 12,
+    "cache_read": 3000,
+    "cache_write": 200,
+    "output": 345
+  },
+  "cli_session": "11111111-2222-4333-8444-555555555555"
+}

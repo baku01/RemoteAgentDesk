@@ -2,20 +2,29 @@
 //! discovery or through a local DHT, and the agent loop against a fake Messages endpoint that
 //! speaks the Anthropic SSE format and a fake Claude Code CLI that speaks its stream-json.
 
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use rcd_core::access::Access;
-use rcd_core::agent::{Agent, AgentConfig, AgentEvent, Backend};
+use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings, Target, ToolRunner, Usage};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
+use rcd_core::history::{self, Entry};
 use rcd_core::host::{self, HostConfig, HostEvent};
 use rcd_core::identity::{self, Identity};
 use rcd_core::net::{self, rendezvous::Rendezvous, DhtMode, NetConfig, Node};
-use rcd_core::protocol::{HostInfo, Op};
+use rcd_core::protocol::{HostInfo, Image, Op};
+use rcd_core::tools::Outcome;
 use rcd_core::transfer::{self, Progress};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+mod support {
+    pub mod http;
+}
+
+use support::http::fake_api;
 
 /// Every step is bounded, so a regression fails with the step's name instead of hanging.
 async fn step<T>(name: &str, fut: impl std::future::Future<Output = T>) -> T {
@@ -517,54 +526,6 @@ async fn fake_messages(replies: Vec<String>) -> (String, mpsc::UnboundedReceiver
     (url, rx)
 }
 
-/// Answers each request with the next `(status, body)`, SSE when 200, and records the request
-/// head (lowercased) and body.
-async fn fake_api(replies: Vec<(u16, String)>) -> (String, mpsc::UnboundedReceiver<(String, Value)>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        for (status, reply) in replies {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let body = loop {
-                let mut chunk = [0u8; 8192];
-                let n = s.read(&mut chunk).await.unwrap();
-                buf.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&buf).to_string();
-                if let Some(h) = text.find("\r\n\r\n") {
-                    let len: usize = text[..h]
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap())
-                        })
-                        .unwrap();
-                    if buf.len() >= h + 4 + len {
-                        break buf[h + 4..h + 4 + len].to_vec();
-                    }
-                }
-            };
-            let text = String::from_utf8_lossy(&buf).to_string();
-            let request_head = text[..text.find("\r\n\r\n").unwrap()].to_ascii_lowercase();
-            tx.send((request_head, serde_json::from_slice(&body).unwrap())).unwrap();
-            let head = if status == 200 {
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_string()
-            } else {
-                format!(
-                    "HTTP/1.1 {status} Busy\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    reply.len()
-                )
-            };
-            s.write_all(head.as_bytes()).await.unwrap();
-            s.write_all(reply.as_bytes()).await.unwrap();
-            s.shutdown().await.unwrap();
-        }
-    });
-    (url, rx)
-}
-
 fn sse(events: &[Value]) -> String {
     events
         .iter()
@@ -607,8 +568,10 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
     let mut agent = Agent::new(
         AgentConfig {
             backend: Backend::Anthropic,
-            base_url: url,
-            api_key: Some("sk-ant-test".into()),
+            target: Target::Http {
+                base_url: url,
+                api_key: Some("sk-ant-test".into()),
+            },
             model: "claude-opus-5-5".into(),
             effort: Some("high".into()),
         },
@@ -690,8 +653,10 @@ async fn agent_calls_the_anthropic_api_directly() {
     let mut agent = Agent::new(
         AgentConfig {
             backend: Backend::Anthropic,
-            base_url: url,
-            api_key: Some("sk-ant-test".into()),
+            target: Target::Http {
+                base_url: url,
+                api_key: Some("sk-ant-test".into()),
+            },
             model: "claude-opus-5-5".into(),
             effort: Some("medium".into()),
         },
@@ -741,8 +706,10 @@ async fn agent_calls_the_anthropic_api_directly() {
     let mut haiku = Agent::new(
         AgentConfig {
             backend: Backend::Anthropic,
-            base_url: url,
-            api_key: Some("sk-ant-test".into()),
+            target: Target::Http {
+                base_url: url,
+                api_key: Some("sk-ant-test".into()),
+            },
             model: "claude-haiku-4-5-20251001".into(),
             effort: Some("high".into()),
         },
@@ -752,6 +719,231 @@ async fn agent_calls_the_anthropic_api_directly() {
     let (_, body) = requests.recv().await.unwrap();
     assert!(body.get("thinking").is_none() && body.get("output_config").is_none(), "{body}");
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+}
+
+fn api_config(base_url: String) -> AgentConfig {
+    AgentConfig {
+        backend: Backend::Anthropic,
+        target: Target::Http {
+            base_url,
+            api_key: Some("sk-ant-test".into()),
+        },
+        model: "claude-opus-5-5".into(),
+        effort: None,
+    }
+}
+
+/// The key is checked and the models listed without asking for a message.
+#[tokio::test]
+async fn checking_the_api_only_lists_models() {
+    for (status, accepted) in [(200, true), (401, false)] {
+        let (url, mut requests) = fake_api(vec![(status, "{}".into())]).await;
+        assert_eq!(agent::check(&api_config(url)).await.is_ok(), accepted);
+        let (head, body) = requests.recv().await.unwrap();
+        assert!(head.starts_with("get /v1/models?limit=1 "), "{head}");
+        assert!(head.contains("x-api-key: sk-ant-test"), "{head}");
+        assert_eq!(body, Value::Null);
+    }
+    let answer = json!({ "data": [{ "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" }] });
+    let (url, mut requests) = fake_api(vec![(200, answer.to_string())]).await;
+    let models = agent::models::list(&api_config(url)).await.unwrap();
+    assert_eq!((models[0].id.as_str(), models[0].name.as_str()), ("claude-opus-5-5", "Opus 5.5"));
+    let (head, _) = requests.recv().await.unwrap();
+    assert!(head.starts_with("get /v1/models?limit=1000 "), "{head}");
+}
+
+/// Files as earlier versions wrote them.
+fn legacy(path: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy").join(path)
+}
+
+#[test]
+fn settings_and_conversations_saved_before_still_open() {
+    let settings = |name: &str| std::fs::read_to_string(legacy(name)).unwrap();
+    let proxy: ClaudeSettings = serde_json::from_str(&settings("claude-proxy.json")).unwrap();
+    assert_eq!(proxy, ClaudeSettings::default());
+    let text = settings("claude-anthropic.json");
+    let api: ClaudeSettings = serde_json::from_str(&text).unwrap();
+    assert_eq!(api.backend, Backend::Anthropic);
+    assert_eq!(api.key_hint().as_deref(), Some("sk-ant-…WXYZ"));
+    // Saved again, an earlier version still reads it.
+    assert_eq!(serde_json::to_value(&api).unwrap(), serde_json::from_str::<Value>(&text).unwrap());
+
+    let root = legacy("sessions");
+    let listed = history::list_in(&root);
+    assert_eq!(listed.len(), 2);
+    let (full, first) = (&listed[0], &listed[1]);
+    assert_eq!((full.turns, full.usage.output, full.usage.reasoning), (1, 345, 0));
+    assert!(full.cli_session.is_some());
+    assert_eq!((first.model.as_str(), first.turns, first.usage), ("", 0, Usage::default()));
+    assert!(first.cli_session.is_none());
+
+    let (_, messages) = history::load_in(&root, &first.id).unwrap();
+    let user = Entry::User {
+        text: "oi".into(),
+        images: vec![],
+    };
+    assert_eq!(history::transcript(&messages), [user, Entry::Assistant("Olá.".into())]);
+    let (_, messages) = history::load_in(&root, &full.id).unwrap();
+    let entries = history::transcript(&messages);
+    assert_eq!(entries.len(), 5, "{entries:?}");
+    let Entry::Tool { result: Some(read), .. } = &entries[2] else {
+        panic!("{entries:?}");
+    };
+    assert!(read.ok && read.image.is_some());
+    assert!(matches!(&entries[4], Entry::Tool { result: None, .. }));
+}
+
+/// Stands in for the remote session: shows an image and refuses everything else.
+#[derive(Default)]
+struct FakeRunner(Mutex<Vec<Op>>);
+
+impl ToolRunner for FakeRunner {
+    fn run(&self, op: Op) -> BoxFuture<'_, anyhow::Result<Outcome>> {
+        let outcome = match &op {
+            Op::Read { .. } => Outcome {
+                ok: true,
+                output: "Image foto.png".into(),
+                image: Some(picture()),
+            },
+            _ => Outcome::err("refused"),
+        };
+        self.0.lock().unwrap().push(op);
+        Box::pin(std::future::ready(Ok(outcome)))
+    }
+}
+
+fn picture() -> Image {
+    Image {
+        media_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    }
+}
+
+/// Every event, operation and block of a turn with several calls, in order, after a saved
+/// conversation that stopped in the middle of a tool.
+#[tokio::test]
+async fn a_restored_conversation_takes_an_api_turn_in_order() {
+    let tool = |index: u32, id: &str, name: &str, input: Value| {
+        [
+            json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]
+    };
+    let text = |text: &str| {
+        [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ]
+    };
+    let inputs = [
+        json!({"path": "foto.png"}),
+        json!({"path": "x", "content": ""}),
+        json!({"items": [{"content": "ler", "status": "done"}]}),
+    ];
+    let usage = json!({"input_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5, "output_tokens": 1});
+    let mut tools = vec![json!({"type": "message_start", "message": {"id": "m1", "usage": usage}})];
+    tools.extend(text("Vou ver."));
+    tools.extend(tool(1, "a", "read", inputs[0].clone()));
+    tools.extend(tool(2, "b", "write", inputs[1].clone()));
+    tools.extend(tool(3, "c", "todo", inputs[2].clone()));
+    tools.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 40}}));
+    tools.push(json!({"type": "message_stop"}));
+    let mut last = text("Pronto.").to_vec();
+    last.push(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}));
+    last.push(json!({"type": "message_stop"}));
+    let (url, mut requests) = fake_messages(vec![sse(&tools), sse(&last)]).await;
+
+    let root = legacy("sessions");
+    let (meta, saved) = history::load_in(&root, &history::list_in(&root)[0].id).unwrap();
+    let host = HostInfo {
+        id: meta.host_id,
+        name: meta.host_name,
+        os: meta.host_os,
+        root: meta.root,
+        shell: "powershell".into(),
+        screen: false,
+    };
+    let mut agent = Agent::new(api_config(url), &host);
+    agent.restore(saved.clone());
+    agent.set_cli_session(meta.cli_session);
+    let runner = FakeRunner::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    step("turn", agent.run_turn("continue", &[picture()], &runner, &tx)).await.unwrap();
+    assert_eq!(agent.cli_session(), None, "the CLI's session has not seen this turn");
+
+    let read = Op::Read {
+        path: "foto.png".into(),
+        offset: None,
+        limit: None,
+    };
+    let write = Op::Write {
+        path: "x".into(),
+        content: String::new(),
+    };
+    assert_eq!(*runner.0.lock().unwrap(), [read, write]);
+
+    let started = |ix: usize, id: &str, name: &str| AgentEvent::ToolStarted {
+        id: id.into(),
+        name: name.into(),
+        input: inputs[ix].clone(),
+    };
+    let finished = |id: &str, ok: bool, output: &str, image: Option<Image>| AgentEvent::ToolFinished {
+        id: id.into(),
+        ok,
+        output: output.into(),
+        image,
+    };
+    let first_usage = Usage {
+        input: 10,
+        cache_read: 100,
+        cache_write: 5,
+        output: 40,
+        ..Usage::default()
+    };
+    let last_usage = Usage {
+        output: 7,
+        ..Usage::default()
+    };
+    let expected = [
+        AgentEvent::TextDelta("Vou ver.".into()),
+        AgentEvent::Usage(first_usage),
+        started(0, "a", "read"),
+        finished("a", true, "Image foto.png", Some(picture())),
+        started(1, "b", "write"),
+        finished("b", false, "refused", None),
+        started(2, "c", "todo"),
+        finished("c", true, "[x] ler\n", None),
+        AgentEvent::TextDelta("Pronto.".into()),
+        AgentEvent::Usage(last_usage),
+    ];
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev);
+    }
+    assert_eq!(seen, expected);
+
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let first = requests.recv().await.unwrap();
+    let sent = first["messages"].as_array().unwrap();
+    assert_eq!(sent[..saved.len()], saved[..]);
+    let interrupted = json!({
+        "type": "tool_result", "tool_use_id": "toolu_2", "is_error": true,
+        "content": [text("[Request interrupted by user for tool use]")],
+    });
+    let prompt = json!({"role": "user", "content": [interrupted, image, text("continue")]});
+    assert_eq!(sent[saved.len()..], [prompt]);
+
+    let second = requests.recv().await.unwrap();
+    let results = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "a", "content": [text("Image foto.png"), image]},
+        {"type": "tool_result", "tool_use_id": "b", "is_error": true, "content": [text("refused")]},
+        {"type": "tool_result", "tool_use_id": "c", "content": [text("[x] ler\n")]},
+    ]});
+    assert_eq!(second["messages"].as_array().unwrap().last(), Some(&results));
 }
 
 /// The host enforces what was accepted: the screen is refused in a session without it (the app
@@ -878,8 +1070,7 @@ async fn agent_drives_the_claude_code_cli() {
     let mut agent = Agent::new(
         AgentConfig {
             backend: Backend::ClaudeCode,
-            base_url: String::new(),
-            api_key: None,
+            target: Target::Process(String::new()),
             model: "claude-opus-5-5".into(),
             effort: Some("high".into()),
         },

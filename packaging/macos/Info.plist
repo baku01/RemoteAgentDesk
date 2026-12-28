@@ -42,11 +42,11 @@
     <true/>
     <!-- Asked at startup (rcd_core::permissions); the texts appear in macOS's prompts. -->
     <key>NSDesktopFolderUsageDescription</key>
-    <string>Quando você aceita um acesso remoto, o Claude lê e edita arquivos na sua Mesa.</string>
+    <string>Quando você aceita um acesso remoto, a IA lê e edita arquivos na sua Mesa.</string>
     <key>NSDocumentsFolderUsageDescription</key>
-    <string>Quando você aceita um acesso remoto, o Claude lê e edita arquivos em Documentos.</string>
+    <string>Quando você aceita um acesso remoto, a IA lê e edita arquivos em Documentos.</string>
     <key>NSDownloadsFolderUsageDescription</key>
-    <string>Quando você aceita um acesso remoto, o Claude lê e edita arquivos em Transferências.</string>
+    <string>Quando você aceita um acesso remoto, a IA lê e edita arquivos em Transferências.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>O RemoteAgentDesk procura na rede local o computador com o ID digitado e recebe pedidos de conexão que você aprova.</string>
 </dict>

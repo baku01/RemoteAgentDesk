@@ -1,4 +1,4 @@
-//! The left pane: Claude's conversation thread with live streaming Thinking blocks, rich
+//! The left pane: the conversation thread with live streaming Thinking blocks, rich
 //! selectable Markdown, interactive collapsible tool cards, connected welcome state, and an
 //! integrated composer with model & reasoning effort controls.
 
@@ -17,11 +17,12 @@ use serde_json::Value;
 use crate::highlight::Lang;
 use crate::icons::{icon, Icon};
 use crate::markdown::{highlighted_multiline, render_markdown, MarkdownCache};
-use crate::menus::{access_color, access_icon, Menu};
+use crate::menus::{access_color, access_icon, service_icon, Menu};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
 use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tab_stop, tooltip, Ellipsis as _};
-use crate::workspace::{bar, header_button, Workspace, EFFORTS};
+use crate::workspace::{bar, header_button, Workspace};
+use rcd_core::agent::Backend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -35,6 +36,8 @@ pub enum ThreadItem {
         text: String,
         /// Attached to the prompt.
         images: Vec<Arc<gpui::Image>>,
+        /// It never got to the service, and is not in the conversation.
+        unsent: bool,
     },
     Thinking {
         text: String,
@@ -43,14 +46,18 @@ pub enum ThreadItem {
         started_at: Instant,
         duration: Option<Duration>,
     },
-    Assistant(String),
+    Assistant {
+        text: String,
+        /// Who wrote it (see `author_label`).
+        author: SharedString,
+    },
     Tool {
         id: String,
         name: String,
         input: Value,
         state: ToolState,
         output: String,
-        /// The image Claude was given (a screenshot, or an image file it read).
+        /// The image the model was given (a screenshot, or an image file it read).
         image: Option<Arc<gpui::Image>>,
         expanded: bool,
     },
@@ -127,9 +134,10 @@ impl Thread {
     }
 
     pub fn has_conversation(&self) -> bool {
+        use ThreadItem::{Assistant, Thinking, User};
         self.items
             .iter()
-            .any(|i| matches!(i, ThreadItem::User { .. } | ThreadItem::Assistant(_) | ThreadItem::Thinking { .. }))
+            .any(|i| matches!(i, User { .. } | Assistant { .. } | Thinking { .. }))
     }
 
     pub fn item(&self, ix: usize) -> Option<&ThreadItem> {
@@ -142,15 +150,17 @@ impl Thread {
     }
 
     /// A saved conversation as the thread showed it (see `history::transcript`): thinking
-    /// collapsed, tool cards closed, a call that never got its result marked as interrupted.
-    pub fn from_transcript(entries: Vec<rcd_core::history::Entry>) -> Self {
+    /// collapsed, tool cards closed, a call that never got its result marked as interrupted. Each
+    /// entry comes with who answered in that part of it.
+    pub fn from_transcript(entries: Vec<(SharedString, rcd_core::history::Entry)>) -> Self {
         use rcd_core::history::Entry;
         let mut thread = Self::default();
-        for entry in entries {
+        for (author, entry) in entries {
             thread.push(match entry {
                 Entry::User { text, images } => ThreadItem::User {
                     text,
                     images: images.iter().filter_map(crate::sessions::preview).collect(),
+                    unsent: false,
                 },
                 Entry::Thinking(text) => ThreadItem::Thinking {
                     text,
@@ -159,7 +169,7 @@ impl Thread {
                     started_at: Instant::now(),
                     duration: None,
                 },
-                Entry::Assistant(text) => ThreadItem::Assistant(text),
+                Entry::Assistant(text) => ThreadItem::Assistant { text, author },
                 Entry::Tool { id, name, input, result } => {
                     let (state, output, image) = match result {
                         Some(r) => (
@@ -233,7 +243,7 @@ impl Workspace {
         let waiting = running
             && !matches!(
                 remote.thread.last(),
-                Some(ThreadItem::Assistant(_))
+                Some(ThreadItem::Assistant { .. })
                     | Some(ThreadItem::Thinking { finished: false, .. })
                     | Some(ThreadItem::Tool {
                         state: ToolState::Running,
@@ -308,9 +318,9 @@ impl Workspace {
                         .pt(px(if ix == 0 { 16. } else { 6. }))
                         .pb(px(8.))
                         .child(match item {
-                            ThreadItem::Assistant(text) => {
+                            ThreadItem::Assistant { text, author } => {
                                 let mut caches = thread.markdown.borrow_mut();
-                                render_assistant_message(ix, text, caches.entry(ix).or_default(), &this, &selection)
+                                render_assistant_message(ix, text, author, caches.entry(ix).or_default(), &this, &selection)
                             }
                             _ => render_item(ix, item, &this, &selection),
                         })
@@ -335,7 +345,7 @@ impl Workspace {
                         .text_size(theme::UI_SMALL)
                         .text_color(color(theme::MUTED))
                         .child(spinner("thinking-wait", px(13.), theme::ACCENT))
-                        .child("Aguardando resposta do Claude…"),
+                        .child("Aguardando resposta da IA…"),
                 )
             })
             .child(self.render_composer(window, cx))
@@ -493,13 +503,15 @@ impl Workspace {
         )
     }
 
-    /// The message box docked under the thread, with integrated Model & Effort pickers.
+    /// The message box docked under the thread, with integrated service, model & effort pickers.
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (running, closed) = self.remote().map_or((false, true), |r| (r.running, r.closed.is_some()));
         let focused = self.composer.focus_handle(cx).is_focused(window);
         let has_text = !self.composer.read(cx).text().trim().is_empty() || !self.attachments.is_empty();
         let has_text = has_text && self.attaching == 0;
 
+        let config = self.agent_config();
+        let (service, problem) = (config.backend, config.problem());
         let action_enabled = running || (has_text && !closed);
         let action = if running {
             div()
@@ -508,7 +520,7 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|s| s.bg(color(theme::RED_HOVER)))
                 .active(|s| s.bg(color(theme::RED_PRESSED)))
-                .tooltip(tooltip("Parar o Claude"))
+                .tooltip(tooltip("Parar a IA"))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .child(icon(Icon::Stop, color(theme::BG)).size(px(11.)))
         } else {
@@ -544,6 +556,15 @@ impl Workspace {
                             this.attach_paths(paths.paths().to_vec(), cx);
                         }))
                 })
+                .when_some(problem.filter(|_| !closed), |d, problem| {
+                    d.child(
+                        div()
+                            .text_size(theme::UI_SMALL)
+                            .line_height(px(18.))
+                            .text_color(color(theme::YELLOW))
+                            .child(problem),
+                    )
+                })
                 .when_some(self.render_attachments(cx), |d, row| d.child(row))
                 .child(
                     div()
@@ -574,11 +595,12 @@ impl Workspace {
                                 .when(!closed, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
                                 .when(closed, |d| d.cursor_default()),
                         )
-                        .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, self.model_name(), "Modelo do Claude", cx))
+                        .child(self.render_composer_menu(Menu::Service, service_icon(service), service.name().into(), "Serviço", cx))
+                        .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, self.model_name(), "Modelo", cx))
                         .child(self.render_composer_menu(
                             Menu::Effort,
                             Icon::Bulb,
-                            EFFORTS[self.effort()].into(),
+                            effort_label(self.effort()).into(),
                             "Esforço de raciocínio (thinking)",
                             cx,
                         ))
@@ -586,7 +608,7 @@ impl Workspace {
                             Menu::Access,
                             access_icon(self.access),
                             self.access.label().into(),
-                            "O que o Claude pode fazer no computador remoto",
+                            "O que a IA pode fazer no computador remoto",
                             cx,
                         ))
                         .child(div().flex_1().min_w_0())
@@ -623,6 +645,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let open = self.menu.as_ref().is_some_and(|m| m.kind == kind);
         let id = match kind {
+            Menu::Service => "composer-service",
             Menu::Model => "composer-model",
             Menu::Effort => "composer-effort",
             Menu::Access => "composer-access",
@@ -669,7 +692,7 @@ impl Workspace {
 
 pub(crate) fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     match item {
-        ThreadItem::User { text, images } => render_user_message(ix, text, images, ws, selection),
+        ThreadItem::User { text, images, unsent } => render_user_message(ix, text, images, *unsent, ws, selection),
         ThreadItem::Thinking {
             text,
             finished,
@@ -677,7 +700,7 @@ pub(crate) fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspac
             started_at,
             duration,
         } => render_thinking_block(ix, text, *finished, *collapsed, *started_at, *duration, ws, selection),
-        ThreadItem::Assistant(text) => render_assistant_message(ix, text, &mut MarkdownCache::default(), ws, selection),
+        ThreadItem::Assistant { text, author } => render_assistant_message(ix, text, author, &mut MarkdownCache::default(), ws, selection),
         ThreadItem::Notice { text, error } => render_notice(ix, text, *error, selection),
         // Right-aligned and as wide as its text, but never wider than the thread: in a narrow
         // pane the text wraps instead of running off the left edge.
@@ -731,10 +754,17 @@ fn render_user_message(
     ix: usize,
     text: &str,
     images: &[Arc<gpui::Image>],
+    unsent: bool,
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
 ) -> AnyElement {
     let sel_id = selection_key(("user", ix));
+    let unsent = unsent.then(|| {
+        div()
+            .text_size(theme::UI_SMALL)
+            .text_color(color(theme::YELLOW))
+            .child("Não enviada: a IA não recebeu esta mensagem.")
+    });
     let pictures = (!images.is_empty()).then(|| {
         div()
             .flex()
@@ -786,7 +816,8 @@ fn render_user_message(
                 .when_some(pictures, |d, p| d.child(p))
                 .when(!text.is_empty(), |d| {
                     d.child(SelectableText::new(sel_id, text.to_string(), selection.clone()))
-                }),
+                })
+                .children(unsent),
         )
         .when(!text.is_empty(), |d| {
             d.child(copy_pill(("copy-user", ix), text.len(), "Mensagem copiada", ws))
@@ -797,6 +828,7 @@ fn render_user_message(
 fn render_assistant_message(
     ix: usize,
     text: &str,
+    author: &SharedString,
     cache: &mut MarkdownCache,
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
@@ -821,7 +853,7 @@ fn render_assistant_message(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color(theme::MUTED))
                         .child(icon(Icon::Sparkle, color(theme::ACCENT)).size(px(12.)))
-                        .child("Claude"),
+                        .child(author.clone()),
                 )
                 .child(copy_pill(("copy-assistant", ix), text.len(), "Resposta copiada", ws)),
         )
@@ -942,6 +974,24 @@ fn render_thinking_block(
         .into_any_element()
 }
 
+/// Who an answer is from: `Claude · Opus 5.5`, `OpenAI · GPT-6.2 Sol`. `model` is the name to show,
+/// empty when it is not known.
+pub fn author_label(backend: Option<Backend>, model: &str) -> SharedString {
+    let who = match backend {
+        Some(Backend::ClaudeCode | Backend::Anthropic) => "Claude",
+        Some(Backend::CodexCli | Backend::OpenAi) => "OpenAI",
+        None => "IA",
+    };
+    if model.is_empty() {
+        return who.into();
+    }
+    format!("{who} · {model}").into()
+}
+
+pub fn effort_label(effort: Option<&'static str>) -> &'static str {
+    effort.unwrap_or("padrão do modelo")
+}
+
 /// `Turno: 24,1 mil tokens de entrada (91% do cache), 1,2 mil de saída, 3 pedidos · Conversa: ...`.
 /// Cache reads cost a tenth of other input, so the cached share is what tells a cheap turn.
 pub fn usage_line(turn: &rcd_core::agent::Usage, requests: u32, conversation: &rcd_core::agent::Usage) -> String {
@@ -1008,7 +1058,7 @@ fn render_notice(ix: usize, text: &str, error: bool, selection: &Entity<TextSele
 
 fn copy_prefix(item: &ThreadItem, len: usize) -> Option<&str> {
     match item {
-        ThreadItem::User { text, .. } | ThreadItem::Assistant(text) | ThreadItem::Thinking { text, .. } => text.get(..len),
+        ThreadItem::User { text, .. } | ThreadItem::Assistant { text, .. } | ThreadItem::Thinking { text, .. } => text.get(..len),
         _ => None,
     }
 }
@@ -1751,12 +1801,14 @@ mod tests {
             cache_read: 21_800,
             cache_write: 1_100,
             output: 1_234,
+            ..Usage::default()
         };
         let conversation = Usage {
             input: 4_000,
             cache_read: 50_000,
             cache_write: 4_400,
             output: 3_100,
+            ..Usage::default()
         };
         assert_eq!(
             usage_line(&turn, 3, &conversation),
@@ -1790,13 +1842,16 @@ mod tests {
             started_at: Instant::now(),
             duration: None,
         });
-        thread.push(ThreadItem::Assistant(String::new()));
+        thread.push(ThreadItem::Assistant {
+            text: String::new(),
+            author: "Claude".into(),
+        });
         for ix in 0..2 {
             let _ = thread.list_state();
             assert_eq!(thread.dirty.get(), None);
             for delta in ["  ação", "\r\n", "**texto**", "\t"] {
                 thread.update(ix, |item| match item {
-                    ThreadItem::Thinking { text, .. } | ThreadItem::Assistant(text) => text.push_str(delta),
+                    ThreadItem::Thinking { text, .. } | ThreadItem::Assistant { text, .. } => text.push_str(delta),
                     _ => unreachable!(),
                 });
                 assert_eq!(thread.dirty.get(), Some(ix));

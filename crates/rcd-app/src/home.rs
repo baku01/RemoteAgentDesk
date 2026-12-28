@@ -1,18 +1,21 @@
 //! The home screen, shown while not connected: a clear 2-column dashboard separating
 //! "Receber acesso (Este computador)" from "Acessar outro computador", with selectable ID,
-//! recent computers, live verification code card, Claude readiness, and bounded activity log.
+//! recent computers, live verification code card, AI readiness, and bounded activity log.
 
 use std::time::Duration;
 
-use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, Focusable, FontWeight, Window};
+use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, Focusable, FontWeight, SharedString, Window};
 use rcd_core::host::ActivityState;
 use rcd_core::identity;
 
 use crate::icons::{icon, Icon};
+use crate::menus::service_icon;
 use crate::selectable_text::{selection_key, SelectableText};
 use crate::theme::{self, color};
+use crate::thread::effort_label;
 use crate::ui::{action_button, badge, icon_button, pulse_dot, spinner, tooltip, ButtonVariant, Ellipsis as _};
-use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS};
+use crate::workspace::{button, header_button, ConnectState, Workspace};
+use rcd_core::agent::secrets::KeySource;
 use rcd_core::agent::Backend;
 
 impl Workspace {
@@ -77,10 +80,10 @@ impl Workspace {
                                         .flex_1()
                                         .min_w_0()
                                         .when(narrow, |d| d.w_full())
-                                        // Whether Claude answers decides whether connecting is any use,
+                                        // Whether the AI answers decides whether connecting is any use,
                                         // so it sits right under the form, above the fold.
                                         .child(self.render_connect_form(window, cx))
-                                        .child(self.render_claude_card(window, cx))
+                                        .child(self.render_service_card(window, cx))
                                         .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx))),
                                 ),
                         ),
@@ -126,7 +129,7 @@ impl Workspace {
                         div()
                             .text_size(theme::UI_TEXT)
                             .text_color(color(theme::MUTED))
-                            .child("Acesso remoto direto por ID para o Claude Code trabalhar em outro computador."),
+                            .child("Acesso remoto direto por ID para uma IA trabalhar em outro computador."),
                     ),
             )
     }
@@ -188,7 +191,7 @@ impl Workspace {
                             .text_size(theme::UI_SMALL)
                             .text_color(color(if self.hosting_screen { theme::YELLOW } else { theme::MUTED }))
                             .child(if self.hosting_screen {
-                                "O Claude pode ver esta tela e usar o mouse e o teclado. Todas as ações aparecem no registro abaixo."
+                                "A IA pode ver esta tela e usar o mouse e o teclado. Todas as ações aparecem no registro abaixo."
                             } else {
                                 "Todas as ações aparecem ao vivo no registro de atividade abaixo."
                             }),
@@ -209,9 +212,7 @@ impl Workspace {
                                 "Retirar controle da tela",
                                 ButtonVariant::Warning,
                             )
-                            .tooltip(tooltip(
-                                "Impedir que o Claude veja ou controle a tela, mantendo a sessão de arquivos",
-                            ))
+                            .tooltip(tooltip("Impedir que a IA veja ou controle a tela, mantendo a sessão de arquivos"))
                             .on_click(cx.listener(|this, _, _, cx| this.stop_screen_control(cx))),
                         )
                     })
@@ -535,14 +536,25 @@ impl Workspace {
             )
     }
 
-    /// Where Claude runs: the Claude Code CLI on this computer (the user's Claude login) or the
-    /// Anthropic API (per-token billing on the user's key), and whether it is ready.
-    fn render_claude_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.claude_config();
-        let api = config.backend == Backend::Anthropic;
-        let has_key = config.api_key.is_some();
-        let (dot_color, status_text): (_, gpui::SharedString) = match (api, has_key, self.claude_online) {
-            (true, false, _) => (theme::YELLOW, "API da Anthropic: falta a chave".into()),
+    /// The AI service: a CLI on this computer (the user's Claude or ChatGPT account), or an API
+    /// (per-token billing on the user's key), and whether it is ready.
+    fn render_service_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let config = self.agent_config();
+        let name = config.backend.name();
+        let openai = config.backend == Backend::OpenAi;
+        let codex = config.backend == Backend::CodexCli;
+        let reading = self.reading_key();
+        let blocked = config.blocked().filter(|_| !reading).map(String::from);
+        let api = openai || config.backend == Backend::Anthropic;
+        let has_key = config.api().is_some();
+        let (dot_color, status_text): (_, SharedString) = match (api, has_key, self.service_online) {
+            _ if reading => (theme::YELLOW, "Lendo a chave salva…".into()),
+            _ if blocked.is_some() => (theme::RED, format!("{name}: indisponível").into()),
+            _ if codex => {
+                let (dot, text) = self.codex_state();
+                (dot, text.into())
+            }
+            (true, false, _) => (theme::YELLOW, format!("{name}: falta a chave").into()),
             (_, _, None) => (
                 theme::YELLOW,
                 if api {
@@ -554,25 +566,45 @@ impl Workspace {
             ),
             (false, _, Some(true)) => (
                 theme::GREEN,
-                match &self.claude_version {
+                match &self.service_version {
                     Some(v) => format!("Claude Code {v} pronto").into(),
                     None => "Claude Code pronto".into(),
                 },
             ),
             (false, _, Some(false)) => (theme::RED, "Claude Code não encontrado".into()),
-            (true, _, Some(true)) => (theme::GREEN, "API da Anthropic: chave aceita".into()),
-            (true, _, Some(false)) => (theme::RED, "API da Anthropic: chave recusada ou sem conexão".into()),
+            (true, _, Some(true)) => (theme::GREEN, format!("{name}: chave aceita").into()),
+            (true, _, Some(false)) => (theme::RED, format!("{name}: chave recusada ou sem conexão").into()),
         };
         // `RCD_BACKEND` in the environment wins over the buttons.
         let forced = config.backend != self.claude.backend;
-        let checking = self.claude_online.is_none() && (!api || has_key);
-        let choice = |id: &'static str, glyph: Icon, label: &'static str, backend: Backend, cx: &mut Context<Self>| {
+        let checking = reading || (self.service_online.is_none() && config.problem().is_none());
+        let refusal = self.models_error.clone().filter(|_| openai && self.service_online == Some(false));
+        let model = format!("{} ({})", self.model_name(), effort_label(self.effort()));
+        let about: SharedString = if let Some(reason) = &blocked {
+            format!("{reason} Nada é enviado enquanto o serviço escolhido estiver indisponível.").into()
+        } else if codex {
+            "Experimental. Usa a sua conta ChatGPT, dentro dos limites do plano. O login é só do RemoteAgentDesk, separado do Codex que você usa no terminal. As ferramentas locais do CLI ficam desligadas.".into()
+        } else if openai {
+            "Cobrança por token na conta da chave, separada da assinatura do ChatGPT. A leitura do cache custa menos que a entrada comum. O app corta resultados grandes em cerca de 12 mil tokens, e cada pedido leva a conversa inteira. Em alguns modelos, pedidos com mais de 272 mil tokens de entrada custam mais.".into()
+        } else if api {
+            "Cobrança por token. A leitura do cache custa 10% do preço de entrada. O app corta resultados grandes em cerca de 12 mil tokens e remove imagens antigas de ferramentas em lotes de 5, preservando as 3 mais recentes.".into()
+        } else {
+            "Usa o login ou provedor configurado no Claude Code deste computador. Confira a cobrança no provedor. As ferramentas locais do CLI ficam desligadas.".into()
+        };
+        let recheck = match config.backend {
+            Backend::ClaudeCode => "Procurar o Claude Code novamente",
+            Backend::CodexCli => "Verificar o Codex CLI novamente",
+            Backend::Anthropic | Backend::OpenAi => "Testar a chave novamente",
+        };
+        let choices = Backend::OFFERED.into_iter().enumerate().map(|(ix, backend)| {
             let on = config.backend == backend;
+            let label = backend.name();
+            let experimental = backend.experimental();
             div()
-                .id(id)
+                .id(("backend", ix))
                 .flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(if experimental { 172. } else { 132. }))
                 .overflow_hidden()
                 .items_center()
                 .justify_center()
@@ -595,10 +627,11 @@ impl Workspace {
                         .active(|s| s.bg(color(theme::SELECTED)))
                 })
                 .tooltip(tooltip(label))
-                .child(icon(glyph, color(if on { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
+                .child(icon(service_icon(backend), color(if on { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
                 .child(div().min_w_0().ellipsis().child(label))
+                .when(experimental, |d| d.child(experimental_mark()))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_backend(backend, cx)))
-        };
+        });
         card()
             .gap(px(10.))
             .py(px(14.))
@@ -633,13 +666,14 @@ impl Workspace {
                     )
                     .child(
                         icon_button("recheck-claude", Icon::Refresh, false)
-                            .tooltip(tooltip(if api { "Testar a chave novamente" } else { "Procurar o Claude Code novamente" }))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx))),
+                            .tooltip(tooltip(recheck))
+                            .on_click(cx.listener(|this, _, _, cx| this.recheck_service(cx))),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(3.))
                     .p(px(3.))
@@ -647,13 +681,14 @@ impl Workspace {
                     .bg(color(theme::BG))
                     .border_1()
                     .border_color(color(theme::BORDER))
-                    .child(choice("backend-cli", Icon::Terminal, "Claude Code CLI", Backend::ClaudeCode, cx))
-                    .child(choice("backend-api", Icon::Key, "API da Anthropic", Backend::Anthropic, cx)),
+                    .children(choices),
             )
             .when(forced, |d| {
                 d.child(hint("Escolhido pela variável de ambiente RCD_BACKEND, que prevalece sobre estes botões."))
             })
-            .when(api, |d| d.child(self.render_api_key(window, cx)))
+            .when(api && !reading, |d| d.child(self.render_api_key(window, cx)))
+            .when(codex && blocked.is_none(), |d| d.child(self.render_codex_account(cx)))
+            .when_some(refusal, |d, reason| d.child(hint(reason)))
             .child(
                 div()
                     .flex()
@@ -662,30 +697,39 @@ impl Workspace {
                     .gap(px(8.))
                     .text_size(px(12.))
                     .text_color(color(theme::MUTED))
-                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.base_url.clone()))
+                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.address()))
                     .child("·")
-                    .child(div().min_w_0().ellipsis().child(format!("{} ({})", self.model_name(), EFFORTS[self.effort()]))),
+                    .child(div().min_w_0().ellipsis().child(model)),
             )
-            .child(hint(if api {
-                "Cobrança por token. A leitura do cache custa 10% do preço de entrada. O app corta resultados grandes em cerca de 12 mil tokens e remove imagens antigas de ferramentas em lotes de 5, preservando as 3 mais recentes."
-            } else {
-                "Usa o login ou provedor configurado no Claude Code deste computador. Confira a cobrança no provedor. As ferramentas locais do CLI ficam desligadas."
-            }))
-            .when(!api && self.claude_online == Some(false), |d| {
+            .child(hint(about))
+            .when(!api && !codex && blocked.is_none() && self.service_online == Some(false), |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(color(theme::DIM))
-                        .child("Para controlar outro computador, instale o Claude Code (claude.com/claude-code) e entre na sua conta rodando `claude` num terminal, ou use a API da Anthropic. Para apenas receber acesso, nenhum dos dois é necessário."),
+                        .child("Para controlar outro computador, instale o Claude Code (claude.com/claude-code) e entre na sua conta rodando `claude` num terminal, ou escolha outro serviço. Para apenas receber acesso, nada disso é necessário."),
                 )
             })
     }
 
-    /// The saved key (only its ends), or the masked field to enter one.
+    /// The key in use (only its ends), or the masked field to enter one.
     fn render_api_key(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if let (Some(hint_text), false) = (self.claude.key_hint(), self.editing_api_key) {
-            return div()
+        let openai = self.agent_config().backend == Backend::OpenAi;
+        let in_use = self.openai_key.as_ref().and_then(|key| key.in_use().ok().flatten());
+        let source = in_use.as_ref().map(|(_, source)| *source);
+        let entered = match in_use {
+            _ if !openai => self.claude.key_hint(),
+            Some((_, KeySource::Environment)) | None => None,
+            Some((key, _)) => Some(key.hint()),
+        };
+        let temporary = self
+            .openai_key
+            .as_ref()
+            .filter(|_| openai && source == Some(KeySource::Memory))
+            .and_then(|key| key.failure());
+        if let (Some(hint_text), false) = (entered, self.editing_api_key) {
+            let row = div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -695,7 +739,7 @@ impl Workspace {
                 .bg(color(theme::BG))
                 .border_1()
                 .border_color(color(theme::BORDER))
-                .child(icon(Icon::Key, color(theme::GREEN)).size(px(13.)))
+                .child(icon(Icon::Key, color(if temporary.is_some() { theme::YELLOW } else { theme::GREEN })).size(px(13.)))
                 .child(
                     div()
                         .flex()
@@ -709,7 +753,7 @@ impl Workspace {
                                 .whitespace_nowrap()
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::MUTED))
-                                .child("Chave salva"),
+                                .child(if temporary.is_some() { "Chave não salva" } else { "Chave salva" }),
                         )
                         .child(
                             div()
@@ -736,15 +780,28 @@ impl Workspace {
                 )
                 .child(
                     icon_button("api-key-remove", Icon::Trash, false)
-                        .tooltip(tooltip("Remover a chave salva"))
+                        .tooltip(tooltip("Remover a chave"))
                         .hover(|s| s.bg(color(theme::REMOVED_BG)))
                         .on_click(cx.listener(|this, _, _, cx| this.remove_api_key(cx))),
-                )
+                );
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(row)
+                .when_some(temporary, |d, reason| {
+                    let text = format!("A chave vale só até fechar o app; depois, cole-a de novo. Motivo: {reason}.");
+                    d.child(error_line(text))
+                })
                 .into_any_element();
         }
         let focused = self.api_key_field.focus_handle(cx).is_focused(window);
-        let typed = !self.api_key_field.read(cx).text().trim().is_empty();
-        let env_key = self.claude.api_key.is_none() && self.claude_config().api_key.is_some();
+        let typed = !self.api_key_field.read(cx).text().trim().is_empty() && !self.vault_busy;
+        let env_key = if openai {
+            source == Some(KeySource::Environment)
+        } else {
+            self.claude.api_key.is_none() && self.agent_config().api().is_some()
+        };
         div()
             .flex()
             .flex_col()
@@ -787,8 +844,14 @@ impl Workspace {
                         )
                     }),
             )
-            .child(hint(if env_key {
+            .child(hint(if env_key && openai {
+                "Usando OPENAI_API_KEY do ambiente. Uma chave salva aqui passa a valer no lugar dela."
+            } else if env_key {
                 "Usando ANTHROPIC_API_KEY do ambiente. Uma chave salva aqui passa a valer no lugar dela."
+            } else if openai && cfg!(windows) {
+                "Crie uma chave em platform.openai.com/api-keys. Ela fica só neste computador, no Gerenciador de Credenciais do Windows."
+            } else if openai {
+                "Crie uma chave em platform.openai.com/api-keys. Ela fica só neste computador, no app Chaves do macOS."
             } else {
                 "Crie uma chave em console.anthropic.com. Ela fica só neste computador, num arquivo que só o seu usuário lê."
             }))
@@ -910,16 +973,25 @@ fn section_title(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-fn hint(text: &'static str) -> impl IntoElement {
+pub fn hint(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(theme::UI_SMALL)
         .line_height(px(18.))
         .text_color(color(theme::MUTED))
-        .child(text)
+        .child(text.into())
+}
+
+/// Next to a service that may still change or fail (see `Backend::experimental`).
+pub fn experimental_mark() -> impl IntoElement {
+    div()
+        .flex_none()
+        .text_size(px(10.5))
+        .text_color(color(theme::DIM))
+        .child("experimental")
 }
 
 /// An error under the control it belongs to, wrapping instead of running off the card.
-fn error_line(text: String) -> AnyElement {
+pub fn error_line(text: String) -> AnyElement {
     div()
         .flex()
         .items_start()

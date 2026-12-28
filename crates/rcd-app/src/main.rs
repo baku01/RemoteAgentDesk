@@ -1,11 +1,12 @@
 //! RemoteAgentDesk: access another computer by its ID, with that computer's user approving
-//! each connection, and let Claude (running here, through the Claude Code CLI or the Anthropic
-//! API) work on it.
+//! each connection, and let an AI (driven from here, through the Claude Code CLI, the Anthropic
+//! API or the OpenAI API) work on it.
 
 // Release builds on Windows are GUI apps: no console window behind them.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod codex;
 mod editor;
 mod highlight;
 mod home;
