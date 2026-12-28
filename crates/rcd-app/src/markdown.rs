@@ -554,7 +554,13 @@ pub fn render_markdown(
                 .pl(px(8. + *indent as f32 * 16.))
                 .text_size(theme::PROSE_TEXT)
                 .line_height(px(23.))
-                .child(div().flex_none().min_w(px(14.)).text_color(color(theme::ACCENT)).child(marker.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(px(14.))
+                        .text_color(color(theme::ACCENT))
+                        .child(marker.clone()),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -780,8 +786,10 @@ mod tests {
         let Block::Code { body, .. } = &cache.blocks[0] else {
             panic!("missing code fence");
         };
-        assert_eq!(&*body.source, "\tfn ação() {}");
-        assert_eq!(&*body.plain, "    fn ação() {}");
+        let source: &str = &body.source;
+        let plain: &str = &body.plain;
+        assert_eq!(source, "\tfn ação() {}");
+        assert_eq!(plain, "    fn ação() {}");
         assert!(!body.highlights.is_empty());
         let spans = body.highlights.clone();
         for delta in ["a", "ç", "ão", "\n| A |", "\n|--|", "\n| B |"] {

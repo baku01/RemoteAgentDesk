@@ -342,19 +342,14 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(dot(status_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(theme::UI_SMALL)
-                            .text_color(color(theme::MUTED))
-                            .child(status),
-                    ),
+                div().flex().items_center().gap(px(8.)).child(dot(status_color)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::UI_SMALL)
+                        .text_color(color(theme::MUTED))
+                        .child(status),
+                ),
             )
             .when_some(self.host_error.as_ref(), |d, e| d.child(error_line(e.clone())))
     }
