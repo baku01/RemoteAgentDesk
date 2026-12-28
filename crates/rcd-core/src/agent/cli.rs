@@ -34,7 +34,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::anthropic::{adaptive_thinking, effort_supported, StreamedTurn};
 use super::dispatch::{self, ToolCall};
-use super::earlier::earlier_conversation;
+use super::earlier::{earlier_conversation, has_note};
 use super::process::{self, read_frames, version_of, Executable, Program, StderrTail};
 use super::{prompt_blocks, system_prompt, tool_result, Agent, AgentEvent, ToolRunner, Usage, INTERRUPTED};
 use crate::history::snapshot::LOST_PART;
@@ -688,12 +688,6 @@ fn mcp_tools(tools: &Value) -> Vec<Value> {
         .flatten()
         .map(|t| json!({ "name": t["name"], "description": t["description"], "inputSchema": t["input_schema"] }))
         .collect()
-}
-
-/// Whether this user message carries the note of `Agent::resume`.
-fn has_note(message: &Value) -> bool {
-    let mut blocks = message["content"].as_array().into_iter().flatten();
-    message["role"] == "user" && blocks.any(|block| block["text"] == LOST_PART)
 }
 
 /// The prompt as the CLI's `user` line: images first, then the text, after what it does not

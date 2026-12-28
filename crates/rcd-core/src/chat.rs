@@ -24,6 +24,9 @@ pub struct Chat {
     index: Option<Index>,
     /// A saved conversation that the next prompt continues.
     opened: Option<Conversation>,
+    /// The conversation as it was before the last `prepare` took it up again, for when its
+    /// prompt is not sent after all (see `Agent::unsent`).
+    left: Option<Conversation>,
 }
 
 impl Chat {
@@ -33,6 +36,7 @@ impl Chat {
             agent: None,
             index: None,
             opened: None,
+            left: None,
         }
     }
 
@@ -52,16 +56,28 @@ impl Chat {
         self.index.as_ref().map(|index| &index.meta)
     }
 
+    /// The service that has the conversation, if one does.
+    pub fn backend(&self) -> Option<Backend> {
+        let opened = self.opened.as_ref().map(|opened| &opened.index);
+        // Before there was more than one, it was Claude.
+        self.index
+            .as_ref()
+            .or(opened)
+            .map(|index| index.backend.unwrap_or(Backend::ClaudeCode))
+    }
+
     /// Readies the conversation for a prompt with this service. Returns what the user should
-    /// know when it does not simply go on. A service that cannot be used is refused before anything
+    /// know when it does not simply go on. A service known not to work is refused before anything
     /// changes.
     pub fn prepare(&mut self, config: AgentConfig, prompt: &str, images: usize) -> Result<Option<String>> {
         if let Some(problem) = config.problem() {
             bail!("{problem}");
         }
         let mut notice = None;
+        self.left = None;
         if let Some(current) = self.leave(config.backend) {
             let lost = current.recovered.then_some(snapshot::LOST_PART);
+            self.left = (config.backend == Backend::CodexCli).then(|| current.clone());
             let (next, note) = match current.resume(config.backend, &self.host) {
                 Resume::Continue { note } | Resume::Reconstruct { note } => (current, note),
                 Resume::Copy { clean } if clean || !current.keeps_messages_in(config.backend) => {
@@ -89,9 +105,8 @@ impl Chat {
             }
             none => none.insert(Agent::new(config.clone(), &self.host)),
         };
-        let AgentConfig {
-            backend, model, effort, ..
-        } = config;
+        let AgentConfig { backend, effort, .. } = config;
+        let model = agent.model().to_string();
         let index = self.index.get_or_insert_with(|| {
             let meta = SessionMeta::new(&self.host, prompt, images, &model);
             Index::new(meta, backend, effort.clone())
@@ -154,13 +169,25 @@ impl Chat {
     }
 
     /// Ends the turn, `completed` or not, which spent `usage`, and saves the conversation with
-    /// the service's own state. `None` when there is nothing to save yet.
+    /// the service's own state. `None` when there is nothing to save yet, or nothing new: a prompt
+    /// that was not sent leaves the conversation as it was, with the service it was with.
     pub async fn save(&mut self, root: &Path, usage: &Usage, completed: bool) -> Result<Option<SessionMeta>> {
+        if self.agent.as_ref().is_some_and(Agent::unsent) {
+            self.take_back();
+            return Ok(None);
+        }
         let (Some(agent), Some(index)) = (&self.agent, &mut self.index) else {
             return Ok(None);
         };
         if agent.message_count() == 0 {
             return Ok(None);
+        }
+        if index.meta.model.is_empty() {
+            // It was left to the service, which has chosen by now.
+            index.meta.model = agent.model().into();
+            if let Some(author) = index.authors.last_mut() {
+                author.model.clone_from(&index.meta.model);
+            }
         }
         let (messages, native) = (agent.shared_messages(), agent.native());
         index.meta.turns += 1;
@@ -177,6 +204,15 @@ impl Chat {
         });
         *index = saving.await??;
         Ok(Some(index.meta.clone()))
+    }
+
+    /// Undoes `prepare`.
+    fn take_back(&mut self) {
+        if let Some(left) = self.left.take() {
+            self.open(left);
+        } else if self.agent.as_ref().is_some_and(|agent| agent.messages().is_empty()) {
+            self.clear();
+        }
     }
 }
 

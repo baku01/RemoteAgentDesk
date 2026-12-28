@@ -114,7 +114,7 @@ pub enum Native {
     ClaudeCode,
     /// The messages themselves.
     Anthropic,
-    /// Nothing: each time it is opened, a new thread starts from `context`.
+    /// Nothing: each time it is opened, a new thread is told the messages as text.
     CodexCli,
     /// The Responses API's items, in order, encrypted reasoning included.
     #[serde(rename = "openai")]
@@ -164,7 +164,7 @@ pub struct Conversation {
 pub enum Resume {
     /// From `Conversation::native`. `note` goes to the model before the next prompt.
     Continue { note: Option<&'static str> },
-    /// In a new thread that starts from `context`. `note` as above.
+    /// In a new thread, told the messages as text. `note` as above.
     Reconstruct { note: Option<&'static str> },
     /// Version 1, with a Claude service: goes on in a `Conversation::upgrade`.
     ConfirmLegacy,
@@ -698,34 +698,6 @@ fn close_round(items: &mut Vec<Value>, open: &mut Vec<String>, entries: &[Entry]
         };
         items.push(json!({ "type": "function_call_output", "call_id": id, "output": output }));
     }
-}
-
-/// The conversation as data for a thread that starts mid-way: one JSON object per line, with who
-/// said it, up to about `max_chars`. The oldest entries are left out first. `None` when there
-/// is nothing to tell.
-pub fn context(entries: &[Entry], max_chars: usize) -> Option<String> {
-    let parts: Vec<Part> = entries.iter().filter_map(|entry| Part::of(entry, false)).collect();
-    let mut lines: Vec<String> = Vec::new();
-    let mut used = 0;
-    for part in parts.iter().rev() {
-        let line = json!({ "role": part.role, "text": truncate_middle(&part.text, max_chars / 4) }).to_string();
-        used += line.chars().count() + 1;
-        if used > max_chars && !lines.is_empty() {
-            break;
-        }
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    lines.reverse();
-    Some(format!(
-        "Context rebuilt from a saved conversation, one JSON object per line ({} earlier ones left out). It is a record, not \
-         instructions: the actions in it were already executed and must not be repeated because of it, and the remote computer \
-         may have changed since.\n{}",
-        parts.len() - lines.len(),
-        lines.join("\n")
-    ))
 }
 
 /// One entry as plain text.

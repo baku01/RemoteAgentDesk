@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{actions, div, prelude::*, px, Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, Window};
 
+use crate::home::experimental_mark;
 use crate::icons::{icon, Icon};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
@@ -299,6 +300,7 @@ impl Workspace {
                         .gap(px(8.))
                         .child(icon(service_icon(service), color(theme::MUTED)).size(px(13.)))
                         .child(service.name())
+                        .when(service.experimental(), |d| d.child(experimental_mark()))
                 }
                 Menu::Effort => {
                     let effort = efforts[choice];
@@ -332,6 +334,20 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(kind, choice, window, cx)))
         });
 
+        // The home screen, where the account also is, does not show during a session.
+        let codex = kind == Menu::Service && self.agent_config().backend == Backend::CodexCli;
+        let account = codex.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .mt(px(4.))
+                .p(px(8.))
+                .border_t_1()
+                .border_color(color(theme::BORDER))
+                .child(self.codex_state().1)
+                .child(self.render_codex_account(cx))
+        });
         let body = popover()
             .id("menu")
             .track_focus(&self.menus.focus)
@@ -355,7 +371,7 @@ impl Workspace {
                             .child(div().flex_1().min_w_0().overflow_hidden().child(self.menus.model_filter.clone())),
                     )
                     .child(menu_title(self.agent_config().backend.name())),
-                Menu::Service => d.w(px(220.)).child(menu_title("Serviço de IA")),
+                Menu::Service => d.w(px(270.)).child(menu_title("Serviço de IA")),
                 Menu::Effort => d.w(px(220.)).child(menu_title("Esforço de raciocínio")),
                 Menu::Access => d.w(px(270.)).child(menu_title("Acesso da IA")),
             })
@@ -369,6 +385,7 @@ impl Workspace {
                     .track_scroll(&self.menus.scroll)
                     .children(rows),
             )
+            .children(account)
             .when_some(self.models_error.clone().filter(|_| kind == Menu::Model), |d, error| {
                 d.child(
                     div()

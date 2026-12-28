@@ -2,6 +2,7 @@
 //! without an update of the app. Neither way spends tokens.
 //! - `Backend::ClaudeCode`: the CLI's answer to `initialize` lists them (see `cli::models`).
 //! - `Backend::Anthropic`: the Models API (`GET /v1/models`).
+//! - `Backend::CodexCli`: the CLI's own list for the signed-in account (see `codex::Model`).
 //! - `Backend::OpenAi`: the same path there, limited to the models in `openai::models`.
 
 use std::time::Duration;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-use super::{cli, openai, AgentConfig, Backend, DEFAULT_MODEL};
+use super::{cli, codex, openai, AgentConfig, Backend, DEFAULT_MODEL};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -43,10 +44,11 @@ impl ModelInfo {
 }
 
 /// The efforts to choose from, the service's default first. `None` is the model's own default,
-/// which only the OpenAI API tells from every level.
+/// which only OpenAI's services tell from every level.
 pub fn efforts(backend: Backend, model: &ModelInfo) -> Vec<Option<&'static str>> {
     let default = backend.default_effort();
-    let levels = EFFORTS.into_iter().filter(|e| *e != "none" || backend == Backend::OpenAi);
+    let claude = matches!(backend, Backend::ClaudeCode | Backend::Anthropic);
+    let levels = EFFORTS.into_iter().filter(|e| *e != "none" || !claude);
     let others = levels.map(Some).filter(|e| *e != default);
     std::iter::once(default)
         .chain(others)
@@ -79,6 +81,14 @@ pub fn fallback(backend: Backend) -> Vec<ModelInfo> {
     if backend == Backend::OpenAi {
         return openai::models::all();
     }
+    if backend == Backend::CodexCli {
+        // Only the account's list tells which there are, and their efforts.
+        return vec![ModelInfo {
+            id: backend.default_model().into(),
+            name: "Modelo recomendado".into(),
+            efforts: Some(Vec::new()),
+        }];
+    }
     [
         (DEFAULT_MODEL, "Opus 5.5"),
         ("claude-sonnet-5-5", "Sonnet 5.5"),
@@ -101,7 +111,7 @@ pub async fn list(config: &AgentConfig) -> Result<Vec<ModelInfo>> {
             Backend::ClaudeCode => cli::models().await.map(|answer| from_cli(&answer)),
             Backend::Anthropic => from_api(config).await,
             Backend::OpenAi => openai::client(config)?.models().await,
-            Backend::CodexCli => bail!("{}", config.backend.unavailable()),
+            Backend::CodexCli => Ok(from_codex(config.codex().await?.models().await?)),
         }
     };
     let models = tokio::time::timeout(TIMEOUT, asked)
@@ -114,7 +124,7 @@ pub async fn list(config: &AgentConfig) -> Result<Vec<ModelInfo>> {
 }
 
 /// The model to use when the chosen one is not in the list: the service's default, else the
-/// newest Opus (the Claude services list the newest first), else the first.
+/// newest Opus (the Claude services list the newest first), else the first (see `from_codex`).
 pub fn preferred(backend: Backend, models: &[ModelInfo]) -> Option<&ModelInfo> {
     models
         .iter()
@@ -144,6 +154,12 @@ fn from_cli(models: &Value) -> Vec<ModelInfo> {
         });
     }
     out
+}
+
+/// The recommended one first, which makes it the `preferred` one.
+pub(super) fn from_codex(mut models: Vec<codex::Model>) -> Vec<ModelInfo> {
+    models.sort_by_key(|model| !model.recommended);
+    models.into_iter().map(|model| model.info).collect()
 }
 
 /// Neither service tells a model without the setting from one it says nothing about.
@@ -280,5 +296,29 @@ mod tests {
         assert_eq!(effort(openai, older, Some("none")), Some("none"), "which is not the same");
         assert_eq!(effort(openai, older, Some("max")), Some("xhigh"));
         assert_eq!(effort(openai, sol, Some("none")), Some("low"));
+    }
+
+    #[test]
+    fn codex_starts_with_what_it_recommends() {
+        let codex = Backend::CodexCli;
+        let unknown = &fallback(codex)[0];
+        assert_eq!((unknown.id.as_str(), efforts(codex, unknown)), ("", vec![None]));
+        let model = |id: &str, recommended| codex::Model {
+            info: ModelInfo {
+                efforts: Some(vec!["low".into(), "high".into()]),
+                ..ModelInfo::unlisted(id)
+            },
+            recommended,
+            default_effort: Some("high".into()),
+            images: true,
+        };
+        let models = from_codex(vec![model("a", false), model("b", true), model("c", false)]);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["b", "a", "c"]);
+        let chosen = preferred(codex, &models).unwrap();
+        assert_eq!(chosen.id, "b");
+        assert_eq!(efforts(codex, chosen), [None, Some("low"), Some("high")]);
+        assert_eq!(effort(codex, chosen, None), None, "left to the model");
+        assert_eq!(effort(codex, chosen, Some("medium")), Some("low"));
     }
 }

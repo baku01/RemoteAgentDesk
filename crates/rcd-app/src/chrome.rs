@@ -2,6 +2,7 @@
 
 use gpui::{div, prelude::*, px, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea};
 
+use crate::codex::sentence;
 use crate::icons::{icon, Icon};
 use crate::menus::{access_color, access_icon};
 use crate::theme::{self, color};
@@ -324,10 +325,15 @@ impl Workspace {
         let config = self.agent_config();
         let name = config.backend.name();
         let api = matches!(config.backend, Backend::Anthropic | Backend::OpenAi);
+        let codex = config.backend == Backend::CodexCli;
         let checking = self.reading_key() || (self.service_online.is_none() && config.problem().is_none());
         let (dot, label): (u32, SharedString) = match (api, self.service_online) {
             _ if self.reading_key() => (theme::YELLOW, format!("{name}…").into()),
             _ if config.blocked().is_some() => (theme::RED, "IA indisponível".into()),
+            _ if codex => {
+                let (dot, text) = self.codex_state();
+                (dot, text.into())
+            }
             (false, Some(true)) => (theme::GREEN, "Claude Code".into()),
             (false, Some(false)) => (theme::RED, "Sem Claude Code".into()),
             (false, None) => (theme::YELLOW, "Claude Code…".into()),
@@ -338,6 +344,12 @@ impl Workspace {
         };
         let tip = if let Some(reason) = config.blocked() {
             reason.to_string()
+        } else if codex && self.codex_signed_out() {
+            "O Codex CLI precisa da sua conta ChatGPT. Clique para entrar com ela no navegador.".to_string()
+        } else if let Some(error) = self.service_error.as_ref().filter(|_| codex) {
+            format!("{} Clique para verificar de novo.", sentence(&format!("{error:#}")))
+        } else if codex {
+            format!("Codex CLI (experimental) em {}. Clique para verificar de novo.", config.address())
         } else if api {
             format!("{name} em {} (cobrança por token). Clique para testar a chave.", config.address())
         } else if self.service_online == Some(false) {
@@ -357,7 +369,13 @@ impl Workspace {
                 div().size(px(7.)).rounded_full().bg(color(dot)).into_any_element()
             })
             .child(label)
-            .on_click(cx.listener(|this, _, _, cx| this.recheck_service(cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if codex && this.codex_signed_out() {
+                    this.sign_in_to_codex(cx);
+                } else {
+                    this.recheck_service(cx);
+                }
+            }))
     }
 
     /// Publication of this computer's ID and the network observations behind it.

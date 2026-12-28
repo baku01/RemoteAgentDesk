@@ -34,7 +34,7 @@ const MAX_RESULT_CHARS: usize = 50_000;
 pub struct Prompt<'a> {
     pub text: &'a str,
     pub images: &'a [Image],
-    /// One of `Codex::models`.
+    /// One of `Codex::models`; empty for the one the CLI recommends.
     pub model: &'a str,
     /// One of the model's efforts; `None` is the model's default.
     pub effort: Option<&'a str>,
@@ -48,6 +48,8 @@ pub struct Conversation {
     account: Option<Account>,
     /// Between turns.
     live: Option<Live>,
+    /// The model that got the last prompt.
+    sent_to: Option<String>,
 }
 
 /// A thread confirmed as isolated, and its process.
@@ -69,13 +71,24 @@ impl Conversation {
             host: host.clone(),
             account: None,
             live: None,
+            sent_to: None,
         }
+    }
+
+    pub fn codex(&self) -> &Codex {
+        &self.codex
+    }
+
+    /// The model that got the prompt of the last `run_turn`; `None` if nothing was sent.
+    pub fn sent_to(&self) -> Option<&str> {
+        self.sent_to.as_deref()
     }
 
     /// Forgets the thread and the account, for another conversation. The next turn tells a new
     /// thread whatever `messages` it gets.
     pub fn reset(&mut self) {
         self.account = None;
+        self.sent_to = None;
         self.retire();
     }
 
@@ -100,6 +113,7 @@ impl Conversation {
         runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        self.sent_to = None;
         if self.host.screen && runner.screen_revoked() {
             // A thread keeps its tools for life.
             self.host.screen = false;
@@ -124,6 +138,7 @@ impl Conversation {
         let start = live.conn.start("turn/start", params)?;
         push(messages, "user", prompt_blocks(prompt.text, prompt.images));
         self.account = Some(live.account.clone());
+        self.sent_to = Some(model.info.id.clone());
 
         let Live {
             conn,
@@ -226,10 +241,10 @@ impl Conversation {
         let account = account::signed_in(conn).await?;
         recognize(self.account.as_ref(), &account)?;
         let models = models::list(conn).await?;
-        usable(&models, prompt)?;
+        let asked = usable(&models, prompt)?.info.id.clone();
         let tools = Tools::new(self.host.screen);
         let params = json!({
-            "model": prompt.model,
+            "model": asked,
             "modelProvider": PROVIDER,
             "sandbox": "read-only",
             "ephemeral": true,
@@ -245,7 +260,7 @@ impl Conversation {
         }
         let told = |key: &str| answer[key].as_str().unwrap_or_default().to_string();
         let (provider, model) = (told("modelProvider"), told("model"));
-        if provider != PROVIDER || model != prompt.model {
+        if provider != PROVIDER || model != asked {
             bail!("o Codex CLI escolheu outro serviço ou modelo ({provider}, {model}); nada foi enviado");
         }
         match answer["thread"]["id"].as_str() {
@@ -289,7 +304,7 @@ impl Live {
 
     /// Whether the prompt can be sent, by a newer list if this one does not have its model.
     async fn check(&mut self, prompt: &Prompt<'_>) -> Result<()> {
-        if self.models.iter().all(|model| model.info.id != prompt.model) {
+        if find(&self.models, prompt.model).is_none() {
             self.models = models::list(&mut self.conn).await?;
         }
         usable(&self.models, prompt).map(|_| ())
@@ -304,9 +319,17 @@ fn recognize(known: Option<&Account>, account: &Account) -> Result<()> {
     }
 }
 
+/// The model with this ID, or the recommended one when no model was chosen.
+fn find<'a>(models: &'a [Model], id: &str) -> Option<&'a Model> {
+    if id.is_empty() {
+        return models.iter().find(|model| model.recommended).or(models.first());
+    }
+    models.iter().find(|model| model.info.id == id)
+}
+
 /// The prompt's model, if it can take the prompt.
 fn usable<'a>(models: &'a [Model], prompt: &Prompt<'_>) -> Result<&'a Model> {
-    let Some(model) = models.iter().find(|model| model.info.id == prompt.model) else {
+    let Some(model) = find(models, prompt.model) else {
         bail!("o modelo {} não está disponível nesta conta ChatGPT", prompt.model);
     };
     if let Some(effort) = prompt.effort.filter(|effort| !model.info.accepts_effort(effort)) {
