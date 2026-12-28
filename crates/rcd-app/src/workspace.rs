@@ -64,9 +64,8 @@ fn restored_notice(saved: &Conversation, backend: Backend, host: &HostInfo) -> S
         text.push_str(". A última parte salva não pôde ser lida: ela continua do trecho anterior.");
     }
     match saved.resume(backend, host) {
-        Resume::Copy { clean: true } => text.push_str(
-            ". A pasta de trabalho do computador remoto mudou: a próxima mensagem começa uma conversa nova, sem este histórico.",
-        ),
+        Resume::Copy { clean: true } => text
+            .push_str(". A pasta de trabalho do computador remoto mudou: a próxima mensagem começa uma conversa nova, sem este histórico."),
         Resume::Copy { clean: false } => {
             text.push_str(&format!(". A próxima mensagem continua n{}, em uma cópia.", backend.service()));
         }

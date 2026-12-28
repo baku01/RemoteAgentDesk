@@ -227,6 +227,8 @@ fn told_of_upgrade(next: &Index, backend: Backend, legacy: bool) -> Option<Strin
             "A conversa continua em uma cópia n{service}, que recebe em texto só a parte mais recente: sem imagens e com resultados \
              longos cortados."
         )),
-        (false, false) => Some(format!("A conversa continua em uma cópia n{service}, com todas as mensagens anteriores.")),
+        (false, false) => Some(format!(
+            "A conversa continua em uma cópia n{service}, com todas as mensagens anteriores."
+        )),
     }
 }
