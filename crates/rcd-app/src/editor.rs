@@ -2,7 +2,9 @@
 //! text selection, Cmd/Ctrl+A, Cmd/Ctrl+C, Find-in-File Cmd/Ctrl+F, and copy actions) plus the
 //! interactive remote terminal.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -21,17 +23,32 @@ use crate::theme::{self, color};
 use crate::ui::{icon_button, shortcut, spinner, tooltip, Ellipsis as _};
 use crate::workspace::{bar, button, Workspace};
 
-actions!(editor, [EditorSelectAll, EditorCopy, EditorFind, EditorCloseFind, EditorCloseTab]);
+actions!(
+    editor,
+    [
+        EditorSelectAll,
+        EditorCopy,
+        EditorFind,
+        EditorCloseFind,
+        EditorCloseTab,
+        FindNext,
+        FindPrevious,
+        FindCase,
+    ]
+);
 
 const CONTEXT: &str = "Editor";
 
-pub fn bind_keys(cx: &mut App) {
+pub(crate) fn bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding::new("cmd-a", EditorSelectAll, Some(CONTEXT)),
         KeyBinding::new("ctrl-a", EditorSelectAll, Some(CONTEXT)),
         KeyBinding::new("cmd-c", EditorCopy, Some(CONTEXT)),
         KeyBinding::new("ctrl-c", EditorCopy, Some(CONTEXT)),
         KeyBinding::new("escape", EditorCloseFind, Some("Workspace")),
+        KeyBinding::new("f3", FindNext, Some("FindBar")),
+        KeyBinding::new("shift-f3", FindPrevious, Some("FindBar")),
+        KeyBinding::new("alt-c", FindCase, Some("FindBar")),
     ];
     if cfg!(target_os = "macos") {
         bindings.extend([
@@ -44,10 +61,56 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-w", EditorCloseTab, Some("Workspace")),
         ]);
     }
-    cx.bind_keys(bindings);
+    bindings
 }
 
 type Lines = Arc<Vec<HighlightedLine>>;
+type Matches = Arc<Vec<(usize, Range<usize>)>>;
+
+#[derive(Default)]
+struct Revision(Option<Rc<()>>);
+
+impl Revision {
+    fn start(&mut self, force: bool) -> Option<Rc<()>> {
+        if !force && self.0.is_some() {
+            return None;
+        }
+        let token = Rc::new(());
+        self.0 = Some(token.clone());
+        Some(token)
+    }
+
+    fn current(&self, token: &Rc<()>) -> bool {
+        self.0.as_ref().is_some_and(|current| Rc::ptr_eq(current, token))
+    }
+}
+
+#[derive(Default)]
+struct Horizontal {
+    width: Cell<Pixels>,
+    viewport: Cell<Pixels>,
+    offset: Cell<Pixels>,
+    reveal: Cell<Option<(usize, usize, usize)>>,
+}
+
+impl Horizontal {
+    fn scroll(&self, offset: Pixels, viewport: Pixels) {
+        let max = (self.width.get() - viewport).max(Pixels::ZERO);
+        self.offset.set(offset.clamp(Pixels::ZERO, max));
+    }
+
+    fn measure(&self, width: Pixels, viewport: Pixels, target: Option<Range<Pixels>>) {
+        self.viewport.set(viewport);
+        self.width.set(self.width.get().max(width + px(8.)));
+        let mut offset = self.offset.get();
+        if let Some(range) = target {
+            if range.start < offset || range.end > offset + viewport {
+                offset = (range.end + px(8.) - viewport).min(range.start);
+            }
+        }
+        self.scroll(offset, viewport);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CodePos {
@@ -70,6 +133,8 @@ enum TabKind {
 pub struct FileView {
     lines: Lines,
     raw_text: Arc<String>,
+    revision: Revision,
+    horizontal: Rc<Horizontal>,
     loading: bool,
     error: Option<String>,
     pub active_line: Option<usize>,
@@ -121,15 +186,24 @@ pub struct FindState {
     pub open: bool,
     pub field: Entity<TextField>,
     pub case_sensitive: bool,
-    pub matches: Vec<(usize, Range<usize>)>,
+    matches: Matches,
+    _search: Option<gpui::Task<()>>,
+    searching: bool,
     pub current: usize,
 }
 
 impl FindState {
+    pub(crate) fn clear(&mut self) {
+        self.matches = Matches::default();
+        self._search = None;
+        self.searching = false;
+        self.current = 0;
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> (Self, gpui::Subscription) {
         let field = cx.new(|cx| TextField::new("Buscar no arquivo…", false, cx));
         let sub = cx.subscribe_in(&field, window, |this: &mut Workspace, _, ev, _, cx| match ev {
-            TextFieldEvent::Changed => this.recompute_find_matches(true, cx),
+            TextFieldEvent::Changed => this.recompute_find_matches(cx),
             TextFieldEvent::Submit => this.find_step(1, cx),
             _ => {}
         });
@@ -138,7 +212,9 @@ impl FindState {
                 open: false,
                 field,
                 case_sensitive: false,
-                matches: Vec::new(),
+                matches: Matches::default(),
+                _search: None,
+                searching: false,
                 current: 0,
             },
             sub,
@@ -159,6 +235,11 @@ impl Tab {
         matches!(self.kind, TabKind::Terminal)
     }
 
+    pub(crate) fn differs_from_read(&self, output: &str) -> bool {
+        let TabKind::File(file) = &self.kind else { return false };
+        !file.loading && file.revision.0.is_some() && read_differs(&file.lines, output)
+    }
+
     fn file(path: String) -> Self {
         let title = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
         Self {
@@ -167,7 +248,9 @@ impl Tab {
             kind: TabKind::File(FileView {
                 lines: Arc::new(Vec::new()),
                 raw_text: Arc::new(String::new()),
-                loading: true,
+                revision: Revision::default(),
+                horizontal: Rc::default(),
+                loading: false,
                 error: None,
                 active_line: None,
                 active_col: 0,
@@ -184,6 +267,10 @@ impl Tab {
 impl Workspace {
     /// Opens (or refreshes) a remote file in a tab, reveals the editor pane, and makes it active.
     pub fn open_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.show_file(path, true, cx);
+    }
+
+    pub(crate) fn show_file(&mut self, path: &str, force: bool, cx: &mut Context<Self>) {
         if !self.panels.editor {
             self.panels.editor = true;
             self.panels.editor_shown += 1;
@@ -197,41 +284,71 @@ impl Workspace {
                 remote.tabs.len() - 1
             }
         };
+        let changed = remote.active_tab != Some(ix);
         remote.active_tab = Some(ix);
         remote.tree.selected = Some(abs.clone());
-        self.load_file(abs, cx);
+        self.load_file(abs, force, cx);
+        if changed && self.find.open {
+            self.recompute_find_matches(cx);
+        }
         cx.notify();
     }
 
-    fn load_file(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn invalidate_files(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_mut() else { return };
+        let mut interrupted = Vec::new();
+        for tab in &mut remote.tabs {
+            if let TabKind::File(file) = &mut tab.kind {
+                file.revision = Revision::default();
+                if file.loading {
+                    interrupted.push(tab.path.clone());
+                }
+            }
+        }
+        for path in interrupted {
+            self.load_file(path, false, cx);
+        }
+    }
+
+    fn load_file(&mut self, path: String, force: bool, cx: &mut Context<Self>) {
+        let connection = self.connection;
+        let Some(file) = self.file_mut(&path) else { return };
+        let Some(token) = file.revision.start(force) else { return };
+        file.loading = true;
         let target = path.clone();
-        self.with_file(&target, |f| {
-            f.loading = true;
-        });
         self.call_remote(Op::ReadRaw { path }, cx, move |this, outcome, cx| {
+            let Some(file) = this.file_mut(&target) else { return };
+            if !file.revision.current(&token) {
+                return;
+            }
             if !outcome.ok {
-                this.with_file(&target, |f| {
-                    f.loading = false;
-                    f.error = Some(outcome.output);
-                });
+                file.loading = false;
+                file.error = Some(outcome.output);
+                file.revision = Revision::default();
                 return;
             }
             let lang = Lang::from_path(&target);
-            let text = outcome.output;
-            let raw = Arc::new(text.clone());
+            let raw = Arc::new(outcome.output);
+            let text = raw.clone();
             let highlighting = cx.background_spawn(async move { highlight_text(lang, &text) });
             cx.spawn(async move |this, cx| {
                 let lines = Arc::new(highlighting.await);
                 let _ = this.update(cx, |this, cx| {
-                    this.with_file(&target, |f| {
-                        f.lines = lines;
-                        f.raw_text = raw;
-                        f.loading = false;
-                        f.error = None;
-                        f.selection = None;
-                    });
-                    if this.find.open {
-                        this.recompute_find_matches(false, cx);
+                    if this.connection != connection {
+                        return;
+                    }
+                    let Some(file) = this.file_mut(&target) else { return };
+                    if !file.revision.current(&token) {
+                        return;
+                    }
+                    file.lines = lines;
+                    file.raw_text = raw;
+                    file.loading = false;
+                    file.error = None;
+                    file.selection = None;
+                    file.horizontal = Rc::default();
+                    if this.find.open && this.active_file().is_some_and(|f| f.revision.current(&token)) {
+                        this.recompute_find_matches(cx);
                     }
                     cx.notify();
                 });
@@ -240,15 +357,16 @@ impl Workspace {
         });
     }
 
-    fn with_file(&mut self, path: &str, f: impl FnOnce(&mut FileView)) {
-        if let Some(remote) = self.remote_mut() {
-            if let Some(Tab {
-                kind: TabKind::File(view), ..
-            }) = remote.tabs.iter_mut().find(|t| t.path == path)
-            {
-                f(view);
-            }
+    fn file_mut(&mut self, path: &str) -> Option<&mut FileView> {
+        let tab = self.remote_mut()?.tabs.iter_mut().find(|t| t.path == path)?;
+        match &mut tab.kind {
+            TabKind::File(view) => Some(view),
+            TabKind::Terminal => None,
         }
+    }
+
+    pub(crate) fn file_visible(&self) -> bool {
+        self.panels.editor && self.active_file().is_some()
     }
 
     fn active_file(&self) -> Option<&FileView> {
@@ -293,7 +411,7 @@ impl Workspace {
             }
         }
         if self.find.open {
-            self.recompute_find_matches(false, cx);
+            self.recompute_find_matches(cx);
         }
         cx.notify();
     }
@@ -317,7 +435,7 @@ impl Workspace {
             }
         }
         if self.find.open {
-            self.recompute_find_matches(false, cx);
+            self.recompute_find_matches(cx);
         }
         cx.notify();
     }
@@ -329,7 +447,7 @@ impl Workspace {
             .filter(|t| !t.is_terminal())
             .map(|t| t.path.clone());
         if let Some(path) = path {
-            self.load_file(path, cx);
+            self.load_file(path, true, cx);
         }
     }
 
@@ -345,7 +463,7 @@ impl Workspace {
             self.panels.editor_shown += 1;
         }
         self.find.open = true;
-        self.recompute_find_matches(false, cx);
+        self.recompute_find_matches(cx);
         self.find.field.update(cx, |f, cx| {
             f.focus(window);
             f.select_all_text(cx);
@@ -356,8 +474,10 @@ impl Workspace {
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.open {
             self.find.open = false;
-            self.find.matches.clear();
-            self.find.current = 0;
+            self.find.clear();
+            if let Some(file) = self.active_file() {
+                file.horizontal.reveal.set(None);
+            }
             window.focus(&self.editor_focus);
             cx.notify();
         }
@@ -365,25 +485,44 @@ impl Workspace {
 
     pub fn toggle_find_case(&mut self, cx: &mut Context<Self>) {
         self.find.case_sensitive = !self.find.case_sensitive;
-        self.recompute_find_matches(true, cx);
+        self.recompute_find_matches(cx);
     }
 
-    pub fn recompute_find_matches(&mut self, jump: bool, cx: &mut Context<Self>) {
+    pub fn recompute_find_matches(&mut self, cx: &mut Context<Self>) {
         let query = self.find.field.read(cx).text().to_string();
         let case = self.find.case_sensitive;
-        let matches = match self.active_file() {
-            Some(file) if !query.is_empty() => find_in_lines(&file.lines, &query, case),
-            _ => Vec::new(),
+        self.find.clear();
+        let Some(file) = self.active_file().filter(|_| !query.is_empty()) else {
+            cx.notify();
+            return;
         };
-        self.find.matches = matches;
-        if self.find.matches.is_empty() {
-            self.find.current = 0;
+        if file.raw_text.len() < 128 * 1024 {
+            let matches = find_in_lines(&file.lines, &query, case);
+            self.apply_matches(matches, cx);
         } else {
-            self.find.current = self.find.current.min(self.find.matches.len() - 1);
-            if jump {
-                self.scroll_to_current_match();
-            }
+            let connection = self.connection;
+            let lines = file.lines.clone();
+            self.find.searching = true;
+            self.find._search = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                let source = lines.clone();
+                let search = cx.background_spawn(async move { find_in_lines(&source, &query, case) });
+                let matches = search.await;
+                let _ = this.update(cx, |this, cx| {
+                    let same_file = this.active_file().is_some_and(|f| Arc::ptr_eq(&f.lines, &lines));
+                    if this.connection == connection && this.find.open && same_file {
+                        this.apply_matches(matches, cx);
+                    }
+                });
+            }));
+            cx.notify();
         }
+    }
+
+    fn apply_matches(&mut self, matches: Vec<(usize, Range<usize>)>, cx: &mut Context<Self>) {
+        self.find.searching = false;
+        self.find.matches = Arc::new(matches);
+        self.scroll_to_current_match();
         cx.notify();
     }
 
@@ -405,6 +544,7 @@ impl Workspace {
         if let Some(file) = self.active_file_mut() {
             file.active_line = Some(line_ix);
             file.active_col = range.start;
+            file.horizontal.reveal.set(Some((line_ix, range.start, range.end)));
             file.scroll.scroll_to_item(line_ix, ScrollStrategy::Center);
         }
     }
@@ -543,10 +683,6 @@ impl Workspace {
     pub fn render_editor_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div()
             .id("editor-pane-root")
-            .key_context(CONTEXT)
-            .track_focus(&self.editor_focus)
-            .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.editor_select_all(cx)))
-            .on_action(cx.listener(|this, _: &EditorCopy, _, cx| this.editor_copy(cx)))
             .flex()
             .flex_col()
             .flex_1()
@@ -632,7 +768,25 @@ impl Workspace {
                 .children(tabs),
         );
 
-        let body = match active.and_then(|ix| remote.tabs.get(ix)) {
+        let tab = active.and_then(|ix| remote.tabs.get(ix));
+        let terminal = remote.terminal.as_ref().filter(|_| tab.is_some_and(Tab::is_terminal));
+        let tab_bar = tab_bar.when_some(terminal, |d, term| {
+            let enabled = term.read(cx).high_contrast;
+            let term = term.clone();
+            d.child(
+                icon_button("terminal-contrast", Icon::Bulb, enabled)
+                    .tooltip(tooltip("Alternar alto contraste do terminal"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        term.update(cx, |t, cx| {
+                            t.high_contrast = !t.high_contrast;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })),
+            )
+        });
+
+        let body = match tab {
             None => self.render_editor_empty(cx).into_any_element(),
             Some(Tab {
                 kind: TabKind::Terminal, ..
@@ -651,10 +805,15 @@ impl Workspace {
                 let line_count = view.lines.len();
                 let loading = view.loading;
                 let find_open = self.find.open;
-                let find_matches = if find_open { self.find.matches.clone() } else { Vec::new() };
+                let find_matches = self.find.matches.clone();
                 let find_current = self.find.current;
 
                 div()
+                    .id("editor-file")
+                    .key_context(CONTEXT)
+                    .track_focus(&self.editor_focus)
+                    .on_action(cx.listener(|this, _: &EditorSelectAll, _, cx| this.editor_select_all(cx)))
+                    .on_action(cx.listener(|this, _: &EditorCopy, _, cx| this.editor_copy(cx)))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -739,8 +898,11 @@ impl Workspace {
     fn render_find_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let total = self.find.matches.len();
         let query_empty = self.find.field.read(cx).text().is_empty();
+        let no_results = total == 0 && !self.find.searching;
         let counter = if query_empty {
             String::new()
+        } else if self.find.searching {
+            "Buscando…".to_string()
         } else if total == 0 {
             "Sem resultados".to_string()
         } else {
@@ -753,10 +915,14 @@ impl Workspace {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .h(px(36.))
-            .px(px(12.))
-            .overflow_hidden()
+            .key_context("FindBar")
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(1, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &FindCase, _, cx| this.toggle_find_case(cx)))
+            .flex_wrap()
+            .gap(px(4.))
+            .py(px(5.))
+            .px(px(8.))
             .bg(color(theme::BAR))
             .border_b_1()
             .border_color(color(theme::BORDER))
@@ -806,7 +972,7 @@ impl Workspace {
                             .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
                     })
                     .active(|s| s.bg(color(theme::SELECTED)))
-                    .tooltip(tooltip("Diferenciar maiúsculas/minúsculas"))
+                    .tooltip(tooltip("Diferenciar maiúsculas/minúsculas (Alt+C)"))
                     .child("Aa")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_find_case(cx))),
             )
@@ -817,18 +983,18 @@ impl Workspace {
                         .whitespace_nowrap()
                         .px(px(4.))
                         .text_size(px(12.))
-                        .text_color(color(if total == 0 { theme::RED } else { theme::MUTED }))
+                        .text_color(color(if no_results { theme::RED } else { theme::MUTED }))
                         .child(counter),
                 )
             })
             .child(
                 icon_button("find-prev", Icon::ChevronUp, false)
-                    .tooltip(tooltip("Ocorrência anterior"))
+                    .tooltip(tooltip("Ocorrência anterior (Shift+F3)"))
                     .on_click(cx.listener(|this, _, _, cx| this.find_step(-1, cx))),
             )
             .child(
                 icon_button("find-next", Icon::ChevronDown, false)
-                    .tooltip(tooltip("Próxima ocorrência (Enter)"))
+                    .tooltip(tooltip("Próxima ocorrência (Enter ou F3)"))
                     .on_click(cx.listener(|this, _, _, cx| this.find_step(1, cx))),
             )
             .child(div().flex_1().min_w_0())
@@ -905,13 +1071,14 @@ struct CodeLineElement {
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     selection: Option<Range<usize>>,
     select_to_end_bg: bool,
+    horizontal: Rc<Horizontal>,
     ws: WeakEntity<Workspace>,
 }
 
 struct CodeLinePrepaint {
     shaped: gpui::ShapedLine,
     hitbox: Hitbox,
-    sel_quad: Option<gpui::PaintQuad>,
+    sel: Option<Range<Pixels>>,
 }
 
 impl IntoElement for CodeLineElement {
@@ -966,21 +1133,26 @@ impl Element for CodeLineElement {
         let shaped = window.text_system().shape_line(self.text.clone(), font_size, &runs, None);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let sel_quad = self.selection.as_ref().and_then(|r| {
+        let target = self.horizontal.reveal.get().and_then(|(ix, start, end)| {
+            if self.line_ix != ix {
+                return None;
+            }
+            self.horizontal.reveal.set(None);
+            Some(shaped.x_for_index(start)..shaped.x_for_index(end))
+        });
+        let width = shaped.x_for_index(self.text.len());
+        self.horizontal.measure(width, bounds.size.width, target);
+
+        let sel = self.selection.as_ref().map(|r| {
             let x0 = shaped.x_for_index(r.start);
             let mut x1 = shaped.x_for_index(r.end);
             if self.select_to_end_bg {
                 x1 = (x1 + px(8.)).max(x0 + px(8.));
             }
-            (x1 > x0).then(|| {
-                fill(
-                    Bounds::new(point(bounds.left() + x0, bounds.top()), size(x1 - x0, theme::CODE_LINE)),
-                    color(theme::SELECTION_BG).opacity(0.8),
-                )
-            })
+            x0..x1
         });
 
-        CodeLinePrepaint { shaped, hitbox, sel_quad }
+        CodeLinePrepaint { shaped, hitbox, sel }
     }
 
     fn paint(
@@ -997,21 +1169,24 @@ impl Element for CodeLineElement {
         window.set_cursor_style(CursorStyle::IBeam, &hitbox);
 
         let shaped = std::mem::take(&mut prepaint.shaped);
-        let _ = shaped.paint_background(bounds.origin, theme::CODE_LINE, window, cx);
-        if let Some(quad) = prepaint.sel_quad.take() {
-            window.paint_quad(quad);
+        let origin = bounds.origin - point(self.horizontal.offset.get(), px(0.));
+        let _ = shaped.paint_background(origin, theme::CODE_LINE, window, cx);
+        if let Some(range) = prepaint.sel.take().filter(|r| !r.is_empty()) {
+            let start = origin + point(range.start, px(0.));
+            let bounds = Bounds::new(start, size(range.end - range.start, theme::CODE_LINE));
+            window.paint_quad(fill(bounds, color(theme::SELECTION_BG).opacity(0.8)));
         }
-        let _ = shaped.paint(bounds.origin, theme::CODE_LINE, window, cx);
+        let _ = shaped.paint(origin, theme::CODE_LINE, window, cx);
 
         let line_ix = self.line_ix;
-        let shaped = std::rc::Rc::new(shaped);
+        let shaped = Rc::new(shaped);
         {
             let ws = self.ws.clone();
             let hitbox = hitbox.clone();
             let shaped = shaped.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left && hitbox.is_hovered(window) {
-                    let col = shaped.closest_index_for_x((ev.position.x - bounds.left()).max(Pixels::ZERO));
+                    let col = shaped.closest_index_for_x((ev.position.x - origin.x).max(Pixels::ZERO));
                     let _ = ws.update(cx, |w, cx| {
                         w.editor_mouse_down(CodePos { line: line_ix, col }, ev.click_count, ev.modifiers.shift, window, cx);
                     });
@@ -1025,7 +1200,7 @@ impl Element for CodeLineElement {
             let shaped = shaped.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    let col = shaped.closest_index_for_x((ev.position.x - bounds.left()).max(Pixels::ZERO));
+                    let col = shaped.closest_index_for_x((ev.position.x - origin.x).max(Pixels::ZERO));
                     let _ = ws.update(cx, |w, cx| {
                         w.editor_mouse_move(CodePos { line: line_ix, col }, cx);
                     });
@@ -1043,12 +1218,7 @@ impl Element for CodeLineElement {
     }
 }
 
-fn code_view(
-    view: &FileView,
-    find_matches: Vec<(usize, Range<usize>)>,
-    find_current: usize,
-    cx: &mut Context<Workspace>,
-) -> impl IntoElement {
+fn code_view(view: &FileView, find_matches: Matches, find_current: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let lines = view.lines.clone();
     let active = view.active_line;
     let selection = view.ordered_selection();
@@ -1057,7 +1227,7 @@ fn code_view(
     let gutter = theme::GUTTER.max(px(18. + 8.5 * digits as f32));
 
     let current_match = find_matches.get(find_current).cloned();
-    let matches_arc = Arc::new(find_matches);
+    let horizontal = view.horizontal.clone();
 
     uniform_list("code", lines.len(), move |range, _, _| {
         range
@@ -1077,12 +1247,14 @@ fn code_view(
                 let highlights = merge_line_highlights(
                     text.len(),
                     spans,
-                    &matches_arc,
+                    &find_matches,
                     ix,
                     current_match.as_ref().filter(|(l, _)| *l == ix).map(|(_, r)| r),
                 );
 
                 let this_gutter = this.clone();
+                let scroll = horizontal.clone();
+                let ws = this.clone();
                 div()
                     .id(ix)
                     .flex()
@@ -1090,6 +1262,16 @@ fn code_view(
                     .h(theme::CODE_LINE)
                     .items_center()
                     .when(is_active, |d| d.bg(color(theme::ACTIVE_LINE)))
+                    .on_scroll_wheel(move |event, _, cx| {
+                        let delta = event.delta.pixel_delta(theme::CODE_LINE);
+                        let shift = event.modifiers.shift && delta.x == px(0.);
+                        let dx = if shift { delta.y } else { delta.x };
+                        if dx != px(0.) {
+                            scroll.scroll(scroll.offset.get() - dx, scroll.viewport.get());
+                            let _ = ws.update(cx, |_, cx| cx.notify());
+                            cx.stop_propagation();
+                        }
+                    })
                     .child(
                         div()
                             .id(("gutter", ix))
@@ -1116,6 +1298,7 @@ fn code_view(
                         highlights,
                         selection: line_sel,
                         select_to_end_bg,
+                        horizontal: horizontal.clone(),
                         ws: this.clone(),
                     }))
             })
@@ -1128,6 +1311,28 @@ fn code_view(
     .text_size(theme::CODE_TEXT)
     .line_height(theme::CODE_LINE)
     .text_color(color(theme::TEXT))
+}
+
+// Protocol 5 has no file version. Compare the numbered excerpt the agent already received.
+fn read_differs(lines: &[HighlightedLine], output: &str) -> bool {
+    let Some((_, content)) = output.split_once("<type>file</type>\n<content>\n") else {
+        return false;
+    };
+    for row in content.lines().take_while(|row| !row.is_empty()) {
+        let Some((number, shown)) = row.split_once(": ") else { break };
+        let Some(ix) = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else {
+            break;
+        };
+        let Some((line, _)) = lines.get(ix) else { return true };
+        if line == shown {
+            continue;
+        }
+        let expanded = shown.replace('\t', "    ");
+        if line != &expanded && (!line.starts_with(&expanded) || shown.chars().count() < 2000) {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_in_lines(lines: &[HighlightedLine], query: &str, case_sensitive: bool) -> Vec<(usize, Range<usize>)> {
@@ -1188,60 +1393,49 @@ fn merge_line_highlights(
     line_ix: usize,
     active_match: Option<&Range<usize>>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let line_matches: Vec<&Range<usize>> = all_matches.iter().filter(|(l, _)| *l == line_ix).map(|(_, r)| r).collect();
-    if line_matches.is_empty() {
-        return syntax
-            .iter()
-            .map(|(r, c)| {
-                (
-                    r.clone(),
-                    HighlightStyle {
-                        color: Some(color(*c)),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-    }
-
-    let mut cuts = Vec::with_capacity(syntax.len() * 2 + line_matches.len() * 2 + 2);
-    cuts.push(0);
-    cuts.push(line_len);
-    for (r, _) in syntax {
-        cuts.push(r.start.min(line_len));
-        cuts.push(r.end.min(line_len));
-    }
-    for r in &line_matches {
-        cuts.push(r.start.min(line_len));
-        cuts.push(r.end.min(line_len));
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
-
-    let mut out = Vec::new();
-    for pair in cuts.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if a >= b {
-            continue;
+    let first = all_matches.partition_point(|(ix, _)| *ix < line_ix);
+    let end = all_matches.partition_point(|(ix, _)| *ix <= line_ix);
+    let mut matches = &all_matches[first..end];
+    let mut syntax = syntax;
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut pos = 0;
+    while pos < line_len {
+        while syntax.first().is_some_and(|(r, _)| r.end <= pos) {
+            syntax = &syntax[1..];
         }
-        let fg = syntax.iter().find(|(r, _)| r.start <= a && b <= r.end).map(|(_, c)| color(*c));
-        let bg = if active_match.is_some_and(|r| r.start <= a && b <= r.end) {
-            Some(color(theme::MATCH_ACTIVE_BG))
-        } else if line_matches.iter().any(|r| r.start <= a && b <= r.end) {
-            Some(color(theme::MATCH_BG))
-        } else {
-            None
-        };
-        if fg.is_some() || bg.is_some() {
-            out.push((
-                a..b,
-                HighlightStyle {
-                    color: fg,
-                    background_color: bg,
-                    ..Default::default()
-                },
-            ));
+        while matches.first().is_some_and(|(_, r)| r.end <= pos) {
+            matches = &matches[1..];
         }
+        let mut next = line_len;
+        let mut style = HighlightStyle::default();
+        if let Some((range, fg)) = syntax.first() {
+            if range.start <= pos {
+                style.color = Some(color(*fg));
+                next = next.min(range.end);
+            } else {
+                next = next.min(range.start);
+            }
+        }
+        if let Some((_, range)) = matches.first() {
+            if range.start <= pos {
+                let active = active_match == Some(range);
+                style.background_color = Some(color(if active { theme::MATCH_ACTIVE_BG } else { theme::MATCH_BG }));
+                next = next.min(range.end);
+            } else {
+                next = next.min(range.start);
+            }
+        }
+        if style.color.is_some() || style.background_color.is_some() {
+            if let Some((last, previous)) = out.last_mut().filter(|(r, _)| r.end == pos) {
+                if style.color == previous.color && style.background_color == previous.background_color {
+                    last.end = next;
+                    pos = next;
+                    continue;
+                }
+            }
+            out.push((pos..next, style));
+        }
+        pos = next;
     }
     out
 }
@@ -1277,6 +1471,73 @@ fn empty_box(title: &str, hint: &str) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_previews_share_one_load_and_old_replies_expire() {
+        let mut revision = Revision::default();
+        let first = revision.start(false).unwrap();
+        for _ in 1..10 {
+            assert!(revision.start(false).is_none());
+        }
+        let manual = revision.start(true).unwrap();
+        assert!(!revision.current(&first));
+        assert!(revision.current(&manual));
+        let lines = highlight_text(Lang::Plain, "um\ndois\ttrês");
+        let excerpt = "<type>file</type>\n<content>\n2: dois\ttrês\n\n";
+        assert!(!read_differs(&lines, excerpt));
+        assert!(read_differs(&lines, &excerpt.replace("dois", "quatro")));
+        let changed = revision.start(true).unwrap();
+        assert!(!revision.current(&manual));
+        assert!(revision.current(&changed));
+        assert!(!Revision::default().current(&changed));
+    }
+
+    #[test]
+    fn horizontal_reveal_keeps_the_hit_inside_the_text_viewport() {
+        let scroll = Horizontal::default();
+        for scale in [1., 1.25, 1.5, 2.] {
+            let hit = px(4000. * scale)..px(4040. * scale);
+            let viewport = px(220. * scale);
+            scroll.measure(hit.end, viewport, Some(hit.clone()));
+            assert!(scroll.offset.get() <= hit.start);
+            assert!(scroll.offset.get() + viewport >= hit.end);
+            scroll.measure(px(40.), viewport, Some(px(0.)..px(20.)));
+            assert_eq!(scroll.offset.get(), px(0.));
+        }
+    }
+
+    #[test]
+    fn syntax_and_matches_intersect_at_unicode_byte_boundaries() {
+        let lines = highlight_text(Lang::Plain, "é\naé é\né");
+        let hits = find_in_lines(&lines, "é", true);
+        let spans = [(0..3, theme::GREEN), (4..6, theme::RED)];
+        let merged = merge_line_highlights(6, &spans, &hits, 1, Some(&(4..6)));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].0, 0..1);
+        assert_eq!(merged[0].1.background_color, None);
+        assert_eq!(merged[1].0, 1..3);
+        assert_eq!(merged[1].1.background_color, Some(color(theme::MATCH_BG)));
+        assert_eq!(merged[1].1.color, Some(color(theme::GREEN)));
+        assert_eq!(merged[2].0, 4..6);
+        assert_eq!(merged[2].1.background_color, Some(color(theme::MATCH_ACTIVE_BG)));
+        assert_eq!(merged[2].1.color, Some(color(theme::RED)));
+        let moved = merge_line_highlights(6, &spans, &hits, 1, Some(&(1..3)));
+        assert_eq!(moved[1].1.background_color, merged[2].1.background_color);
+        assert_eq!(moved[2].1.background_color, merged[1].1.background_color);
+    }
+
+    #[test]
+    fn dense_search_coalesces_adjacent_runs_around_the_active_match() {
+        for len in [10_000, 20_000] {
+            let hits = Arc::new(find_in_lines(&[("a".repeat(len), vec![])], "a", true));
+            let mid = len / 2;
+            let merged = merge_line_highlights(len, &[], &hits, 0, Some(&hits[mid].1));
+            assert_eq!(merged.len(), 3);
+            assert_eq!(merged[0].0, 0..mid);
+            assert_eq!(merged[1].0, mid..mid + 1);
+            assert_eq!(merged[2].0, mid + 1..len);
+        }
+    }
 
     #[test]
     fn find_in_lines_supports_case_insensitive_and_sensitive() {

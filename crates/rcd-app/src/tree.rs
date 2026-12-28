@@ -3,10 +3,11 @@
 //! download and upload (see `transfers`): a button on hover, and files dropped on a folder.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, Context, Focusable, FontWeight, SharedString, Window};
+use gpui::{div, prelude::*, px, uniform_list, Context, Focusable, FontWeight, SharedString, Window};
 use rcd_core::protocol::Op;
-use rcd_core::tools::DirEntry;
+use rcd_core::tools::{DirEntry, Outcome};
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
@@ -16,20 +17,28 @@ use crate::workspace::{bar, Workspace};
 pub struct Tree {
     pub root: String,
     windows: bool,
-    children: HashMap<String, Vec<DirEntry>>,
+    children: HashMap<String, Result<Vec<DirEntry>, String>>,
+    dirty: HashSet<String>,
+    cached: Option<(String, Rc<Vec<RowKind>>)>,
     expanded: HashSet<String>,
     loading: HashSet<String>,
     pub selected: Option<String>,
 }
 
+#[derive(Clone)]
 enum RowKind {
     Entry {
-        path: String,
-        name: String,
+        path: SharedString,
+        name: SharedString,
         depth: usize,
         dir: bool,
         open: bool,
         loading: bool,
+    },
+    Failed {
+        parent: String,
+        error: String,
+        depth: usize,
     },
     Empty {
         parent: String,
@@ -45,6 +54,8 @@ impl Tree {
             root,
             windows,
             children: HashMap::new(),
+            dirty: HashSet::new(),
+            cached: None,
             expanded,
             loading: HashSet::new(),
             selected: None,
@@ -96,7 +107,8 @@ impl Tree {
     /// Opens `dir`; whether it still has to be loaded.
     pub fn expand(&mut self, dir: &str) -> bool {
         let opened = self.expanded.insert(dir.to_string());
-        opened || !self.children.contains_key(dir)
+        self.cached = None;
+        opened || !matches!(self.children.get(dir), Some(Ok(_)))
     }
 
     /// The folder `path` is in (the root for anything at its top).
@@ -109,69 +121,129 @@ impl Tree {
         }
     }
 
+    pub(crate) fn refresh_parent(&self, path: &str) -> String {
+        let mut dir = self.parent_of(&self.absolute(path));
+        while dir.starts_with(&self.root) && dir != self.root {
+            if self.children.contains_key(&dir) || self.loading.contains(&dir) {
+                return dir;
+            }
+            let parent = self.parent_of(&dir);
+            if parent == dir {
+                break;
+            }
+            dir = parent;
+        }
+        self.root.clone()
+    }
+
     pub fn collapse_all(&mut self) {
+        self.cached = None;
         self.expanded.clear();
         self.expanded.insert(self.root.clone());
     }
 
-    fn rows(&self, filter: &str) -> Vec<RowKind> {
-        let mut out = Vec::new();
-        let needle = filter.trim().to_lowercase();
-        if needle.is_empty() {
-            self.push_rows(&self.root, 0, &mut out);
-        } else {
-            self.push_filtered(&self.root, &needle, &mut out);
+    fn visible(&self, dir: &str) -> bool {
+        let mut path = dir;
+        while self.expanded.contains(path) {
+            if path == self.root {
+                return true;
+            }
+            let split = path.rsplit_once(self.sep());
+            let Some((prefix, name)) = split else { return false };
+            let parent = if prefix == self.root.trim_end_matches(self.sep()) {
+                self.root.as_str()
+            } else {
+                prefix
+            };
+            let Some(Ok(entries)) = self.children.get(parent) else {
+                return false;
+            };
+            if parent == path || !entries.iter().any(|entry| entry.dir && entry.name == name) {
+                return false;
+            }
+            path = parent;
         }
-        out
+        false
     }
 
-    fn push_rows(&self, dir: &str, depth: usize, out: &mut Vec<RowKind>) {
-        let Some(entries) = self.children.get(dir) else {
-            return;
+    fn ready(&mut self, shown: bool) -> Vec<String> {
+        if !shown {
+            return Vec::new();
+        }
+        let dirs: Vec<_> = self
+            .dirty
+            .iter()
+            .filter(|dir| !self.loading.contains(*dir) && self.visible(dir))
+            .cloned()
+            .collect();
+        for dir in &dirs {
+            self.dirty.remove(dir);
+            self.loading.insert(dir.clone());
+            self.cached = None;
+        }
+        dirs
+    }
+
+    fn finish(&mut self, dir: String, outcome: Outcome) {
+        self.loading.remove(&dir);
+        self.cached = None;
+        let entries = if outcome.ok {
+            serde_json::from_str(&outcome.output).map_err(|e| format!("Resposta inválida ao listar a pasta: {e}"))
+        } else {
+            Err(outcome.output)
         };
-        if entries.is_empty() && depth > 0 {
+        self.children.insert(dir, entries);
+    }
+
+    fn rows(&mut self, filter: &str) -> Rc<Vec<RowKind>> {
+        if let Some((previous, rows)) = &self.cached {
+            if previous == filter {
+                return rows.clone();
+            }
+        }
+        let mut out = Vec::new();
+        self.push_rows(&self.root, 0, &filter.trim().to_lowercase(), &mut out);
+        let rows = Rc::new(out);
+        self.cached = Some((filter.to_string(), rows.clone()));
+        rows
+    }
+
+    fn push_rows(&self, dir: &str, depth: usize, needle: &str, out: &mut Vec<RowKind>) {
+        let filtered = !needle.is_empty();
+        let entries = match self.children.get(dir) {
+            Some(Ok(entries)) => entries,
+            Some(Err(error)) if !self.loading.contains(dir) && self.visible(dir) => {
+                out.push(RowKind::Failed {
+                    parent: dir.to_string(),
+                    error: error.clone(),
+                    depth,
+                });
+                return;
+            }
+            _ => return,
+        };
+        if entries.is_empty() && !filtered && !self.loading.contains(dir) {
             out.push(RowKind::Empty {
                 parent: dir.to_string(),
                 depth,
             });
-            return;
         }
         for e in entries {
-            let path = self.join(dir, &e.name);
-            let open = e.dir && self.expanded.contains(&path);
-            let loading = e.dir && self.loading.contains(&path);
-            out.push(RowKind::Entry {
-                path: path.clone(),
-                name: e.name.clone(),
-                depth,
-                dir: e.dir,
-                open,
-                loading,
-            });
-            if open {
-                self.push_rows(&path, depth + 1, out);
-            }
-        }
-    }
-
-    fn push_filtered(&self, dir: &str, needle: &str, out: &mut Vec<RowKind>) {
-        let Some(entries) = self.children.get(dir) else {
-            return;
-        };
-        for e in entries {
-            let path = self.join(dir, &e.name);
-            if e.name.to_lowercase().contains(needle) {
+            let path: SharedString = self.join(dir, &e.name).into();
+            let open = e.dir && self.expanded.contains(path.as_str());
+            if !filtered || e.name.to_lowercase().contains(needle) {
+                let name = if filtered { self.relative(&path) } else { e.name.clone() };
                 out.push(RowKind::Entry {
                     path: path.clone(),
-                    name: self.relative(&path),
-                    depth: 0,
+                    name: name.into(),
+                    depth,
                     dir: e.dir,
-                    open: e.dir && self.expanded.contains(&path),
-                    loading: e.dir && self.loading.contains(&path),
+                    open,
+                    loading: e.dir && self.loading.contains(path.as_str()),
                 });
             }
-            if e.dir {
-                self.push_filtered(&path, needle, out);
+            if open || (filtered && e.dir) {
+                self.push_rows(&path, if filtered { 0 } else { depth + 1 }, needle, out);
             }
         }
     }
@@ -193,37 +265,32 @@ fn file_icon_color(name: &str) -> u32 {
 impl Workspace {
     pub fn load_dir(&mut self, dir: String, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_mut() {
-            remote.tree.loading.insert(dir.clone());
+            remote.tree.dirty.insert(dir);
         }
-        let target = dir.clone();
-        self.call_remote(Op::ListEntries { path: dir }, cx, move |this, outcome, _| {
-            if let Some(remote) = this.remote_mut() {
-                remote.tree.loading.remove(&target);
-                let entries = if outcome.ok {
-                    serde_json::from_str(&outcome.output).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                remote.tree.children.insert(target, entries);
-            }
-        });
+        self.flush_tree(cx);
     }
 
-    /// Reloads every open directory (after Claude may have created or removed files).
-    pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
-        let dirs: Vec<String> = match self.remote() {
-            Some(r) => r
-                .tree
-                .expanded
-                .iter()
-                .filter(|d| r.tree.children.contains_key(*d) || *d == &r.tree.root)
-                .cloned()
-                .collect(),
-            None => return,
-        };
-        for d in dirs {
-            self.load_dir(d, cx);
+    pub(crate) fn flush_tree(&mut self, cx: &mut Context<Self>) {
+        let shown = self.panels.files;
+        let Some(remote) = self.remote_mut() else { return };
+        let dirs = remote.tree.ready(shown);
+        for path in dirs {
+            let target = path.clone();
+            self.call_remote(Op::ListEntries { path }, cx, move |this, outcome, cx| {
+                if let Some(remote) = this.remote_mut() {
+                    remote.tree.finish(target, outcome);
+                    this.flush_tree(cx);
+                }
+            });
         }
+    }
+
+    pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_mut() else { return };
+        let tree = &mut remote.tree;
+        tree.dirty.extend(tree.children.keys().cloned());
+        tree.dirty.extend(tree.expanded.iter().cloned());
+        self.flush_tree(cx);
     }
 
     fn collapse_tree(&mut self, cx: &mut Context<Self>) {
@@ -236,11 +303,14 @@ impl Workspace {
     fn click_row(&mut self, path: String, dir: bool, cx: &mut Context<Self>) {
         let Some(remote) = self.remote_mut() else { return };
         if dir {
-            if !remote.tree.expanded.remove(&path) {
-                remote.tree.expanded.insert(path.clone());
-                if !remote.tree.children.contains_key(&path) {
-                    self.load_dir(path, cx);
+            let tree = &mut remote.tree;
+            tree.cached = None;
+            if !tree.expanded.remove(&path) {
+                tree.expanded.insert(path.clone());
+                if !matches!(tree.children.get(&path), Some(Ok(_))) && !tree.loading.contains(&path) {
+                    tree.dirty.insert(path);
                 }
+                self.flush_tree(cx);
             }
             cx.notify();
         } else {
@@ -250,11 +320,22 @@ impl Workspace {
 
     pub fn render_tree_pane(&mut self, width: gpui::Pixels, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div().flex().flex_col().flex_none().w(width).h_full().bg(color(theme::BG));
-        let Some(remote) = self.remote() else { return pane };
-
         let filter_text = self.tree_filter.read(cx).text().to_string();
         let filter_focused = self.tree_filter.focus_handle(cx).is_focused(window);
+        let Some(remote) = self.remote_mut() else { return pane };
+        let rows = remote.tree.rows(&filter_text);
         let root_loading = remote.tree.loading.contains(&remote.tree.root);
+
+        let tree = &remote.tree;
+        let root_name = tree
+            .root
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(&tree.root)
+            .to_string();
+        let root_path = tree.root.clone();
+
+        let no_matches = !filter_text.trim().is_empty() && rows.is_empty() && tree.loading.is_empty();
 
         let header = bar()
             .pl(px(12.))
@@ -342,21 +423,68 @@ impl Workspace {
                     }),
             );
 
-        let tree = &remote.tree;
-        let root_name = tree
-            .root
-            .rsplit(['/', '\\'])
-            .find(|s| !s.is_empty())
-            .unwrap_or(&tree.root)
-            .to_string();
-        let root_path = tree.root.clone();
-
-        // Before the rows, which hold on to `cx` until they are drawn.
         let transfers = self.render_transfers(cx);
         let drop_root = root_path.clone();
-        let rows = tree.rows(&filter_text);
-        let no_matches = !filter_text.trim().is_empty() && rows.is_empty();
-        let rendered_rows = rows.into_iter().enumerate().map(|(row_ix, row)| match row {
+        let ws = cx.entity().downgrade();
+        let list = uniform_list("tree-rows", rows.len(), move |range, _, cx| {
+            ws.update(cx, |this, cx| {
+                range.map(|ix| this.render_tree_row(ix, rows[ix].clone(), cx)).collect()
+            })
+            .unwrap_or_default()
+        })
+        .flex_1()
+        .min_h_0();
+
+        pane.child(header)
+            .child(filter_bar)
+            .child(
+                div()
+                    .id("tree")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .py(px(4.))
+                    .text_size(theme::UI_TEXT)
+                    // Dropped anywhere else in the tree: into the session folder.
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(color(theme::HOVER)))
+                    .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.upload_to(drop_root.clone(), paths.paths().to_vec(), cx);
+                    }))
+                    .child(
+                        div()
+                            .id("tree-root")
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(theme::TREE_ROW)
+                            .px(px(10.))
+                            .tooltip(tooltip(root_path))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child(icon(Icon::FolderOpen, color(theme::ACCENT)).size(px(13.)))
+                            .child(div().flex_1().min_w_0().ellipsis().child(root_name))
+                            .when(root_loading, |d| d.child(spinner("root-load", px(11.), theme::ACCENT))),
+                    )
+                    .when(!no_matches, |d| d.child(list))
+                    .when(no_matches, |d| {
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(12.))
+                                .text_size(theme::UI_SMALL)
+                                .text_color(color(theme::DIM))
+                                .child("Nenhum arquivo carregado corresponde ao filtro."),
+                        )
+                    }),
+            )
+            .when_some(transfers, |pane, list| pane.child(list))
+    }
+
+    fn render_tree_row(&self, row_ix: usize, row: RowKind, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match row {
             RowKind::Entry {
                 path,
                 name,
@@ -365,12 +493,12 @@ impl Workspace {
                 open,
                 loading,
             } => {
-                let selected = tree.selected.as_deref() == Some(path.as_str());
+                let selected = self.remote().and_then(|r| r.tree.selected.as_deref()) == Some(path.as_str());
                 let click_path = path.clone();
                 let tip_path = path.clone();
                 let download_path = path.clone();
                 // Dropped files go into the folder, or next to the file.
-                let drop_dir = if dir { path.clone() } else { tree.parent_of(&path) };
+                let drop_path = path.clone();
                 let upload_dir = path.clone();
                 let glyph = match (dir, open) {
                     (true, true) => Icon::FolderOpen,
@@ -387,7 +515,7 @@ impl Workspace {
                     file_icon_color(&name)
                 };
                 div()
-                    .id(SharedString::from(path))
+                    .id(path)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -426,7 +554,7 @@ impl Workspace {
                                 .tooltip(tooltip("Enviar arquivos para esta pasta"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.pick_upload(upload_dir.clone(), cx);
+                                    this.pick_upload(upload_dir.to_string(), cx);
                                 })),
                         )
                     })
@@ -439,16 +567,19 @@ impl Workspace {
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.download_remote(download_path.clone(), cx);
+                                this.download_remote(download_path.to_string(), cx);
                             })),
                     )
                     .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
                         style.bg(color(theme::SELECTED)).text_color(color(theme::TEXT_BRIGHT))
                     })
                     .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
-                        this.upload_to(drop_dir.clone(), paths.paths().to_vec(), cx);
+                        if let Some(remote) = this.remote() {
+                            let target = if dir { drop_path.to_string() } else { remote.tree.parent_of(&drop_path) };
+                            this.upload_to(target, paths.paths().to_vec(), cx);
+                        }
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.click_row(click_path.clone(), dir, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.click_row(click_path.to_string(), dir, cx)))
                     .into_any_element()
             }
             RowKind::Empty { parent, depth } => div()
@@ -463,53 +594,28 @@ impl Workspace {
                 .text_color(color(theme::DIM))
                 .child("(pasta vazia)")
                 .into_any_element(),
-        });
-
-        pane.child(header)
-            .child(filter_bar)
-            .child(
-                div()
-                    .id("tree")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .py(px(4.))
-                    .text_size(theme::UI_TEXT)
-                    // Dropped anywhere else in the tree: into the session folder.
-                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(color(theme::HOVER)))
-                    .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
-                        this.upload_to(drop_root.clone(), paths.paths().to_vec(), cx);
-                    }))
-                    .child(
-                        div()
-                            .id("tree-root")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(theme::TREE_ROW)
-                            .px(px(10.))
-                            .tooltip(tooltip(root_path))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(theme::TEXT_BRIGHT))
-                            .child(icon(Icon::FolderOpen, color(theme::ACCENT)).size(px(13.)))
-                            .child(div().flex_1().min_w_0().ellipsis().child(root_name))
-                            .when(root_loading, |d| d.child(spinner("root-load", px(11.), theme::ACCENT))),
-                    )
-                    .children(rendered_rows)
-                    .when(no_matches, |d| {
-                        d.child(
-                            div()
-                                .px(px(12.))
-                                .py(px(12.))
-                                .text_size(theme::UI_SMALL)
-                                .text_color(color(theme::DIM))
-                                .child("Nenhum arquivo carregado corresponde ao filtro."),
-                        )
-                    }),
-            )
-            .when_some(transfers, |pane, list| pane.child(list))
+            RowKind::Failed { parent, error, depth } => div()
+                .id(SharedString::from(format!("retry:{parent}")))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(theme::TREE_ROW)
+                .pl(px(8. + theme::TREE_INDENT * depth as f32))
+                .text_size(px(11.5))
+                .text_color(color(theme::YELLOW))
+                .cursor_pointer()
+                .tooltip(tooltip(format!("{parent} — {error}")))
+                .child(icon(Icon::Refresh, color(theme::YELLOW)).size(px(12.)))
+                .child(div().flex_1().min_w_0().ellipsis().child(format!("Tentar de novo · {error}")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(remote) = this.remote_mut() {
+                        remote.tree.expand(&parent);
+                    }
+                    this.load_dir(parent.clone(), cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        }
     }
 }
 
@@ -533,7 +639,76 @@ fn row_action(id: (&'static str, usize), glyph: Icon) -> gpui::Stateful<gpui::Di
 
 #[cfg(test)]
 mod tests {
-    use super::Tree;
+    use super::*;
+
+    #[test]
+    fn listing_errors_are_retryable_and_distinct_from_empty() {
+        let mut tree = Tree::new("/".into(), false);
+        for failure in [Outcome::err("sem acesso"), Outcome::ok("inválido")] {
+            tree.finish("/".into(), failure);
+            assert!(matches!(tree.rows("").as_slice(), [RowKind::Failed { .. }]));
+            assert!(matches!(tree.rows("filtro").as_slice(), [RowKind::Failed { .. }]));
+            assert!(tree.expand("/"));
+        }
+        tree.finish("/".into(), Outcome::ok("[]"));
+        assert!(matches!(tree.rows("").as_slice(), [RowKind::Empty { .. }]));
+        tree.finish("/".into(), Outcome::ok(r#"[{"name":"src","dir":true}]"#));
+        tree.expand("/src");
+        tree.finish("/src".into(), Outcome::err("sem acesso"));
+        assert!(matches!(tree.rows("")[1], RowKind::Failed { .. }));
+        tree.collapse_all();
+        assert!(tree.expand("/src"));
+        tree.finish("/src".into(), Outcome::ok("[]"));
+        assert!(matches!(tree.rows("")[1], RowKind::Empty { .. }));
+    }
+
+    #[test]
+    fn refresh_waits_for_visibility_and_coalesces_in_flight_changes() {
+        let mut tree = Tree::new("/".into(), false);
+        tree.finish("/".into(), Outcome::ok(r#"[{"name":"src","dir":true}]"#));
+        tree.expand("/src");
+        assert_eq!(tree.refresh_parent("src/novo/arquivo"), "/");
+        tree.dirty.insert("/src".into());
+        assert!(tree.ready(false).is_empty());
+        assert_eq!(tree.ready(true), ["/src"]);
+        assert_eq!(tree.refresh_parent("src/novo/arquivo"), "/src");
+        for _ in 0..10 {
+            tree.dirty.insert("/src".into());
+            assert!(tree.ready(true).is_empty());
+        }
+        tree.collapse_all();
+        tree.finish("/src".into(), Outcome::ok("[]"));
+        assert!(tree.ready(true).is_empty());
+        tree.expand("/src");
+        assert_eq!(tree.ready(true), ["/src"]);
+        tree.finish("/src".into(), Outcome::ok("[]"));
+        assert!(tree.ready(true).is_empty());
+        tree.finish("/".into(), Outcome::ok("[]"));
+        tree.dirty.insert("/src".into());
+        assert!(tree.ready(true).is_empty());
+    }
+
+    #[test]
+    fn rows_are_shared_until_structure_or_filter_changes() {
+        let mut tree = Tree::new("/".into(), false);
+        let entry = |name: String, dir: bool| DirEntry { name, dir };
+        let dirs: Vec<_> = (0..20).map(|i| entry(i.to_string(), true)).collect();
+        tree.finish("/".into(), Outcome::ok(serde_json::to_string(&dirs).unwrap()));
+        let files: Vec<_> = (0..500).map(|i| entry(format!("f{i}"), false)).collect();
+        let listing = serde_json::to_string(&files).unwrap();
+        for i in 0..20 {
+            let dir = format!("/{i}");
+            tree.expand(&dir);
+            tree.finish(dir, Outcome::ok(listing.clone()));
+        }
+        let rows = tree.rows("");
+        assert_eq!(rows.len(), 10_020);
+        assert!(Rc::ptr_eq(&rows, &tree.rows("")));
+        tree.collapse_all();
+        assert_eq!(tree.rows("").len(), 20);
+        assert_eq!(tree.rows("F499").len(), 20);
+        assert!(tree.rows("missing").is_empty());
+    }
 
     #[test]
     fn parents_of_paths_on_either_os() {
