@@ -31,10 +31,10 @@ pub const TARGET: &str = env!("RCD_TARGET");
 pub fn repository() -> &'static str {
     option_env!("RCD_UPDATE_REPO")
         .filter(|r| !r.is_empty())
-        .unwrap_or("baku01/RemoteClaudeDesk")
+        .unwrap_or("baku01/RemoteAgentDesk")
 }
 
-/// The release asset this build updates from.
+/// Installed updaters match both asset names and their checksums by exact name.
 pub fn asset_name() -> String {
     format!("remote-claude-desk-{TARGET}{}", std::env::consts::EXE_SUFFIX)
 }
@@ -98,7 +98,7 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
 
 fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .user_agent(format!("RemoteClaudeDesk/{CURRENT_VERSION}"))
+        .user_agent(format!("RemoteAgentDesk/{CURRENT_VERSION}"))
         .timeout(std::time::Duration::from_secs(120))
         .build()?)
 }
@@ -210,7 +210,7 @@ fn staging_path() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| anyhow!("executável sem pasta"))?;
     Ok(dir.join(format!(
-        ".remote-claude-desk-update-{}{}",
+        ".remote-agent-desk-update-{}{}",
         std::process::id(),
         std::env::consts::EXE_SUFFIX
     )))
@@ -291,6 +291,7 @@ pub mod macos {
         std::fs::write(&archive, zip).with_context(|| format!("gravando {}", archive.display()))?;
         let extracted = staging.join("app");
         run(Command::new("ditto").args(["-x", "-k"]).arg(&archive).arg(&extracted))?;
+        // The archive's app name can change. Keep the installed path for restart().
         let new_app = std::fs::read_dir(&extracted)?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
             .find(|path| path.extension().is_some_and(|ext| ext == "app"))
@@ -352,6 +353,13 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn asset_names_match_installed_updaters() {
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        assert_eq!(asset_name(), format!("remote-claude-desk-{TARGET}{suffix}"));
+        assert_eq!(bundle_asset_name(), format!("remote-claude-desk-{TARGET}.app.zip"));
     }
 
     #[test]

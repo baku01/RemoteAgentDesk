@@ -171,7 +171,7 @@ impl Element {
 /// Not `xcap::Window::all`: it drops windows without a title, and macOS gives other apps'
 /// titles only to apps with Screen Recording permission, which reading windows does not need.
 /// Everything else comes without permission; titles are read through Accessibility instead.
-/// RemoteClaudeDesk's own windows are left out, so Claude never reads or clicks them.
+/// RemoteAgentDesk's own windows are left out, so Claude never reads or clicks them.
 pub fn windows() -> Result<Vec<WindowInfo>> {
     let raw = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP_ELEMENTS, 0) };
     if raw.is_null() {
@@ -279,7 +279,7 @@ impl Tree {
     pub fn new() -> Result<Self> {
         if !crate::permissions::accessibility_allowed() {
             bail!(
-                "this Mac has not given RemoteClaudeDesk the Accessibility permission (System Settings → \
+                "this Mac has not given RemoteAgentDesk the Accessibility permission (System Settings → \
                  Privacy & Security → Accessibility); without it windows cannot be read or controlled"
             );
         }

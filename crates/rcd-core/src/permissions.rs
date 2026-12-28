@@ -154,7 +154,7 @@ mod macos {
         if local_network_denied() {
             issues.push(Issue {
                 title: "Rede local bloqueada pelo macOS".into(),
-                detail: "Sem ela, computadores na mesma rede não se encontram. Ative o RemoteClaudeDesk em \
+                detail: "Sem ela, computadores na mesma rede não se encontram. Ative o RemoteAgentDesk em \
                          Privacidade e Segurança → Rede Local."
                     .into(),
                 action: Some(Action::OpenSettings(LOCAL_NETWORK_SETTINGS)),
@@ -172,7 +172,7 @@ mod macos {
             issues.push(Issue {
                 title: format!("Sem acesso a: {}", denied.join(", ")),
                 detail: "O Claude não vai conseguir ler nem editar arquivos nessas pastas quando alguém acessar \
-                         este computador. Ative o RemoteClaudeDesk em Privacidade e Segurança → Arquivos e Pastas."
+                         este computador. Ative o RemoteAgentDesk em Privacidade e Segurança → Arquivos e Pastas."
                     .into(),
                 action: Some(Action::OpenSettings(FILES_SETTINGS)),
             });
@@ -214,7 +214,7 @@ mod macos {
         unsafe { AXIsProcessTrusted() }
     }
 
-    /// `CFBundleIdentifier` in packaging/macos/Info.plist.
+    /// Match the original CFBundleIdentifier so tccutil addresses existing permissions.
     const BUNDLE_ID: &str = "dev.remoteclaudedesk.app";
 
     /// macOS shows each prompt (and lists the app in Settings) only when asked this way.
@@ -276,7 +276,7 @@ mod macos {
         exe.to_string_lossy().contains("/AppTranslocation/").then(|| Issue {
             title: "O app está rodando direto da pasta Transferências".into(),
             detail: "Assim o macOS o executa numa cópia temporária, que perde as permissões e não se atualiza. \
-                     Arraste o RemoteClaudeDesk para a pasta Aplicativos e abra de lá."
+                     Arraste o RemoteAgentDesk para a pasta Aplicativos e abra de lá."
                 .into(),
             action: None,
         })
@@ -291,7 +291,8 @@ mod windows {
     use super::*;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const RULE_NAME: &str = "RemoteClaudeDesk";
+    // Display label only. Both lookup and deletion match the executable path.
+    const RULE_NAME: &str = "RemoteAgentDesk";
     const FIREWALL_RULES: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
 
     pub fn check() -> Vec<Issue> {
@@ -350,12 +351,16 @@ mod tests {
 
     #[test]
     fn firewall_rules_from_the_registry() {
-        let exe = r"C:\Apps\RemoteClaudeDesk.exe";
+        let exe = r"C:\Apps\RemoteAgentDesk.exe";
         let rule = |action: &str, protocol: &str, app: &str| {
-            format!("    {{1}}    REG_SZ    v2.31|Action={action}|Active=TRUE|Dir=In|{protocol}App={app}|Name=RemoteClaudeDesk|\r\n")
+            format!("    {{1}}    REG_SZ    v2.31|Action={action}|Active=TRUE|Dir=In|{protocol}App={app}|Name=RemoteAgentDesk|\r\n")
         };
-        let allow = rule("Allow", "Protocol=17|", r"c:\apps\remoteclaudedesk.exe");
+        let allow = rule("Allow", "Protocol=17|", r"c:\apps\remoteagentdesk.exe");
         assert!(firewall_allows(&allow, exe));
+        // In-place updates keep the old path. A new installation has its own rules.
+        let old_rule = r"v2.31|Action=Allow|Active=TRUE|Dir=In|App=C:\Apps\RemoteClaudeDesk.exe|Name=RemoteClaudeDesk|";
+        assert!(firewall_allows(old_rule, r"C:\Apps\RemoteClaudeDesk.exe"));
+        assert!(!firewall_allows(old_rule, exe));
         assert!(firewall_allows(&rule("Allow", "", exe), exe), "no protocol means any");
         assert!(!firewall_allows(&rule("Allow", "Protocol=6|", exe), exe), "TCP only");
         assert!(!firewall_allows(&rule("Allow", "Protocol=17|", r"C:\other.exe"), exe));
@@ -366,7 +371,7 @@ mod tests {
         assert!(!firewall_allows(&format!("{allow}{block}"), exe), "blocking wins");
         assert!(firewall_allows(
             &allow.replace("apps", "jo\u{fffd}o"),
-            r"C:\João\RemoteClaudeDesk.exe"
+            r"C:\João\RemoteAgentDesk.exe"
         ));
     }
 }

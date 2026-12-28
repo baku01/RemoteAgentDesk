@@ -1,15 +1,15 @@
 <div align="center">
 
-<img src="packaging/macos/AppIcon512.png" alt="Ícone do RemoteClaudeDesk" width="128" height="128">
+<img src="packaging/macos/AppIcon512.png" alt="Ícone do RemoteAgentDesk" width="128" height="128">
 
-# RemoteClaudeDesk
+# RemoteAgentDesk
 
 **Acesso remoto por ID, como o AnyDesk, mas operado pelo Claude.**<br>
 Você conversa com o Claude na sua máquina, e ele lê, edita e executa comandos na máquina remota.
 
-[![CI/CD](https://github.com/baku01/RemoteClaudeDesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baku01/RemoteClaudeDesk/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/baku01/RemoteClaudeDesk?label=release&color=d97757)](https://github.com/baku01/RemoteClaudeDesk/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/baku01/RemoteClaudeDesk/total?color=d97757)](https://github.com/baku01/RemoteClaudeDesk/releases)
+[![CI/CD](https://github.com/baku01/RemoteAgentDesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baku01/RemoteAgentDesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/baku01/RemoteAgentDesk?label=release&color=d97757)](https://github.com/baku01/RemoteAgentDesk/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/baku01/RemoteAgentDesk/total?color=d97757)](https://github.com/baku01/RemoteAgentDesk/releases)
 ![Plataformas](https://img.shields.io/badge/plataformas-macOS%20%7C%20Windows-555)
 ![Rust](https://img.shields.io/badge/Rust-GPUI-b7410e?logo=rust)
 ![Claude Code](https://img.shields.io/badge/Claude%20Code-CLI-d97757)
@@ -25,7 +25,7 @@ Você conversa com o Claude na sua máquina, e ele lê, edita e executa comandos
 
 ## Visão geral
 
-O RemoteClaudeDesk liga dois computadores pelo ID, como o AnyDesk, mas não transmite vídeo. Quem
+O RemoteAgentDesk liga dois computadores pelo ID, como o AnyDesk, mas não transmite vídeo. Quem
 controla conversa com o **Claude, rodando na própria máquina**, e cada ferramenta que ele usa
 (ler, editar, buscar, rodar comandos, mexer em planilhas e documentos e, se permitido, usar a tela)
 **executa no computador remoto**. A pessoa do outro lado aprova a conexão, acompanha tudo ao vivo e
@@ -53,13 +53,21 @@ pode encerrar quando quiser.
 
 ## Instalação
 
-Baixe o `.zip` da sua plataforma na [última release](https://github.com/baku01/RemoteClaudeDesk/releases/latest).
+**Já usa o RemoteClaudeDesk?** A atualização para o RemoteAgentDesk mantém seu histórico e
+suas configurações. Quem usa a v0.1.2 ou posterior mantém o ID. Quem vem da v0.1.0 ou da
+v0.1.1 recebe um novo ID. Para se conectarem, os dois computadores precisam da v0.1.13 ou
+posterior. Se algum estiver numa versão anterior, atualize pelo próprio app nesse computador.
+
+Você pode manter o nome antigo do `.app` ou `.exe` após a atualização. No Windows, renomear
+ou mover o `.exe` pode exigir nova autorização do firewall.
+
+Baixe o `.zip` da sua plataforma na [última release](https://github.com/baku01/RemoteAgentDesk/releases/latest).
 
 | Plataforma | Arquivo | Como instalar |
 |---|---|---|
-| macOS (Apple Silicon) | `RemoteClaudeDesk-<versão>-macos-apple-silicon.zip` | Descompacte e mova `RemoteClaudeDesk.app` para Aplicativos. Na primeira vez, clique com o botão direito → **Abrir**. |
-| macOS (Intel) | `RemoteClaudeDesk-<versão>-macos-intel.zip` | Igual ao anterior. |
-| Windows (x64) | `RemoteClaudeDesk-<versão>-windows-x64.zip` | Descompacte e rode `RemoteClaudeDesk.exe`. O SmartScreen pode pedir "Executar assim mesmo". |
+| macOS (Apple Silicon) | `RemoteAgentDesk-<versão>-macos-apple-silicon.zip` | Descompacte e mova `RemoteAgentDesk.app` para Aplicativos. Na primeira vez, clique com o botão direito → **Abrir**. |
+| macOS (Intel) | `RemoteAgentDesk-<versão>-macos-intel.zip` | Igual ao anterior. |
+| Windows (x64) | `RemoteAgentDesk-<versão>-windows-x64.zip` | Descompacte e rode `RemoteAgentDesk.exe`. O SmartScreen pode pedir "Executar assim mesmo". |
 
 O app do macOS é assinado com um certificado próprio do projeto
 (`packaging/macos/release-cert.pem`) e não é notarizado pela Apple.
@@ -81,7 +89,7 @@ O app do macOS é assinado com um certificado próprio do projeto
 - **Uma chave da API da Anthropic** ([console.anthropic.com](https://console.anthropic.com)),
   cobrada por token.
 
-**No computador remoto:** só o RemoteClaudeDesk aberto. Ele não precisa de Claude, Office ou
+**No computador remoto:** só o RemoteAgentDesk aberto. Ele não precisa de Claude, Office ou
 Python.
 
 **Permissões**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com o botão que
@@ -113,11 +121,11 @@ resolve:
 ```mermaid
 flowchart TB
     subgraph Sua["Seu computador (controlador)"]
-        APP["RemoteClaudeDesk"] <-->|"stream-json (stdin/stdout)<br>ferramentas via MCP"| CLI["Claude Code CLI<br>(claude -p)"]
+        APP["RemoteAgentDesk"] <-->|"stream-json (stdin/stdout)<br>ferramentas via MCP"| CLI["Claude Code CLI<br>(claude -p)"]
         APP -.->|"ou HTTPS"| API["API da Anthropic"]
     end
     subgraph Remota["Computador remoto (host)"]
-        HOST["RemoteClaudeDesk"] --> FS["Arquivos, comandos, Office e tela"]
+        HOST["RemoteAgentDesk"] --> FS["Arquivos, comandos, Office e tela"]
     end
     APP <-->|"QUIC direto e criptografado (UDP 47800)"| HOST
     APP -.->|"só endereços"| DHT["DHT pública do BitTorrent"]
@@ -283,7 +291,7 @@ recebe três ferramentas a mais, para programas sem linha de comando (instalador
 - `screenshot`: captura reduzida para no máximo 1280×800 (cerca de 1.300 tokens), para o que a
   árvore não mostra; com `region`, um zoom em resolução cheia num trecho da última captura.
 
-A janela do próprio RemoteClaudeDesk nunca é listada. Enquanto o controle vale, o host vê um aviso
+A janela do próprio RemoteAgentDesk nunca é listada. Enquanto o controle vale, o host vê um aviso
 e o botão **"Retirar controle da tela"**, que desliga o recurso na hora (inclusive no meio de uma
 sequência de ações) sem encerrar a sessão. O pedido de administrador do Windows (UAC) e a tela
 bloqueada não podem ser controlados: quem está no host precisa clicar.
@@ -317,9 +325,9 @@ da plataforma, confere o SHA-256 publicado na release e o troca pelo atual. A no
 clicar em **Reiniciar**. Builds de desenvolvimento não se atualizam, e `RCD_NO_UPDATE=1` desliga a
 verificação.
 
-No macOS o app troca o `.app` inteiro, que vem assinado com o certificado do projeto. O macOS liga
-Acessibilidade e Gravação de Tela a essa assinatura, então as permissões continuam valendo depois
-de cada atualização. Apps atualizados até a v0.1.7 trocavam só o executável e eram assinados de
+No macOS, o app troca o conteúdo do `.app` pela versão assinada com o certificado do projeto.
+O macOS reconhece essa assinatura e mantém as permissões de Acessibilidade e Gravação de Tela
+após cada atualização. Apps atualizados até a v0.1.7 trocavam só o executável e eram assinados de
 novo, em modo ad hoc, nesta máquina. Nesses, aparece **Reinstalar vX** uma vez; depois disso,
 clique em **Permitir** no cartão de permissões, ative de novo e reabra o app.
 

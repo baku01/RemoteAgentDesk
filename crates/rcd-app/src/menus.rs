@@ -14,7 +14,7 @@ use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS};
 use rcd_core::agent::models::ModelInfo;
 use rcd_core::protocol::Access;
 
-actions!(remote_claude_desk, [ToggleEditor, ToggleFiles]);
+actions!(remote_agent_desk, [ToggleEditor, ToggleFiles]);
 
 /// Which panes are showing. Each `*_shown` counts openings, so a pane's entrance animation
 /// replays every time it comes back.

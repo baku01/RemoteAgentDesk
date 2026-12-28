@@ -195,5 +195,5 @@ jobs:
           gh release create "v$VERSION" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "RemoteClaudeDesk v$VERSION" \
+            --title "RemoteAgentDesk v$VERSION" \
             --generate-notes

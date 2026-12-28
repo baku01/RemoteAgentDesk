@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use super::NatKind;
 use crate::identity::{self, Identity};
 
+// Keep the salts and rendezvous_key prefix so older peers find the same DHT records.
 pub const HOST_SALT: &[u8] = b"host";
 pub const KNOCK_SALT: &[u8] = b"knock";
 /// BEP 44 limit on a stored value.
