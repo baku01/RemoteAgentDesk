@@ -267,6 +267,39 @@ async fn it_is_told_of_a_part_that_was_lost() {
 }
 
 #[tokio::test]
+async fn a_part_lost_before_other_changes_of_service_is_still_told() {
+    let replies = ["um", "dois", "três", "cinco"].map(anthropic_answer);
+    let (url, mut requests) = fake_api(replies.to_vec()).await;
+    let claude = anthropic(url);
+    let fake = Fake::new(json!({ "turn/start": [saying("turn-1", "certo")] }));
+    let config = codex(&fake);
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::default();
+    let mut chat = Chat::new(info());
+    goes_on(&mut chat, &claude, "primeiro", &host, root.path()).await;
+    goes_on(&mut chat, &claude, "segundo", &host, root.path()).await;
+    std::fs::write(root.path().join(id(&chat)).join("snapshot-2.json"), "{").unwrap();
+
+    let mut chat = reopened(snapshot::open_in(root.path(), &id(&chat)).unwrap());
+    goes_on(&mut chat, &claude, "terceiro", &host, root.path()).await;
+    for (config, prompt) in [(&config, "quarto"), (&claude, "quinto"), (&config, "sexto")] {
+        let (notice, result) = send(&mut chat, config, prompt, &host, root.path()).await;
+        result.unwrap();
+        assert!(notice.is_some(), "{prompt}: a copy");
+        assert!(snapshot::open_in(root.path(), &id(&chat)).unwrap().index.lost_part, "{prompt}");
+    }
+
+    let inputs = inputs(&fake);
+    assert_eq!(inputs.len(), 2);
+    for input in &inputs {
+        assert_eq!(input[0].matches(LOST).count(), 1, "{}", input[0]);
+    }
+    let bodies = std::iter::from_fn(|| requests.try_recv().ok()).map(|(_, body)| body["messages"].to_string());
+    let told: Vec<usize> = bodies.map(|body| body.matches(LOST).count()).collect();
+    assert_eq!(told, [0, 0, 1, 1]);
+}
+
+#[tokio::test]
 async fn changing_service_goes_on_in_copies() {
     let replies = vec![anthropic_answer("Olá do primeiro."), anthropic_answer("Voltei.")];
     let (url, mut requests) = fake_api(replies).await;

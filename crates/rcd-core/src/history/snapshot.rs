@@ -73,6 +73,10 @@ pub struct Index {
     /// next turn goes on in a fork of it, and never in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fork_session: bool,
+    /// A save of this conversation, or of one it was made from, could not be read: each service
+    /// that takes it up must be told (see `LOST_PART`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost_part: bool,
     /// Which model answered, from which turn on. Kept by `save_in`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelUse>,
@@ -214,6 +218,7 @@ impl Index {
             interrupted: false,
             reconstructed: false,
             fork_session: false,
+            lost_part: false,
             models: Vec::new(),
             authors: Vec::new(),
         }
@@ -269,6 +274,7 @@ impl Index {
         };
         Self {
             parent_id: Some(self.meta.id.clone()),
+            lost_part: self.lost_part,
             authors: vec![self.earlier_author()],
             ..Self::new(meta, backend, effort)
         }
@@ -308,6 +314,7 @@ impl Index {
         index.meta.root = host.root.clone();
         index.meta.model = model.into();
         index.reconstructed = !parts.is_empty();
+        index.lost_part &= !parts.is_empty();
         let native = match backend {
             Backend::ClaudeCode => Native::ClaudeCode,
             Backend::Anthropic => Native::Anthropic,
@@ -581,6 +588,7 @@ pub fn open_in(root: &Path, id: &str) -> Result<Conversation> {
             Err(_) => return Err(e),
         },
     };
+    index.lost_part |= recovered;
     let mut native = serde_json::from_value::<Native>(snapshot.native)
         .ok()
         .filter(|native| Some(native.backend()) == index.backend);

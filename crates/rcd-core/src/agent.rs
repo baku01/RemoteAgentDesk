@@ -42,6 +42,7 @@ pub mod secrets;
 mod service;
 
 pub(crate) use cli::SENT_AS_TEXT;
+pub(crate) use earlier::has_note;
 pub use service::{AgentConfig, Backend, ClaudeSettings, Target};
 
 pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";

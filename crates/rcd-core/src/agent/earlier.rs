@@ -55,7 +55,7 @@ pub(super) fn earlier_conversation(messages: &[Value]) -> Option<String> {
 
 /// Whether this user message carries the note of `Agent::resume`, which `earlier_conversation`
 /// leaves out.
-pub(super) fn has_note(message: &Value) -> bool {
+pub(crate) fn has_note(message: &Value) -> bool {
     let mut blocks = message["content"].as_array().into_iter().flatten();
     message["role"] == "user" && blocks.any(|block| block["text"] == LOST_PART)
 }

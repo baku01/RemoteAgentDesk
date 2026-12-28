@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::agent::{Agent, AgentConfig, AgentEvent, Backend, ToolRunner, Usage, SENT_AS_TEXT};
+use crate::agent::{has_note, Agent, AgentConfig, AgentEvent, Backend, ToolRunner, Usage, SENT_AS_TEXT};
 use crate::history::snapshot::{self, Conversation, Index, Resume};
 use crate::history::{now, title_from, transcript, SessionMeta};
 use crate::protocol::{HostInfo, Image};
@@ -76,7 +76,7 @@ impl Chat {
         let mut notice = None;
         self.left = None;
         if let Some(current) = self.leave(config.backend) {
-            let lost = current.recovered.then_some(snapshot::LOST_PART);
+            let lost = current.index.lost_part.then_some(snapshot::LOST_PART);
             self.left = (config.backend == Backend::CodexCli).then(|| current.clone());
             let (next, note) = match current.resume(config.backend, &self.host) {
                 Resume::Continue { note } | Resume::Reconstruct { note } => (current, note),
@@ -87,9 +87,11 @@ impl Chat {
                 }
                 Resume::ConfirmLegacy | Resume::Copy { .. } => {
                     let legacy = current.index.schema_version < snapshot::SCHEMA_VERSION;
+                    // Whole messages have the note already, unless the gap is a new one.
+                    let noted = !current.recovered && current.messages.iter().any(has_note);
                     let next = current.upgrade(config.backend, config.effort.clone())?;
                     notice = told_of_upgrade(&next.index, config.backend, legacy);
-                    (next, lost)
+                    (next, lost.filter(|_| !noted))
                 }
             };
             let index = next.index.clone();

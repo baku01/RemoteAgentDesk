@@ -55,6 +55,11 @@ const ENTRYPOINT: &str = "remote-agent-desk";
 /// Told to the user when the CLI got the conversation from `earlier_conversation`.
 pub(crate) const SENT_AS_TEXT: &str =
     "O Claude Code recebeu em texto só a parte mais recente da conversa: sem imagens e com resultados longos cortados.";
+/// Follows the text when it goes to a fork: the app may know more than the session does, since
+/// other services could answer without it, and since a turn may have stopped before its end.
+const MAY_BE_KNOWN: &str = "[Part of the text above may already be in this session. The text is the more recent record of the two, and \
+     everything in it was already done: do not do any of it again because of it. What a stopped turn was doing, or an older part that \
+     was cut, may be missing from both: check the current state of the remote computer before acting.]";
 /// Variables of an enclosing Claude Code session (when the app is started from one) that would
 /// make the CLI think it is nested, or change how it runs.
 const INHERITED: &[&str] = &[
@@ -410,18 +415,23 @@ impl Agent {
         self.close_dangling_tool_calls();
         let before = self.messages.len();
         // Appending may merge the new prompt into a previous, interrupted user message.
-        let mut earlier = if self.cli_session.is_none() || self.messages.last().is_some_and(|m| m["role"] == "user") {
+        let merged = self.messages.last().is_some_and(|m| m["role"] == "user");
+        let mut earlier = if self.cli_session.is_none() || self.fork_session || merged {
             earlier_conversation(&self.messages)
         } else {
             None
         };
-        // Until the CLI answers, what the app has to tell it is in the last message.
+        // Until the CLI answers, what the app has to tell it is in the last message. The text
+        // leaves it out, wherever it is.
         let noted = self.messages.last().is_some_and(has_note);
+        let noted_before = self.messages.iter().any(has_note);
         self.push_user_blocks(prompt_blocks(prompt, images));
         let mut retried = false;
         loop {
-            let context = earlier.as_deref().filter(|_| self.cli_session.is_none());
-            let context: Vec<&str> = context.into_iter().chain(noted.then_some(LOST_PART)).collect();
+            let text = earlier.as_deref().filter(|_| self.cli_session.is_none() || self.fork_session);
+            let known = text.filter(|_| self.fork_session).map(|_| MAY_BE_KNOWN);
+            let lost = noted || (noted_before && text.is_some());
+            let context: Vec<&str> = text.into_iter().chain(known).chain(lost.then_some(LOST_PART)).collect();
             let message = user_message(prompt, images, &context);
             match self.cli_turn(message, runner, events).await {
                 Err(e) if !retried && e.is::<NoConversation>() => {
@@ -454,7 +464,7 @@ impl Agent {
                 };
                 let prompt = system_prompt("Claude", &self.host);
                 let p = Process::spawn(&prompt, model, effort, &session, &self.tools).await?;
-                // The CLI says the ID of a fork once there is one (see `adopt_session`).
+                // A fork gets its ID from the CLI (see `adopt_session`).
                 if let Session::New(id) = session {
                     self.cli_session = Some(id);
                 }
@@ -603,13 +613,15 @@ impl Agent {
         Ok(None)
     }
 
-    /// The session the CLI says it is in. Until it names another one, a fork has not been made, and
-    /// the next process starts from the original again.
+    /// The session the CLI says it is in. A fork takes the place of the original only when a turn
+    /// ends well in it: it may not be on disk before. Until then the next process starts from the
+    /// original again, and is told the rest as text.
     fn adopt_session(&mut self, frame: &Value) {
         let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        if self.fork_session && self.cli_session.as_deref() == Some(id) {
+        let ended_well = frame["type"] == "result" && frame["is_error"] != true;
+        if self.fork_session && (!ended_well || self.cli_session.as_deref() == Some(id)) {
             return;
         }
         self.cli_session = Some(id.to_string());

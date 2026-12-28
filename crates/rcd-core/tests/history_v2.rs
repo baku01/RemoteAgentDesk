@@ -268,7 +268,7 @@ fn a_damaged_save_falls_back_to_the_one_before() {
     for bad in [&good[..good.len() / 2], &previous[..]] {
         std::fs::write(&last, bad).unwrap();
         let opened = snapshot::open_in(root.path(), &id).unwrap();
-        assert!(opened.recovered);
+        assert!(opened.recovered && opened.index.lost_part);
         assert_eq!(opened.messages, said("um"));
         let Resume::Continue { note: Some(note) } = opened.resume(Backend::Anthropic, &host()) else {
             panic!("the model is not told of the gap");
@@ -401,6 +401,7 @@ fn another_service_gets_a_text_copy() {
 fn a_copy_takes_only_what_was_chosen() {
     let mut index = new_index(Backend::Anthropic);
     index.meta.cli_session = Some("session".into());
+    index.lost_part = true;
     let other = HostInfo {
         id: "987654321".into(),
         name: "mac".into(),
@@ -426,7 +427,7 @@ fn a_copy_takes_only_what_was_chosen() {
     assert_eq!((meta.host_id.as_str(), meta.host_name.as_str()), ("987654321", "mac"));
     assert_eq!((meta.host_os.as_str(), meta.root.as_str()), ("macOS", "/work"));
     assert_eq!(meta.cli_session, None);
-    assert!(!clean.index.reconstructed);
+    assert!(!clean.index.reconstructed && !clean.index.lost_part, "nothing came along");
     assert_eq!(content(&clean), (vec![], vec![]));
 
     let (messages, input) = content(&index.copy(&other, Backend::OpenAi, "m", None, &entries, true));

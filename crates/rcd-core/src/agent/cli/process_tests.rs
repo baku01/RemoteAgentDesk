@@ -225,20 +225,37 @@ async fn driver() {
     meta.cli_session = agent.cli_session().map(str::to_owned);
     history::save(&meta, &agent.shared_messages()).unwrap();
 
-    // A conversation from before the current format goes on in a fork of its session.
-    let saved = snapshot::open_in(&history::dir().unwrap(), &meta.id).unwrap();
+    // A conversation from before the current format goes on in a fork of its session, which may
+    // not know what was done through the API since: old versions kept its ID all the same.
+    let mut messages = agent.messages().to_vec();
+    let call = json!({ "type": "tool_use", "id": "api", "name": "write", "input": { "path": "by the API" } });
+    messages.extend([
+        json!({ "role": "user", "content": [{ "type": "text", "text": "asked of the API" }] }),
+        json!({ "role": "assistant", "content": [call] }),
+        json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "api", "content": "written" }] }),
+        json!({ "role": "assistant", "content": [{ "type": "text", "text": "Done." }] }),
+    ]);
+    let mut stale = SessionMeta::new(&host, "first", 0, "test-model");
+    stale.cli_session = Some("old".into());
+    history::save(&stale, &messages).unwrap();
+    let saved = snapshot::open_in(&history::dir().unwrap(), &stale.id).unwrap();
     let mut forked = Agent::new(config.clone(), &host);
     forked.resume(saved.upgrade(Backend::ClaudeCode, None).unwrap(), None).unwrap();
-    forked.set_model("exit".into(), None);
-    assert!(forked.run_turn("stopped early", &[], &runner, &tx).await.is_err());
-    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("old"), true), "not yet");
-    forked.set_model("test-model".into(), None);
+    // Stopped after the CLI named the fork, and then failed: it may not be on disk.
+    let (seen, mut shown) = mpsc::unbounded_channel();
+    tokio::select! {
+        result = forked.run_turn("stopped", &[], &runner, &seen) => panic!("{result:?}"),
+        event = shown.recv() => assert_eq!(event, Some(AgentEvent::TextDelta("Writing.".into()))),
+    }
+    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("old"), true));
+    assert!(forked.run_turn("failed", &[], &runner, &tx).await.is_err());
+    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("old"), true));
     forked.run_turn("forked", &[], &runner, &tx).await.unwrap();
-    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("fork"), false));
+    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("forked"), false));
     // From then on it has a session of its own. Another model takes another process.
     forked.set_model("other-model".into(), None);
     forked.run_turn("after the fork", &[], &runner, &tx).await.unwrap();
-    assert_eq!(forked.cli_session(), Some("fork"));
+    assert_eq!(forked.cli_session(), Some("forked"));
 
     let (mut meta, messages) = history::load(&meta.id).unwrap();
     direct.target = Target::Http {
@@ -248,6 +265,9 @@ async fn driver() {
     let mut api = Agent::new(direct, &host);
     api.restore(messages);
     api.set_cli_session(meta.cli_session.clone());
+    // Told of a gap a while ago, as the CLI will have to be.
+    api.push_user_blocks(vec![json!({ "type": "text", "text": LOST_PART })]);
+    api.push_assistant(vec![json!({ "type": "text", "text": "I will check." })]);
     // Even an interrupted API turn adds the user's decision to the persisted history.
     assert!(api.run_turn("decisão exclusiva", &[], &runner, &tx).await.is_err());
     assert_eq!(api.cli_session(), None);
@@ -261,7 +281,9 @@ async fn driver() {
         resumed.set_cli_session(Some("missing".into()));
         resumed.fork_session = true;
     }
-    while rx.try_recv().is_ok() {}
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AgentEvent::Notice(_)), "{event:?}");
+    }
     resumed.run_turn("continue", &[], &runner, &tx).await.unwrap();
     assert_eq!((resumed.cli_session(), resumed.forks_session()), (Some("new"), false));
     // The user is told that the session was gone and what went in its place.
@@ -432,15 +454,31 @@ fn fake_cli() {
         let _ = std::io::stdin().read_line(&mut String::new());
         return;
     }
-    if text == "forked" {
+    // The prompt comes after what the app has to tell.
+    let last = text.rsplit("\n\n").next().unwrap();
+    if ["stopped", "failed", "forked"].contains(&last) {
         assert!(arg("--resume=old") && arg("--fork-session"));
-        send(json!({ "type": "system", "subtype": "init", "session_id": "fork" }));
-        send(json!({ "type": "result", "session_id": "fork" }));
+        assert_eq!(text.matches("User: asked of the API").count(), 1, "{text}");
+        assert!(text.contains(r#"Tool write {"path":"by the API"} -> ok: written"#), "{text}");
+        let ending = format!("</earlier_conversation>\n\n{MAY_BE_KNOWN}\n\n{last}");
+        assert!(text.ends_with(&ending), "{text}");
+        send(json!({ "type": "system", "subtype": "init", "session_id": last }));
+        if last == "stopped" {
+            let call = json!({ "type": "tool_use", "id": "w", "name": "mcp__rcd__write", "input": { "path": "half" } });
+            let content = json!([{ "type": "text", "text": "Writing." }, call]);
+            send(json!({ "type": "assistant", "message": { "id": "m", "content": content } }));
+            let _ = std::io::stdin().read_line(&mut String::new());
+            return;
+        }
+        assert!(text.contains("User: stopped"), "{text}");
+        assert!(text.contains(r#"Tool write {"path":"half"} -> error: "#), "{text}");
+        send(json!({ "type": "result", "is_error": last == "failed", "session_id": last }));
         return;
     }
+    // Told once: from here on the session has it all.
     if text == "after the fork" {
-        assert!(arg("--resume=fork") && !arg("--fork-session"));
-        send(json!({ "type": "result", "session_id": "fork" }));
+        assert!(arg("--resume=forked") && !arg("--fork-session"));
+        send(json!({ "type": "result", "session_id": "forked" }));
         return;
     }
     if text == "revoked" {
@@ -458,6 +496,8 @@ fn fake_cli() {
         assert!(!arg("--resume=old"));
         assert_eq!(text.matches("decisão exclusiva").count(), 1);
         assert_eq!(text.matches("continue").count(), 1);
+        assert_eq!(text.matches(LOST_PART).count(), 1);
+        assert!(!text.contains(MAY_BE_KNOWN), "a new session knows nothing");
         send(json!({ "type": "result", "session_id": "new" }));
         return;
     }

@@ -517,6 +517,47 @@ async fn the_model_is_told_of_a_part_that_was_lost() {
 }
 
 #[tokio::test]
+async fn every_service_is_told_once_of_a_part_that_was_lost() {
+    let replies = ["um", "dois", "três", "cinco"].map(|text| openai_answer(json!([message(text)])));
+    let (openai_url, mut openai_requests) = fake_api(replies.to_vec()).await;
+    let replies = ["quatro", "seis", "sete"].map(anthropic_answer);
+    let (anthropic_url, mut anthropic_requests) = fake_api(replies.to_vec()).await;
+    let openai = at(&openai_url, chosen(Backend::OpenAi, &with_key()));
+    let anthropic = at(&anthropic_url, chosen(Backend::Anthropic, &OpenAiKey::default()));
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::default();
+    let mut chat = Chat::new(info());
+    turn(&mut chat, openai.clone(), "primeiro", &host, root.path()).await;
+    turn(&mut chat, openai.clone(), "segundo", &host, root.path()).await;
+    std::fs::write(root.path().join(id(&chat)).join("snapshot-2.json"), "{").unwrap();
+
+    // The gap is an old one by the time the service changes, and changes back.
+    let mut chat = reopened(snapshot::open_in(root.path(), &id(&chat)).unwrap());
+    turn(&mut chat, openai.clone(), "terceiro", &host, root.path()).await;
+    turn(&mut chat, anthropic.clone(), "quarto", &host, root.path()).await.unwrap();
+    turn(&mut chat, openai, "quinto", &host, root.path()).await.unwrap();
+    // So it is in another run of the app.
+    let mut chat = reopened(snapshot::open_in(root.path(), &id(&chat)).unwrap());
+    turn(&mut chat, anthropic.clone(), "sexto", &host, root.path()).await.unwrap();
+
+    // Among the Claude services the note goes with the messages, and is not repeated.
+    let config = chosen(Backend::ClaudeCode, &OpenAiKey::default());
+    chat.prepare(config, "e agora?", 0).unwrap().unwrap();
+    chat.save(root.path(), &Usage::default(), false).await.unwrap().unwrap();
+    turn(&mut chat, anthropic, "sétimo", &host, root.path()).await.unwrap();
+
+    let told = |body: &Value| body.to_string().matches("could not read the last saved part").count();
+    let openai: Vec<usize> = std::iter::from_fn(|| openai_requests.try_recv().ok())
+        .map(|(_, body)| told(&body["input"]))
+        .collect();
+    assert_eq!(openai, [0, 0, 1, 1]);
+    let anthropic: Vec<usize> = std::iter::from_fn(|| anthropic_requests.try_recv().ok())
+        .map(|(_, body)| told(&body["messages"]))
+        .collect();
+    assert_eq!(anthropic, [1, 1, 1]);
+}
+
+#[tokio::test]
 async fn a_prompt_without_a_key_goes_nowhere() {
     let (url, mut requests) = fake_api(vec![anthropic_answer("Olá.")]).await;
     let root = tempfile::tempdir().unwrap();

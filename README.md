@@ -185,7 +185,8 @@ configurado no CLI. A integração segue a do Claude Agent SDK e do T3 Code:
 - **Streaming:** texto, raciocínio e consumo chegam à thread enquanto o modelo escreve.
 - **Sessão:** o CLI guarda a conversa numa sessão própria. O ID dessa sessão é salvo com a
   conversa, então **Retomar** continua de onde parou. Uma conversa de versão anterior continua numa
-  ramificação (`--fork-session`), e a sessão original fica como estava.
+  ramificação (`--fork-session`), e a sessão original fica como estava. Até a primeira resposta
+  completa ali, vai junto o texto recente da conversa, que pode ter mensagens que a sessão não tem.
 - **Parar** encerra o processo. A próxima mensagem tenta continuar a mesma sessão (`--resume`).
 
 O CLI deixa de herdar `ANTHROPIC_API_KEY`, `ANTHROPIC_PROFILE`, `CLAUDE_CODE_OAUTH_TOKEN`,
