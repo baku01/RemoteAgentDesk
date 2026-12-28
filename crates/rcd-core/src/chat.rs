@@ -83,7 +83,9 @@ impl Chat {
             }
             none => none.insert(Agent::new(config.clone(), &self.host)),
         };
-        let AgentConfig { backend, model, effort, .. } = config;
+        let AgentConfig {
+            backend, model, effort, ..
+        } = config;
         let index = self.index.get_or_insert_with(|| {
             let meta = SessionMeta::new(&self.host, prompt, images, &model);
             Index::new(meta, backend, effort.clone())
