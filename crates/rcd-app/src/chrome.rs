@@ -357,7 +357,7 @@ impl Workspace {
                 div().size(px(7.)).rounded_full().bg(color(dot)).into_any_element()
             })
             .child(label)
-            .on_click(cx.listener(|this, _, _, cx| this.check_service(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.recheck_service(cx)))
     }
 
     /// Publication of this computer's ID and the network observations behind it.

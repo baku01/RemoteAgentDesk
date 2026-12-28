@@ -93,7 +93,7 @@ impl Client {
         let mut cursors = HashSet::new();
         let mut url = self.url("/v1/models")?;
         loop {
-            let response = self.send(url.clone(), None).await?;
+            let response = self.send(url.clone(), None::<&Value>).await?;
             let page: Value = response.json().await.unwrap_or_default();
             let Some(models) = page["data"].as_array() else {
                 bail!("a API da OpenAI respondeu algo que não é a lista de modelos");

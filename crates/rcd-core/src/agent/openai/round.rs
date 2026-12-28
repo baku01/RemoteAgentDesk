@@ -2,19 +2,21 @@
 
 use std::collections::HashSet;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use futures_util::future::BoxFuture;
 use image::ImageFormat;
 use reqwest::Response;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::client::Refusal;
 use super::stream::Answer;
 use super::{models, Client};
-use crate::agent::anthropic::MAX_RESULT_CHARS;
+use crate::agent::anthropic::{MAX_RESULT_CHARS, PRUNED_SCREENSHOT};
 use crate::agent::dispatch::ToolCall;
 use crate::agent::round::{self, Round};
 use crate::agent::{system_prompt, tool_definitions, AgentEvent, ToolRunner};
@@ -26,16 +28,25 @@ pub(super) const INTERRUPTED: &str = "Interrupted by the user with no result. Th
 /// Starts the result of a call that failed: the API has no field for it.
 pub(super) const FAILED: &str = "The tool call failed.\n";
 
+/// Images from tools go again with every request. Past one of these limits, the older ones
+/// become a note, down to what is kept. The two are far apart so that this is rare: the API
+/// drops the reasoning that follows a change, and its cache starts over there.
+const MAX_IMAGES: usize = 100;
+const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const KEPT_IMAGES: usize = 25;
+const KEPT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// A conversation about one remote host.
 ///
-/// Its items are only ever added to. The API leaves out the reasoning that follows a change in
-/// earlier items, and its cache starts over there, so old screenshots stay (unlike `anthropic`).
+/// Its items are only added to, but for old images (see `MAX_IMAGES`) and for reasoning that the
+/// API cannot use.
 pub struct Conversation {
     client: Client,
     host: HostInfo,
     model: String,
     effort: Option<String>,
-    items: Vec<Value>,
+    /// Shared with whoever saves them, between turns.
+    items: Arc<Vec<Value>>,
     /// Cleared if the account may not have reasoning summaries.
     summaries: bool,
 }
@@ -48,7 +59,7 @@ impl Conversation {
             host: host.clone(),
             model,
             effort,
-            items: Vec::new(),
+            items: Arc::default(),
             summaries: true,
         }
     }
@@ -65,9 +76,18 @@ impl Conversation {
         &self.items
     }
 
+    /// The same, to keep without a copy. Let go of them before the next turn.
+    pub fn shared_items(&self) -> Arc<Vec<Value>> {
+        self.items.clone()
+    }
+
+    fn items_mut(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(&mut self.items)
+    }
+
     /// Continues a saved conversation.
-    pub fn restore(&mut self, items: Vec<Value>) {
-        self.items = items;
+    pub fn restore(&mut self, items: impl Into<Arc<Vec<Value>>>) {
+        self.items = items.into();
     }
 
     /// One user prompt, through every tool round. Cancelling (dropping the future) and errors
@@ -82,13 +102,16 @@ impl Conversation {
         models::check(&self.model, self.effort.as_deref())?;
         // A runner can only withdraw the screen.
         self.host.screen &= !runner.screen_revoked();
-        self.answer_interrupted_calls();
-        self.items.push(user_message(prompt, images));
+        self.close_last_turn();
+        self.items_mut().push(user_message(prompt, images));
         round::run(self, MAX_RESULT_CHARS, runner, events).await
     }
 
-    /// The API refuses a conversation with a call that has no result.
-    fn answer_interrupted_calls(&mut self) {
+    /// The API refuses a conversation with a call that has no result, or with reasoning that led
+    /// to nothing.
+    fn close_last_turn(&mut self) {
+        let last = self.items.iter().rposition(|item| item["type"] != "reasoning");
+        self.items_mut().truncate(last.map_or(0, |last| last + 1));
         let ids = |kind: &'static str| {
             let items = self.items.iter().filter(move |item| item["type"] == kind);
             items.filter_map(|item| item["call_id"].as_str())
@@ -98,10 +121,49 @@ impl Conversation {
             .filter(|id| !answered.contains(id))
             .map(|id| call_output(id, json!(INTERRUPTED)))
             .collect();
-        self.items.extend(results);
+        self.items_mut().extend(results);
     }
 
-    fn body(&self) -> Value {
+    fn drop_old_images(&mut self) {
+        // (item, part, size) of every image, oldest first.
+        let mut images = Vec::new();
+        let items = self.items.iter().enumerate();
+        for (i, item) in items.filter(|(_, item)| item["type"] == "function_call_output") {
+            for (p, part) in item["output"].as_array().into_iter().flatten().enumerate() {
+                if let Some(url) = part["image_url"].as_str() {
+                    images.push((i, p, url.len()));
+                }
+            }
+        }
+        let size: usize = images.iter().map(|(_, _, size)| size).sum();
+        if images.len() <= MAX_IMAGES && size <= MAX_IMAGE_BYTES {
+            return;
+        }
+        let mut kept = 0;
+        for (newer, (i, p, size)) in images.into_iter().rev().enumerate() {
+            kept += size;
+            // The newest stays, whatever its size.
+            if newer >= KEPT_IMAGES || (newer > 0 && kept > KEPT_IMAGE_BYTES) {
+                self.items_mut()[i]["output"][p] = json!({ "type": "input_text", "text": PRUNED_SCREENSHOT });
+            }
+        }
+    }
+
+    /// Makes the reasoning so far, which the API said it cannot read, stay here. What the user
+    /// saw of it is still in the conversation. Whether there was any.
+    fn withhold_reasoning(&mut self) -> bool {
+        if !self.items.iter().any(|item| item["encrypted_content"].is_string()) {
+            return false;
+        }
+        for item in self.items_mut().iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("encrypted_content");
+            // By their IDs, the API would ask for the reasoning that came with them.
+            item.remove("id");
+        }
+        true
+    }
+
+    fn body(&self) -> Body<'_> {
         let mut reasoning = json!({});
         if self.summaries {
             reasoning["summary"] = json!("auto");
@@ -109,10 +171,11 @@ impl Conversation {
         if let Some(effort) = &self.effort {
             reasoning["effort"] = json!(effort);
         }
-        json!({
+        // See `withhold_reasoning`.
+        let is_sent = |item: &&Value| item["type"] != "reasoning" || item["encrypted_content"].is_string();
+        let options = json!({
             "model": self.model,
             "instructions": system_prompt(ASSISTANT, &self.host),
-            "input": self.items,
             "tools": functions(self.host.screen),
             // One at a time, so a cancelled turn has at most one action in doubt.
             "parallel_tool_calls": false,
@@ -120,23 +183,31 @@ impl Conversation {
             "include": ["reasoning.encrypted_content"],
             "stream": true,
             "store": false,
-        })
+        });
+        Body {
+            options,
+            input: self.items.iter().filter(is_sent).collect(),
+        }
     }
 
+    /// Sends the conversation. Refused before anything was generated, it goes again without what
+    /// the API did not take, once for each reason.
     async fn send(&mut self) -> Result<Response> {
         loop {
             let body = self.body();
             let sent = self.client.send(self.client.url("/v1/responses")?, Some(&body)).await;
+            drop(body);
             let error = match sent {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
-            // Some accounts must be verified before they get summaries; the rest works without.
-            let refused = error.downcast_ref::<Refusal>().is_some_and(|r| r.is_about("reasoning.summary"));
-            if !refused || !self.summaries {
+            let refusal = error.downcast_ref::<Refusal>();
+            if self.summaries && refusal.is_some_and(|r| r.is_about("reasoning.summary")) {
+                // Some accounts must be verified before they get summaries; the rest works without.
+                self.summaries = false;
+            } else if !(refusal.is_some_and(Refusal::is_unreadable_reasoning) && self.withhold_reasoning()) {
                 return Err(error);
             }
-            self.summaries = false;
         }
     }
 
@@ -178,11 +249,12 @@ impl Conversation {
 impl Round for Conversation {
     fn request<'a>(&'a mut self, events: &'a UnboundedSender<AgentEvent>) -> BoxFuture<'a, Result<Vec<ToolCall>>> {
         Box::pin(async move {
+            self.drop_old_images();
             let response = self.send().await?;
             let answer = Answer::default().read(response, events).await;
             let answer = answer.map_err(|e| anyhow!(self.client.redact(&format!("{e:#}"))))?;
             let (items, calls) = self.take_calls(answer)?;
-            self.items.extend(items);
+            self.items_mut().extend(items);
             Ok(calls)
         })
     }
@@ -197,8 +269,16 @@ impl Round for Conversation {
             Some(image) => json!([{ "type": "input_text", "text": text }, input_image(image)]),
             None => json!(text),
         };
-        self.items.push(call_output(id, output));
+        self.items_mut().push(call_output(id, output));
     }
+}
+
+/// A request, with the conversation by reference: its images can be many megabytes.
+#[derive(Serialize)]
+struct Body<'a> {
+    #[serde(flatten)]
+    options: Value,
+    input: Vec<&'a Value>,
 }
 
 /// What is not JSON goes on as text, which the executor refuses: the model reads why and can
@@ -262,4 +342,73 @@ fn first_frame(gif: &Image) -> Option<Image> {
         media_type: "image/png".into(),
         data: base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conversation(items: Vec<Value>) -> Conversation {
+        let host = HostInfo {
+            id: "123456789".into(),
+            name: "pc".into(),
+            os: "Windows".into(),
+            root: "C:\\".into(),
+            shell: "powershell".into(),
+            screen: true,
+        };
+        let client = Client::at("http://127.0.0.1:1", "key").unwrap();
+        let mut conversation = Conversation::new(client, &host, models::DEFAULT_MODEL.into(), None);
+        conversation.restore(items);
+        conversation
+    }
+
+    fn capture(n: usize, size: usize) -> Value {
+        let image = Image {
+            media_type: "image/png".into(),
+            data: "A".repeat(size),
+        };
+        let output = json!([{ "type": "input_text", "text": "screen" }, input_image(&image)]);
+        call_output(&n.to_string(), output)
+    }
+
+    /// Which captures still have their image.
+    fn whole(conversation: &Conversation) -> Vec<&str> {
+        let items = conversation.items().iter();
+        let whole = items.filter(|item| item["output"][1]["type"] == "input_image");
+        whole.map(|item| item["call_id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn old_images_go_in_rare_batches_by_number_or_by_size() {
+        let attached = Image {
+            media_type: "image/png".into(),
+            data: "B".repeat(KEPT_IMAGE_BYTES),
+        };
+        let start = || vec![user_message("veja", std::slice::from_ref(&attached))];
+
+        let mut many = conversation([start(), (0..MAX_IMAGES).map(|n| capture(n, 4)).collect()].concat());
+        let before = many.items().to_vec();
+        many.drop_old_images();
+        assert_eq!(many.items(), before, "up to the limit nothing changes");
+        many.items_mut().push(capture(MAX_IMAGES, 4));
+        many.drop_old_images();
+        assert_eq!(whole(&many).len(), KEPT_IMAGES);
+        assert_eq!(whole(&many).last(), Some(&"100"));
+        assert_eq!(many.items()[0], before[0], "what the user attached stays");
+        assert_eq!(many.items()[1]["output"][0], before[1]["output"][0]);
+        assert_eq!(many.items()[1]["output"][1]["text"], PRUNED_SCREENSHOT);
+        // The next batch is far away.
+        let after = many.items().to_vec();
+        many.drop_old_images();
+        assert_eq!(many.items(), after);
+
+        let large = KEPT_IMAGE_BYTES / 2 - 1000;
+        let mut heavy = conversation((0..7).map(|n| capture(n, large)).collect());
+        heavy.drop_old_images();
+        assert_eq!(whole(&heavy), ["5", "6"]);
+        let mut one = conversation(vec![capture(0, 4), capture(1, MAX_IMAGE_BYTES)]);
+        one.drop_old_images();
+        assert_eq!(whole(&one), ["1"], "the newest is what the model is looking at");
+    }
 }

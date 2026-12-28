@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use super::secrets::{OpenAiKey, VaultError};
 use super::{cli, openai, ANTHROPIC_API_URL, DEFAULT_EFFORT, DEFAULT_MODEL};
@@ -75,13 +76,50 @@ impl Backend {
 
 /// The user's choice in the app, in `claude.json` in the config directory.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedSettings", into = "SavedSettings")]
 pub struct ClaudeSettings {
-    #[serde(default)]
     pub backend: Backend,
     /// The Anthropic API key, kept in a file only this user can read and never sent anywhere
     /// but the API. The OpenAI key is never here (see `secrets`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+}
+
+/// `claude.json`. Versions that only had Claude refuse the whole file, the key with it, for any
+/// other name in `backend`: the newer services go in `service`, which they do not look at.
+#[derive(Serialize, Deserialize)]
+struct SavedSettings {
+    #[serde(default)]
+    backend: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key: Option<String>,
+}
+
+impl From<SavedSettings> for ClaudeSettings {
+    /// A name that this version does not know is no reason to lose the key either.
+    fn from(saved: SavedSettings) -> Self {
+        let mut names = saved.service.iter().chain([&saved.backend]);
+        let backend = names.find_map(|name| Backend::deserialize(name).ok());
+        Self {
+            backend: backend.unwrap_or_default(),
+            api_key: saved.api_key,
+        }
+    }
+}
+
+impl From<ClaudeSettings> for SavedSettings {
+    fn from(settings: ClaudeSettings) -> Self {
+        let (backend, service) = match settings.backend {
+            claude @ (Backend::ClaudeCode | Backend::Anthropic) => (claude, None),
+            other => (Backend::ClaudeCode, Some(json!(other))),
+        };
+        Self {
+            backend: json!(backend),
+            service,
+            api_key: settings.api_key,
+        }
+    }
 }
 
 impl fmt::Debug for ClaudeSettings {
@@ -278,6 +316,58 @@ mod tests {
         assert_eq!(serde_json::from_str::<ClaudeSettings>("{}").unwrap().backend, Backend::ClaudeCode);
         let old: ClaudeSettings = serde_json::from_str(r#"{"backend":"proxy","api_key":"k"}"#).unwrap();
         assert_eq!((old.backend, old.api_key.as_deref()), (Backend::ClaudeCode, Some("k")));
+    }
+
+    #[test]
+    fn earlier_versions_still_read_the_settings_and_the_key() {
+        /// As the versions before the OpenAI API had it.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum OldBackend {
+            ClaudeCode,
+            Anthropic,
+        }
+        #[derive(Deserialize)]
+        struct OldSettings {
+            backend: OldBackend,
+            api_key: Option<String>,
+        }
+        for (backend, name, service) in [
+            (Backend::ClaudeCode, "claude_code", None),
+            (Backend::Anthropic, "anthropic", None),
+            (Backend::OpenAi, "claude_code", Some("openai")),
+            (Backend::CodexCli, "claude_code", Some("codex_cli")),
+        ] {
+            let settings = ClaudeSettings {
+                backend,
+                api_key: Some("k".into()),
+            };
+            let mut file = json!({ "backend": name, "api_key": "k" });
+            if let Some(service) = service {
+                file["service"] = json!(service);
+            }
+            assert_eq!(serde_json::to_value(&settings).unwrap(), file);
+            assert_eq!(serde_json::from_value::<ClaudeSettings>(file.clone()).unwrap(), settings);
+            let old: OldSettings = serde_json::from_value(file).unwrap();
+            assert_eq!(old.api_key.as_deref(), Some("k"));
+            let expected = match old.backend {
+                OldBackend::ClaudeCode => "claude_code",
+                OldBackend::Anthropic => "anthropic",
+            };
+            assert_eq!(name, expected);
+        }
+    }
+
+    #[test]
+    fn an_unknown_service_does_not_lose_the_key() {
+        for (file, backend) in [
+            (r#"{"backend":"from_the_future","api_key":"k"}"#, Backend::ClaudeCode),
+            (r#"{"backend":7,"api_key":"k"}"#, Backend::ClaudeCode),
+            (r#"{"backend":"anthropic","service":"new","api_key":"k"}"#, Backend::Anthropic),
+        ] {
+            let read: ClaudeSettings = serde_json::from_str(file).unwrap();
+            assert_eq!((read.backend, read.api_key.as_deref()), (backend, Some("k")), "{file}");
+        }
     }
 
     fn resolve(settings: &ClaudeSettings, env: &[(&str, &str)]) -> AgentConfig {

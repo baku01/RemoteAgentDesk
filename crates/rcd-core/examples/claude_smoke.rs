@@ -65,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
                     "\n[usage] input={} cache_read={} cache_write={} output={}",
                     u.input, u.cache_read, u.cache_write, u.output
                 ),
+                AgentEvent::Notice(text) => eprintln!("\n[notice] {text}"),
             }
         }
     });

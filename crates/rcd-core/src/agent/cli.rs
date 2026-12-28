@@ -16,6 +16,7 @@
 //! - The CLI keeps the conversation itself (`~/.claude/projects/`), under a session ID we give
 //!   it. A new process continues it with `--resume`, which is how a cancelled turn (the process
 //!   is killed), a model change, screen revocation and a reopened saved conversation carry on.
+//!   With `--fork-session` it does so in a new session, and the first one stays as it was.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -51,6 +52,9 @@ const TOOL_PREFIX: &str = "mcp__rcd__";
 /// Above this character limit the CLI may give the model a local file instead of the result.
 pub(super) const MAX_RESULT_CHARS: usize = 50_000;
 const ENTRYPOINT: &str = "remote-agent-desk";
+/// Told to the user when the CLI got the conversation from `earlier_conversation`.
+pub(crate) const SENT_AS_TEXT: &str =
+    "O Claude Code recebeu em texto só a parte mais recente da conversa: sem imagens e com resultados longos cortados.";
 /// Variables of an enclosing Claude Code session (when the app is started from one) that would
 /// make the CLI think it is nested, or change how it runs.
 const INHERITED: &[&str] = &[
@@ -250,11 +254,12 @@ fn check_init(response: &Value) -> Result<()> {
     Ok(())
 }
 
-/// A new session under this ID, or an existing one to continue.
+/// A new session under this ID, or an existing one to continue, there or in a copy of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Session {
     New(String),
     Resume(String),
+    Fork(String),
 }
 
 const BASE_ARGUMENTS: [&str; 12] = [
@@ -288,6 +293,7 @@ fn arguments(model: &str, effort: Option<&str>, session: &Session) -> Vec<String
     match session {
         Session::New(id) => args.push(format!("--session-id={id}")),
         Session::Resume(id) => args.push(format!("--resume={id}")),
+        Session::Fork(id) => args.extend([format!("--resume={id}"), "--fork-session".into()]),
     }
     args
 }
@@ -332,6 +338,11 @@ impl std::fmt::Display for NoConversation {
 }
 
 impl std::error::Error for NoConversation {}
+
+/// Whether the CLI wrote that it has no such session, or that it is too old to fork one.
+fn is_no_conversation(text: &str) -> bool {
+    text.contains("No conversation found") || (text.contains("nknown option") && text.contains("--fork-session"))
+}
 
 // -------------------------------------------------------------------------------------------
 // Turns
@@ -419,6 +430,10 @@ impl Agent {
                     if earlier.is_none() {
                         earlier = earlier_conversation(&self.messages[..before]);
                     }
+                    if earlier.is_some() {
+                        let notice = format!("A sessão anterior não foi encontrada. {SENT_AS_TEXT}");
+                        let _ = events.send(AgentEvent::Notice(notice));
+                    }
                 }
                 result => return result,
             }
@@ -433,13 +448,16 @@ impl Agent {
             Some(p) if p.matches(&model, effort.as_deref()) => p,
             _ => {
                 let session = match &self.cli_session {
+                    Some(id) if self.fork_session => Session::Fork(id.clone()),
                     Some(id) => Session::Resume(id.clone()),
                     None => Session::New(new_session_id()),
                 };
                 let prompt = system_prompt("Claude", &self.host);
                 let p = Process::spawn(&prompt, model, effort, &session, &self.tools).await?;
-                let (Session::New(id) | Session::Resume(id)) = session;
-                self.cli_session = Some(id);
+                // The CLI says the ID of a fork once there is one (see `adopt_session`).
+                if let Session::New(id) = session {
+                    self.cli_session = Some(id);
+                }
                 p
             }
         };
@@ -464,7 +482,7 @@ impl Agent {
             match item {
                 Incoming::Call(call) => pending.push(Pending::new(call, runner, events, TOOL_TIMEOUT)),
                 Incoming::Failed(error) => {
-                    if error.to_string().contains("No conversation found") {
+                    if is_no_conversation(&error.to_string()) {
                         return Err(NoConversation.into());
                     }
                     return Err(error);
@@ -479,7 +497,7 @@ impl Agent {
                         if let Err(error) = done {
                             // The CLI writes why to stderr just before the result.
                             tokio::time::sleep(Duration::from_millis(150)).await;
-                            if process.stderr.text().contains("No conversation found") {
+                            if is_no_conversation(&process.stderr.text()) {
                                 return Err(NoConversation.into());
                             }
                             return Err(error);
@@ -498,7 +516,7 @@ impl Agent {
         }
         drop(pending);
         let error = process.exit_error().await;
-        if process.stderr.text().contains("No conversation found") {
+        if is_no_conversation(&process.stderr.text()) {
             return Err(NoConversation.into());
         }
         Err(error)
@@ -566,15 +584,9 @@ impl Agent {
                 }
                 self.push_assistant(blocks);
             }
-            "system" => {
-                if let Some(id) = frame["session_id"].as_str().filter(|s| !s.is_empty()) {
-                    self.cli_session = Some(id.to_string());
-                }
-            }
+            "system" => self.adopt_session(&frame),
             "result" => {
-                if let Some(id) = frame["session_id"].as_str().filter(|s| !s.is_empty()) {
-                    self.cli_session = Some(id.to_string());
-                }
+                self.adopt_session(&frame);
                 // Results of tools whose message never finished streaming.
                 let results = std::mem::take(&mut state.results);
                 if !results.is_empty() {
@@ -589,6 +601,19 @@ impl Agent {
             _ => {}
         }
         Ok(None)
+    }
+
+    /// The session the CLI says it is in. Until it names another one, a fork has not been made, and
+    /// the next process starts from the original again.
+    fn adopt_session(&mut self, frame: &Value) {
+        let Some(id) = frame["session_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.fork_session && self.cli_session.as_deref() == Some(id) {
+            return;
+        }
+        self.cli_session = Some(id.to_string());
+        self.fork_session = false;
     }
 
     fn finish_tool(&mut self, state: &mut TurnState, id: &str, outcome: Outcome, events: &UnboundedSender<AgentEvent>) -> Value {
@@ -741,7 +766,18 @@ mod tests {
         assert!(args.contains(&"--tools=".to_string()));
         let args = arguments("claude-haiku-4-5", Some("high"), &Session::New("x".into()));
         assert!(args.contains(&"--session-id=x".to_string()));
+        assert!(!args.contains(&"--fork-session".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--effort") || a.starts_with("--thinking")));
+        let args = arguments("claude-opus-5-5", None, &Session::Fork("abc".into()));
+        assert!(args.ends_with(&["--resume=abc".to_string(), "--fork-session".to_string()]));
+    }
+
+    #[test]
+    fn without_the_session_or_the_fork_flag_the_text_goes() {
+        assert!(is_no_conversation("No conversation found with session ID: abc"));
+        assert!(is_no_conversation("error: unknown option '--fork-session'"));
+        assert!(!is_no_conversation("error: unknown option '--thinking-display=summarized'"));
+        assert!(!is_no_conversation("To continue it here, use --fork-session"));
     }
 
     #[test]

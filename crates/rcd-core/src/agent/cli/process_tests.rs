@@ -7,6 +7,7 @@ use super::*;
 use crate::agent::dispatch::limit_result;
 use crate::agent::secrets::OpenAiKey;
 use crate::agent::{AgentConfig, Backend, ClaudeSettings, Target};
+use crate::history::snapshot;
 use crate::history::{self, Entry, SessionMeta};
 use crate::protocol::{HostInfo, Op};
 
@@ -223,6 +224,22 @@ async fn driver() {
     let mut meta = SessionMeta::new(&host, "first", 0, "test-model");
     meta.cli_session = agent.cli_session().map(str::to_owned);
     history::save(&meta, &agent.shared_messages()).unwrap();
+
+    // A conversation from before the current format goes on in a fork of its session.
+    let saved = snapshot::open_in(&history::dir().unwrap(), &meta.id).unwrap();
+    let mut forked = Agent::new(config.clone(), &host);
+    forked.resume(saved.upgrade(Backend::ClaudeCode, None).unwrap(), None).unwrap();
+    forked.set_model("exit".into(), None);
+    assert!(forked.run_turn("stopped early", &[], &runner, &tx).await.is_err());
+    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("old"), true), "not yet");
+    forked.set_model("test-model".into(), None);
+    forked.run_turn("forked", &[], &runner, &tx).await.unwrap();
+    assert_eq!((forked.cli_session(), forked.forks_session()), (Some("fork"), false));
+    // From then on it has a session of its own. Another model takes another process.
+    forked.set_model("other-model".into(), None);
+    forked.run_turn("after the fork", &[], &runner, &tx).await.unwrap();
+    assert_eq!(forked.cli_session(), Some("fork"));
+
     let (mut meta, messages) = history::load(&meta.id).unwrap();
     direct.target = Target::Http {
         base_url: String::new(),
@@ -242,9 +259,20 @@ async fn driver() {
     resumed.set_cli_session(meta.cli_session);
     if custom_gateway() {
         resumed.set_cli_session(Some("missing".into()));
+        resumed.fork_session = true;
     }
+    while rx.try_recv().is_ok() {}
     resumed.run_turn("continue", &[], &runner, &tx).await.unwrap();
-    assert_eq!(resumed.cli_session(), Some("new"));
+    assert_eq!((resumed.cli_session(), resumed.forks_session()), (Some("new"), false));
+    // The user is told that the session was gone and what went in its place.
+    let mut notices = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::Notice(text) = event {
+            notices.push(text);
+        }
+    }
+    assert_eq!(notices.len(), usize::from(custom_gateway()));
+    assert!(notices.iter().all(|text| text.contains(SENT_AS_TEXT)), "{notices:?}");
 
     if !custom_gateway() {
         let failures = [("refuse", "negada"), ("no-init", "a tempo"), ("exit", "encerrou")];
@@ -402,6 +430,17 @@ fn fake_cli() {
         send(json!({ "type": "result", "session_id": "old" }));
         // Still available for reuse, but revocation must replace this process.
         let _ = std::io::stdin().read_line(&mut String::new());
+        return;
+    }
+    if text == "forked" {
+        assert!(arg("--resume=old") && arg("--fork-session"));
+        send(json!({ "type": "system", "subtype": "init", "session_id": "fork" }));
+        send(json!({ "type": "result", "session_id": "fork" }));
+        return;
+    }
+    if text == "after the fork" {
+        assert!(arg("--resume=fork") && !arg("--fork-session"));
+        send(json!({ "type": "result", "session_id": "fork" }));
         return;
     }
     if text == "revoked" {

@@ -2,31 +2,37 @@
 //!
 //! `session.json` is still what the list shows, now with the service that made the conversation
 //! and the number of its last complete save. Everything else is in `snapshot-<revision>.json`:
-//! the messages `transcript` reads and what the service itself continues from (`Native`).
+//! the messages `transcript` reads and what the service itself continues from (`Native`). For
+//! the OpenAI API that is the whole conversation too, so the messages are left out of the file
+//! and made again from it.
 //!
 //! A save writes the next snapshot and only then replaces `session.json`, so one cut short is
 //! never opened. The snapshot before it is kept, for when the last one cannot be read.
 //!
 //! A conversation never changes service or remote computer, and one from before this format is
-//! never written to: both continue in a new conversation (`Index::copy`, `Conversation::upgrade`).
+//! never written to: both continue in a new conversation, with all the messages between the
+//! Claude services (`Conversation::upgrade`) and as text otherwise (`Index::copy`).
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{checked, create_private_dir, new_id, now, transcript, write_private, Entry, SessionMeta, META_FILE};
-use crate::agent::{Backend, Usage};
+use crate::agent::{openai, Backend, Usage};
 use crate::protocol::{HostInfo, Image};
 use crate::tools::truncate_middle;
 
 pub const SCHEMA_VERSION: u32 = 2;
-/// A larger snapshot is neither published nor read.
+/// A larger snapshot is not read, so one is saved without the oldest images from tools.
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
+const TOO_LARGE: &str = "a conversa é grande demais para ser salva ou aberta";
+/// In the place of each image that a snapshot leaves out.
+const IMAGE_LEFT_OUT: &str = "[Older image left out: the conversation was too large to be saved with it.]";
 /// How much of a call's input and of its output goes into a copy.
 const ACTION_CHARS: usize = 400;
 
@@ -63,6 +69,10 @@ pub struct Index {
     /// The service was given earlier turns as text, not its own record of them.
     #[serde(default)]
     pub reconstructed: bool,
+    /// `SessionMeta::cli_session` is still the one of the conversation this was made from: the
+    /// next turn goes on in a fork of it, and never in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_session: bool,
     /// Which model answered, from which turn on. Kept by `save_in`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelUse>,
@@ -108,7 +118,23 @@ pub enum Native {
     CodexCli,
     /// The Responses API's items, in order, encrypted reasoning included.
     #[serde(rename = "openai")]
-    OpenAi { input: Vec<Value> },
+    OpenAi {
+        #[serde(with = "shared")]
+        input: Arc<Vec<Value>>,
+    },
+}
+
+/// Serde takes an `Arc` only with a feature of its own.
+mod shared {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(items: &Arc<Vec<Value>>, serializer: S) -> Result<S::Ok, S::Error> {
+        items.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<Vec<Value>>, D::Error> {
+        Vec::deserialize(deserializer).map(Arc::new)
+    }
 }
 
 impl Native {
@@ -142,8 +168,9 @@ pub enum Resume {
     Reconstruct { note: Option<&'static str> },
     /// Version 1, with a Claude service: goes on in a `Conversation::upgrade`.
     ConfirmLegacy,
-    /// Read only here; it can go on in an `Index::copy`. `clean` when the remote computer or
-    /// folder is another one, where the copy starts empty unless the user chooses otherwise.
+    /// Read only here; it can go on in an `Index::copy`, or with all its messages in an `upgrade`
+    /// (see `Conversation::keeps_messages_in`). `clean` when the remote computer or folder is
+    /// another one, where the copy starts empty unless the user chooses otherwise.
     Copy { clean: bool },
 }
 
@@ -153,7 +180,15 @@ struct SnapshotOut<'a> {
     id: &'a str,
     revision: u64,
     messages: &'a [Value],
-    native: &'a Native,
+    native: NativeOut<'a>,
+}
+
+/// `Native` as it is written, by reference.
+#[derive(Serialize)]
+struct NativeOut<'a> {
+    service: Backend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<&'a [Value]>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +213,7 @@ impl Index {
             parent_id: None,
             interrupted: false,
             reconstructed: false,
+            fork_session: false,
             models: Vec::new(),
             authors: Vec::new(),
         }
@@ -277,7 +313,7 @@ impl Index {
             Backend::Anthropic => Native::Anthropic,
             Backend::CodexCli => Native::CodexCli,
             Backend::OpenAi => Native::OpenAi {
-                input: parts.iter().map(Part::openai).collect(),
+                input: Arc::new(parts.iter().map(Part::openai).collect()),
             },
         };
         Conversation {
@@ -331,21 +367,33 @@ impl Conversation {
         }
     }
 
-    /// A version 1 conversation as a new one, with all its messages, for the Claude service in
-    /// use. Its CLI session is left behind: it may have missed turns made through the API. The
-    /// CLI is given the messages as text instead.
+    /// Whether `upgrade` can take it to `backend`: the Claude services have the same messages.
+    pub fn keeps_messages_in(&self, backend: Backend) -> bool {
+        let claude = |backend| matches!(backend, Backend::ClaudeCode | Backend::Anthropic);
+        // Version 1 was only made with Claude.
+        claude(backend) && self.index.backend.is_none_or(claude)
+    }
+
+    /// A version 1 conversation, or one of the other Claude service, as a new one with all its
+    /// messages. The CLI does not take them, only a session of its own: it goes on from a fork
+    /// of the one this had, or else is given the messages as text (`Index::reconstructed`).
     pub fn upgrade(self, backend: Backend, effort: Option<String>) -> Result<Self> {
-        if self.index.schema_version >= SCHEMA_VERSION {
+        if self.native.as_ref().map(Native::backend) == Some(backend) {
             bail!("esta conversa já está no formato atual");
         }
-        let native = match backend {
-            Backend::ClaudeCode => Native::ClaudeCode,
-            Backend::Anthropic => Native::Anthropic,
-            Backend::CodexCli | Backend::OpenAi => bail!("esta conversa foi feita com o Claude: continue em uma cópia"),
-        };
+        if !self.keeps_messages_in(backend) {
+            bail!("esta conversa só continua com outro serviço em uma cópia");
+        }
         let mut index = self.index.child(backend, effort);
         index.meta.turns = self.index.meta.turns;
-        index.reconstructed = backend == Backend::ClaudeCode;
+        let native = if backend == Backend::ClaudeCode {
+            index.meta.cli_session.clone_from(&self.index.meta.cli_session);
+            index.fork_session = index.meta.cli_session.is_some();
+            index.reconstructed = !index.fork_session;
+            Native::ClaudeCode
+        } else {
+            Native::Anthropic
+        };
         Ok(Self {
             index,
             native: Some(native),
@@ -370,8 +418,12 @@ pub fn list_in(root: &Path) -> Vec<Index> {
 
 /// Saves the next revision and updates `index` to it; on an error nothing changed. Refuses a
 /// conversation from before this format, another service's, and one saved by someone else since
-/// `index` was read.
+/// `index` was read. `messages` are not used for the OpenAI API, whose items are enough.
 pub fn save_in(root: &Path, index: &mut Index, messages: &[Value], native: &Native) -> Result<()> {
+    save_within(MAX_BYTES, root, index, messages, native)
+}
+
+fn save_within(limit: u64, root: &Path, index: &mut Index, messages: &[Value], native: &Native) -> Result<()> {
     if index.schema_version != SCHEMA_VERSION {
         bail!("a conversa é de um formato antigo: continue em uma cópia");
     }
@@ -391,6 +443,7 @@ pub fn save_in(root: &Path, index: &mut Index, messages: &[Value], native: &Nati
     next.revision = index.revision.checked_add(1).context("revisão de conversa inválida")?;
     if native.backend() != Backend::ClaudeCode {
         next.meta.cli_session = None;
+        next.fork_session = false;
     }
     let same = |last: &ModelUse| last.model == next.meta.model && last.effort == next.effort;
     if !next.models.last().is_some_and(same) {
@@ -400,30 +453,106 @@ pub fn save_in(root: &Path, index: &mut Index, messages: &[Value], native: &Nati
             effort: next.effort.clone(),
         });
     }
-    let snapshot = SnapshotOut {
-        schema_version: SCHEMA_VERSION,
-        id: &next.meta.id,
-        revision: next.revision,
-        messages,
-        native,
+    let (id, revision) = (next.meta.id.as_str(), next.revision);
+    let items = match native {
+        Native::OpenAi { input } => input.as_slice(),
+        Native::ClaudeCode | Native::Anthropic | Native::CodexCli => messages,
     };
+    let mut snapshot = SnapshotOut::new(id, revision, native.backend(), items);
+    let excess = written_size(&snapshot)?.saturating_sub(limit);
+    let lighter;
+    if excess > 0 {
+        lighter = without_oldest_images(items, excess);
+        snapshot = SnapshotOut::new(id, revision, native.backend(), &lighter);
+        if written_size(&snapshot)? > limit {
+            bail!(TOO_LARGE);
+        }
+    }
 
     create_private_dir(root)?;
     create_private_dir(&folder)?;
-    let path = folder.join(snapshot_file(next.revision));
+    let path = folder.join(snapshot_file(revision));
     if let Err(e) = publish(&folder, &path, &snapshot, &next) {
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }
-    remove_snapshots_except(&folder, [index.revision, next.revision]);
+    remove_snapshots_except(&folder, [index.revision, revision]);
     *index = next;
     Ok(())
+}
+
+impl<'a> SnapshotOut<'a> {
+    /// `items` are in the service's own terms.
+    fn new(id: &'a str, revision: u64, service: Backend, items: &'a [Value]) -> Self {
+        let own = service == Backend::OpenAi;
+        Self {
+            schema_version: SCHEMA_VERSION,
+            id,
+            revision,
+            messages: if own { &[] } else { items },
+            native: NativeOut {
+                service,
+                input: own.then_some(items),
+            },
+        }
+    }
+}
+
+/// How large the file will be.
+fn written_size(snapshot: &SnapshotOut) -> Result<u64> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, snapshot)?;
+    Ok(count.0)
+}
+
+/// The items, of either API, with notes in place of the oldest images from tools: as many as it
+/// takes to write `excess` fewer bytes, if there are that many.
+fn without_oldest_images(items: &[Value], mut excess: u64) -> Vec<Value> {
+    let mut items = items.to_vec();
+    for part in items.iter_mut().flat_map(tool_parts) {
+        if excess == 0 {
+            break;
+        }
+        let kind = match part["type"].as_str() {
+            Some("image") => "text",
+            Some("input_image") => "input_text",
+            _ => continue,
+        };
+        let note = json!({ "type": kind, "text": IMAGE_LEFT_OUT });
+        let freed = part.to_string().len().saturating_sub(note.to_string().len());
+        *part = note;
+        excess = excess.saturating_sub(freed as u64);
+    }
+    items
+}
+
+/// What the tools answered in an item of either API.
+fn tool_parts(item: &mut Value) -> Vec<&mut Value> {
+    if item["type"] == "function_call_output" {
+        return item.get_mut("output").and_then(Value::as_array_mut).into_iter().flatten().collect();
+    }
+    let blocks = item.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten();
+    let results = blocks.filter(|block| block["type"] == "tool_result");
+    results
+        .filter_map(|result| result.get_mut("content")?.as_array_mut())
+        .flatten()
+        .collect()
 }
 
 /// The conversation is the new one only once `session.json`, written last, says so.
 fn publish(folder: &Path, path: &Path, snapshot: &SnapshotOut, next: &Index) -> Result<()> {
     write_private(path, |out| serde_json::to_writer(out, snapshot))?;
-    check_size(path)?;
     write_private(&folder.join(META_FILE), |out| serde_json::to_writer_pretty(out, next))
 }
 
@@ -456,7 +585,8 @@ pub fn open_in(root: &Path, id: &str) -> Result<Conversation> {
         .ok()
         .filter(|native| Some(native.backend()) == index.backend);
     if let Some(Native::OpenAi { input }) = &mut native {
-        *input = answer_calls(std::mem::take(input), &snapshot.messages);
+        let items = Arc::unwrap_or_clone(std::mem::take(input));
+        *input = Arc::new(answer_calls(items, &snapshot.messages));
     }
     Ok(Conversation {
         index,
@@ -490,24 +620,22 @@ pub(super) fn read_index(folder: &Path) -> Result<Option<Index>> {
 }
 
 fn read_snapshot(folder: &Path, id: &str, revision: u64) -> Result<Snapshot> {
+    const CORRUPT: &str = "as mensagens da conversa estão corrompidas";
     let path = folder.join(snapshot_file(revision));
-    check_size(&path)?;
-    let bytes = std::fs::read(&path).context("as mensagens da conversa não foram encontradas")?;
-    let snapshot: Snapshot = serde_json::from_slice(&bytes).context("as mensagens da conversa estão corrompidas")?;
+    let missing = "as mensagens da conversa não foram encontradas";
+    if std::fs::metadata(&path).context(missing)?.len() > MAX_BYTES {
+        bail!(TOO_LARGE);
+    }
+    let bytes = std::fs::read(&path).context(missing)?;
+    let mut snapshot: Snapshot = serde_json::from_slice(&bytes).context(CORRUPT)?;
     if (snapshot.schema_version, snapshot.id.as_str(), snapshot.revision) != (SCHEMA_VERSION, id, revision) {
         bail!("as mensagens salvas são de outra conversa ou revisão");
     }
-    Ok(snapshot)
-}
-
-fn check_size(path: &Path) -> Result<()> {
-    let size = std::fs::metadata(path)
-        .context("as mensagens da conversa não foram encontradas")?
-        .len();
-    if size > MAX_BYTES {
-        bail!("a conversa é grande demais para ser salva ou aberta");
+    // The first saves of this format had both.
+    if snapshot.messages.is_empty() && snapshot.native["service"] == "openai" {
+        snapshot.messages = openai::messages(snapshot.native["input"].as_array().context(CORRUPT)?);
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 /// Older revisions, and what a save cut short left. Best effort: the next save tries again.
@@ -673,5 +801,127 @@ impl<'a> Part<'a> {
             content.push(json!({ "type": "input_text", "text": self.text }));
         }
         json!({ "role": self.role, "content": content })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::ToolResult;
+
+    const LIMIT: u64 = 20_000;
+
+    fn host() -> HostInfo {
+        HostInfo {
+            id: "123456789".into(),
+            name: "pc".into(),
+            os: "Windows".into(),
+            root: "C:\\work".into(),
+            shell: "powershell".into(),
+            screen: true,
+        }
+    }
+
+    /// A round that ended with a screenshot, in each API's terms.
+    fn round(n: usize) -> [Vec<Value>; 2] {
+        let (id, data) = (format!("call_{n}"), "A".repeat(4000));
+        let image = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } });
+        let result = json!({ "type": "tool_result", "tool_use_id": id, "content": [{ "type": "text", "text": "tela" }, image] });
+        let claude = vec![
+            json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": "screenshot", "input": {} }] }),
+            json!({ "role": "user", "content": [result] }),
+        ];
+        let image = json!({ "type": "input_image", "image_url": format!("data:image/png;base64,{data}"), "detail": "auto" });
+        let openai = vec![
+            json!({ "type": "function_call", "call_id": id, "name": "screenshot", "arguments": "{}" }),
+            json!({ "type": "function_call_output", "call_id": id, "output": [{ "type": "input_text", "text": "tela" }, image] }),
+        ];
+        [claude, openai]
+    }
+
+    #[test]
+    fn a_conversation_too_large_is_saved_without_its_oldest_screenshots() {
+        let root = tempfile::tempdir().unwrap();
+        // The user's own image is not one of them.
+        let attached = json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "B".repeat(4000) } });
+        for backend in [Backend::ClaudeCode, Backend::Anthropic, Backend::OpenAi] {
+            let own = backend == Backend::OpenAi;
+            let first = if own {
+                json!({ "role": "user", "content": [{ "type": "input_image", "image_url": "data:image/png;base64,BBBB" }] })
+            } else {
+                json!({ "role": "user", "content": [attached] })
+            };
+            let rounds = (0..6).flat_map(|n| round(n)[usize::from(own)].clone());
+            let items: Vec<Value> = [first].into_iter().chain(rounds).collect();
+            let native = match backend {
+                Backend::ClaudeCode => Native::ClaudeCode,
+                Backend::Anthropic => Native::Anthropic,
+                _ => Native::OpenAi {
+                    input: Arc::new(items.clone()),
+                },
+            };
+            let messages: &[Value] = if own { &[] } else { &items };
+            let mut index = Index::new(SessionMeta::new(&host(), "oi", 0, "m"), backend, None);
+            save_within(LIMIT, root.path(), &mut index, messages, &native).unwrap();
+            let folder = root.path().join(&index.meta.id);
+            let size = std::fs::metadata(folder.join("snapshot-1.json")).unwrap().len();
+            assert!(size <= LIMIT && size > LIMIT - 6000, "{backend:?}: {size}, no more than it takes");
+
+            let opened = open_in(root.path(), &index.meta.id).unwrap();
+            let entries = transcript(&opened.messages);
+            assert!(matches!(&entries[0], Entry::User { images, .. } if images.len() == 1));
+            let mut kept = Vec::new();
+            for entry in &entries[1..] {
+                let Entry::Tool { result: Some(result), .. } = entry else {
+                    panic!("{entry:?}");
+                };
+                let ToolResult { ok, output, image } = result;
+                assert!(*ok && output.starts_with("tela"));
+                assert_eq!(image.is_none(), output.contains(IMAGE_LEFT_OUT));
+                kept.push(image.is_some());
+            }
+            assert_eq!(kept.len(), 6);
+            assert!(!kept[0] && kept[5] && kept.is_sorted(), "the oldest go first: {kept:?}");
+
+            // Nothing left to take out: the save fails, and the one before it stays.
+            let long = [json!({ "role": "user", "content": "x".repeat(LIMIT as usize) })];
+            let native = match native {
+                Native::OpenAi { .. } => Native::OpenAi {
+                    input: Arc::new(long.to_vec()),
+                },
+                native => native,
+            };
+            let error = save_within(LIMIT, root.path(), &mut index, &long, &native).unwrap_err();
+            assert!(error.to_string().contains("grande demais"), "{error}");
+            assert_eq!(index.revision, 1);
+            assert_eq!(open_in(root.path(), &index.meta.id).unwrap(), opened);
+        }
+    }
+
+    #[test]
+    fn images_of_an_openai_conversation_are_written_once() {
+        let root = tempfile::tempdir().unwrap();
+        let [_, items] = round(0);
+        let messages = openai::messages(&items);
+        let native = Native::OpenAi { input: Arc::new(items) };
+        let mut index = Index::new(SessionMeta::new(&host(), "oi", 0, "m"), Backend::OpenAi, None);
+        save_in(root.path(), &mut index, &messages, &native).unwrap();
+        let path = root.path().join(&index.meta.id).join("snapshot-1.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(&"A".repeat(4000)).count(), 1);
+        let opened = open_in(root.path(), &index.meta.id).unwrap();
+        assert_eq!((&opened.messages, &opened.native), (&messages, &Some(native)));
+
+        // As it was saved at first, with both.
+        let mut both: Value = serde_json::from_str(&text).unwrap();
+        both["messages"] = json!([{ "role": "user", "content": "as salvas" }]);
+        std::fs::write(&path, both.to_string()).unwrap();
+        let opened = open_in(root.path(), &index.meta.id).unwrap();
+        assert_eq!(opened.messages, both["messages"].as_array().unwrap()[..]);
+        // Without either there is no conversation to show.
+        both["messages"] = json!([]);
+        both["native"] = json!({ "service": "openai" });
+        std::fs::write(&path, both.to_string()).unwrap();
+        assert!(open_in(root.path(), &index.meta.id).is_err());
     }
 }

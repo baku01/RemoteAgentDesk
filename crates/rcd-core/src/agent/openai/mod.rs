@@ -18,7 +18,8 @@ pub use client::{Client, API_URL};
 pub use round::Conversation;
 
 pub(super) use round::note;
-pub(super) use transcript::messages;
+pub(super) use transcript::message_count;
+pub(crate) use transcript::messages;
 
 /// With the key and the address of `config`, which are this service's.
 pub(super) fn client(config: &AgentConfig) -> Result<Client> {

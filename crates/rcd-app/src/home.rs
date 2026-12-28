@@ -653,7 +653,7 @@ impl Workspace {
                     .child(
                         icon_button("recheck-claude", Icon::Refresh, false)
                             .tooltip(tooltip(if api { "Testar a chave novamente" } else { "Procurar o Claude Code novamente" }))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_service(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.recheck_service(cx))),
                     ),
             )
             .child(

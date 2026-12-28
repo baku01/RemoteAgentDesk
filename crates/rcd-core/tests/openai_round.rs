@@ -394,6 +394,72 @@ async fn a_cancelled_call_is_answered_before_the_next_prompt() {
     assert!(body["input"][2]["output"].as_str().unwrap().contains("may have taken effect"));
 }
 
+fn thought(id: &str) -> Value {
+    let summary = json!([{ "type": "summary_text", "text": "Vou listar." }]);
+    json!({ "type": "reasoning", "id": id, "summary": summary, "encrypted_content": "CIPHER" })
+}
+
+#[tokio::test]
+async fn reasoning_the_api_cannot_read_is_left_out_once() {
+    let refused = || {
+        let error = json!({ "type": "invalid_request_error", "code": "invalid_encrypted_content", "message": "Not verified" });
+        (400, json!({ "error": error }).to_string())
+    };
+    let mut asked = list("1", "a");
+    asked["id"] = json!("fc_1");
+    let replies = vec![
+        answer(json!([thought("rs_1"), asked])),
+        refused(),
+        answer(json!([thought("rs_2"), message("ok")])),
+        refused(),
+        refused(),
+    ];
+    let (url, mut requests) = fake_api(replies).await;
+    let (tx, _events) = unbounded_channel();
+    let host = Host::new(Outcome::ok("a.txt"));
+    let mut conversation = conversation(&url);
+    conversation.run_turn("oi", &[], &host, &tx).await.unwrap();
+    assert_eq!(host.ops().len(), 1, "what ran does not run again");
+
+    // Refused again with nothing left to take out, it is an error.
+    let error = conversation.run_turn("e agora?", &[], &host, &tx).await.unwrap_err();
+    assert!(error.to_string().contains("400"), "{error}");
+    assert_eq!(host.ops().len(), 1);
+
+    let requests = received(&mut requests);
+    assert_eq!(requests.len(), 5);
+    let kinds = |n: usize| -> Vec<&str> {
+        let input = requests[n].1["input"].as_array().unwrap();
+        input.iter().map(|item| item["type"].as_str().unwrap()).collect()
+    };
+    assert_eq!(kinds(1), ["message", "reasoning", "function_call", "function_call_output"]);
+    assert_eq!(kinds(2), ["message", "function_call", "function_call_output"]);
+    assert_eq!(requests[1].1["input"][2]["id"], "fc_1");
+    assert!(requests[2].1["input"][1].get("id").is_none(), "it would ask for its reasoning");
+    // What came later is sent, until it is refused too.
+    assert_eq!(kinds(3)[3..], ["reasoning", "message", "message"]);
+    assert_eq!(kinds(4)[3..], ["message", "message"]);
+    // The user still has what was shown of it.
+    let items = conversation.items().iter();
+    let summaries = items.filter(|item| item["summary"][0]["text"] == "Vou listar.");
+    assert_eq!(summaries.count(), 2);
+}
+
+#[tokio::test]
+async fn reasoning_that_led_to_nothing_is_not_sent() {
+    let replies = vec![answer(json!([thought("rs_1")])), answer(json!([message("ok")]))];
+    let (url, mut requests) = fake_api(replies).await;
+    let (tx, _events) = unbounded_channel();
+    let host = Host::new(Outcome::ok(""));
+    let mut conversation = conversation(&url);
+    conversation.run_turn("oi", &[], &host, &tx).await.unwrap();
+    conversation.run_turn("continue", &[], &host, &tx).await.unwrap();
+    let (_, body) = received(&mut requests).pop().unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert!(input.iter().all(|item| item["role"] == "user"), "{input:?}");
+}
+
 #[tokio::test]
 async fn an_account_without_summaries_still_works() {
     let refused = json!({ "message": "Not verified", "type": "invalid_request_error", "param": "reasoning.summary", "code": null });
