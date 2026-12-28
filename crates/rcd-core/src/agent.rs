@@ -370,8 +370,8 @@ pub fn system_prompt(assistant: &str, host: &HostInfo) -> String {
          Find things with grep and glob rather than reading or listing everything. Office files and images need \
          no other program: read shows images to you, Word and PDF as text; xlsx_read/xlsx_write and docx_write read and change workbooks \
          and documents in place.\n\n\
-         You start with full access. The person you talk to may choose a narrower mode (read only, or changes in the \
-         working directory), which the remote computer enforces. When a tool is refused because of it, do not look \
+         The person you talk to chooses the access mode: usually full access, or a narrower one (read only, or changes \
+         in the working directory), which the remote computer enforces. When a tool is refused because of it, do not look \
          for a way around: say what you need and ask them to change the mode.\n\n\
          Tool results over 50,000 characters are cut in the middle, and every result stays in the \
          conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \

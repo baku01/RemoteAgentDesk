@@ -45,11 +45,9 @@ vivo e pode encerrar quando quiser.
 
 ## Capturas de tela
 
-| Tela inicial | Pedido de acesso no host |
-|---|---|
-| <img src="docs/screenshots/home.png" alt="Tela inicial com o ID, a conexão e o cartão do Claude" width="440"> | <img src="docs/screenshots/approval.png" alt="Diálogo de aceite no computador remoto" width="440"> |
-| **Conversa com ferramentas** | **Conversas salvas** |
-| <img src="docs/screenshots/tools.png" alt="Ferramentas executadas no computador remoto" width="440"> | <img src="docs/screenshots/history.png" alt="Conversa salva aberta para leitura" width="440"> |
+| Tela inicial | Conversa com ferramentas | Conversas salvas |
+|---|---|---|
+| <img src="docs/screenshots/home.png" alt="Tela inicial com o ID, a conexão e o cartão do Claude" width="290"> | <img src="docs/screenshots/tools.png" alt="Ferramentas executadas no computador remoto" width="290"> | <img src="docs/screenshots/history.png" alt="Conversa salva aberta para leitura" width="290"> |
 
 ## Instalação
 
@@ -102,7 +100,8 @@ instruções ou um botão para solicitar a permissão. Nenhuma é exigida para a
 - **Windows:** a regra de entrada no firewall pede confirmação de administrador e libera UDP para
   o app em todas as redes, inclusive públicas. Se regras locais bloquearem toda a
   entrada de UDP do app, o mesmo pedido remove só essas regras. Bloqueios restritos (por endereço,
-  serviço, interface ou porta remota) ficam como estão. O controle da tela não pede permissão extra.
+  serviço, interface ou porta) ficam como estão; se um deles impedir a conexão, o cartão avisa, e a
+  regra precisa ser ajustada no Windows. O controle da tela não pede permissão extra.
 
 ## Primeiros passos
 
@@ -117,8 +116,8 @@ instruções ou um botão para solicitar a permissão. Nenhuma é exigida para a
    "corrija a fórmula da coluna C de vendas.xlsx". Cada ferramenta aparece na thread com o
    resultado, e o host vê tudo no registro de atividade.
 6. Escolha **modelo** e **esforço** na barra abaixo do campo de mensagem. O **modo de acesso** começa
-   em **Acesso total**; mude só se quiser limitar o Claude. O remoto pode **Encerrar** a sessão a
-   qualquer momento.
+   em **Acesso total**; mude só se quiser limitar o Claude. A escolha vale até você mudar de novo ou
+   fechar o app. O remoto pode **Encerrar** a sessão a qualquer momento.
 
 **Parar** interrompe o turno e, com os dois lados atualizados, pede ao host que interrompa também
 a operação em andamento. Mudanças já feitas permanecem e processos externos podem continuar.
@@ -152,8 +151,9 @@ flowchart TB
    (`known_addresses.json`), então reconectar não espera a busca, nem em outra sub-rede.
 3. **O host decide, uma vez.** Ele vê **Recusar / Aceitar** com o nome de quem pede, o tipo de caminho
    e o que o aceite permite. Nada roda antes do aceite, e depois dele o app não pede mais nada. O foco
-   inicial é **Recusar**, e Enter e espaço só valem 1 segundo depois da última tecla digitada, para que
-   ninguém aceite sem querer. Um **código** aparece igual nas duas telas, para quem quiser comparar.
+   inicial é **Recusar**. Para que ninguém aceite sem querer, digitar devolve o foco a **Recusar**, e
+   Tab, Enter e espaço só valem 1 segundo depois da última tecla digitada. Um **código** aparece igual
+   nas duas telas, para quem quiser comparar.
 4. **O Claude trabalha.** Ele roda no controlador, e cada ferramenta que chama (`read`, `write`,
    `edit`, `bash`, `list`, `grep`, `glob`, as de Office e as de tela) executa no host. O host vê
    tudo ao vivo e pode **encerrar a sessão** a qualquer momento.
@@ -208,7 +208,9 @@ Nos dois modos:
 Quem controla escolhe, no menu ao lado do campo de mensagem, o que o Claude pode fazer, como nos
 *harnesses* (Codex, opencode). O modo vai em cada pedido e **o host aplica**, porque só ele
 resolve caminhos no próprio disco. Vale a partir da próxima ferramenta, mesmo no meio de um turno.
-Toda conexão começa em **Acesso total**; os outros modos são uma escolha voluntária de quem controla.
+O app abre em **Acesso total**; os outros modos são uma escolha voluntária de quem controla. A escolha
+vale enquanto o app estiver aberto, inclusive em outras conexões, e um modo mais restrito aparece num
+selo na barra de título.
 
 | Modo | Arquivos | `bash` |
 |---|---|---|
@@ -339,10 +341,10 @@ chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o
 Quem controla pode ainda comparar o código mostrado nas duas telas, por exemplo por telefone.
 
 **O que o aceite permite:** quem recebe dá a quem pediu, e ao Claude, acesso a arquivos, comandos, tela,
-mouse e teclado, com as permissões do próprio usuário. O nome no pedido é informado por quem pede e
-não prova identidade, então aceite só pedidos que você está esperando. Durante a sessão, o aviso de
-acesso ativo, o registro de atividade e os botões **Retirar controle da tela** e **Encerrar acesso**
-ficam à disposição de quem recebe, sem exigir nada.
+mouse e teclado, com as permissões do próprio usuário. O nome no pedido é informado por quem pede (o
+app só o limpa e encurta) e não prova identidade, então aceite só pedidos que você está esperando.
+Durante a sessão, o aviso de acesso ativo, o registro de atividade e os botões **Retirar controle da
+tela** e **Encerrar acesso** ficam à disposição de quem recebe, sem exigir nada.
 
 ## Atualização automática
 

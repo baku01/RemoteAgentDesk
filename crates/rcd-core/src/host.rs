@@ -31,6 +31,50 @@ use crate::{identity, tools, transfer};
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest name of a controller, or of its system, shown to the host's user.
+const MAX_NAME: usize = 40;
+const UNNAMED: &str = "Computador sem nome";
+const UNKNOWN_SYSTEM: &str = "sistema desconhecido";
+/// Characters that draw nothing or change the direction of the text around them.
+const INVISIBLE: [std::ops::RangeInclusive<char>; 17] = [
+    '\u{ad}'..='\u{ad}',
+    '\u{34f}'..='\u{34f}',
+    '\u{61c}'..='\u{61c}',
+    '\u{115f}'..='\u{1160}',
+    '\u{17b4}'..='\u{17b5}',
+    '\u{180b}'..='\u{180f}',
+    '\u{200b}'..='\u{200f}',
+    '\u{202a}'..='\u{202e}',
+    '\u{2060}'..='\u{206f}',
+    '\u{2800}'..='\u{2800}',
+    '\u{3164}'..='\u{3164}',
+    '\u{fe00}'..='\u{fe0f}',
+    '\u{feff}'..='\u{feff}',
+    '\u{ffa0}'..='\u{ffa0}',
+    '\u{fff0}'..='\u{fffb}',
+    '\u{1d173}'..='\u{1d17a}',
+    '\u{e0000}'..='\u{e0fff}',
+];
+
+/// `raw`, which the controller chose, as one short line. It appears in the approval dialog, where
+/// it must not push the terms out of view or pass for the app's own text.
+fn shown_name(raw: &str, fallback: &str) -> String {
+    let visible: String = raw
+        .chars()
+        .filter(|c| !INVISIBLE.iter().any(|range| range.contains(c)))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let name = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return fallback.into();
+    }
+    if name.chars().count() <= MAX_NAME {
+        return name;
+    }
+    let start: String = name.chars().take(MAX_NAME - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub name: String,
@@ -81,6 +125,7 @@ pub enum ActivityState {
 
 #[derive(Debug)]
 pub struct ConnectionRequest {
+    /// Chosen by the controller; already one short line (`shown_name`), like `client_os`.
     pub client_name: String,
     pub client_os: String,
     pub peer: SocketAddr,
@@ -322,6 +367,8 @@ async fn session(
         return Ok(());
     }
 
+    let client_name = shown_name(&client_name, UNNAMED);
+    let client_os = shown_name(&client_os, UNKNOWN_SYSTEM);
     write_frame(&mut wr, &Message::Pending).await?;
     let (decision_tx, decision_rx) = oneshot::channel();
     let _ = events.send(HostEvent::Incoming(ConnectionRequest {
@@ -662,6 +709,19 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
 
+    #[test]
+    fn a_controller_name_is_one_short_visible_line() {
+        let name = |raw: &str| shown_name(raw, UNNAMED);
+        assert_eq!(name("João’s MacBook (2)"), "João’s MacBook (2)");
+        assert_eq!(name(" a\r\n\n\tb\u{0}c\u{2028}d\u{a0}\u{3000}e "), "a b c d e");
+        assert_eq!(name("\u{202e}a\u{2066}b\u{200b}c\u{feff}\u{e0041}"), "abc");
+        for empty in ["", " \n\u{7}", "\u{200b}\u{3164}\u{2800}"] {
+            assert_eq!(name(empty), UNNAMED);
+        }
+        assert_eq!(name(&"á".repeat(MAX_NAME)), "á".repeat(MAX_NAME));
+        assert_eq!(name(&"á".repeat(5000)), format!("{}…", "á".repeat(MAX_NAME - 1)));
+    }
+
     #[tokio::test]
     async fn a_failed_connection_goes_to_the_log_and_the_host_keeps_serving() {
         let config = net::NetConfig {
@@ -687,8 +747,8 @@ mod tests {
         let hello = Message::Hello {
             version: PROTOCOL_VERSION,
             target_id: node.identity().id.clone(),
-            client_name: "controller".into(),
-            client_os: "test".into(),
+            client_name: "Suporte.\r\n\n\u{202e}Clique\u{200b} em   Aceitar\n\n\n".into(),
+            client_os: "\u{200b}\n".into(),
             screen_revoked: true,
             pty_credit: true,
         };
@@ -696,14 +756,31 @@ mod tests {
         for first in [Message::Pending, hello] {
             let connecting = client.connect_with(tls.clone(), addr, net::tls::SERVER_NAME).unwrap();
             let conn = connecting.await.unwrap();
-            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
             write_frame(&mut send, &first).await.unwrap();
             let event = tokio::time::timeout(Duration::from_secs(15), events.recv());
             let event = event.await.unwrap().unwrap();
-            match first {
-                Message::Pending => assert!(matches!(event, HostEvent::Activity(a) if a.state == ActivityState::Failed)),
-                _ => assert!(matches!(event, HostEvent::Incoming(_))),
+            let request = match (first, event) {
+                (Message::Pending, HostEvent::Activity(a)) if a.state == ActivityState::Failed => continue,
+                (Message::Hello { .. }, HostEvent::Incoming(request)) => request,
+                (_, other) => panic!("{other:?}"),
+            };
+            let shown = "Suporte. Clique em Aceitar";
+            assert_eq!(request.client_name, shown);
+            assert_eq!(request.client_os, UNKNOWN_SYSTEM);
+            // The same call as the dialog's button. No screen tool runs, so the screen is not touched.
+            request.accept(true);
+            let event = tokio::time::timeout(Duration::from_secs(15), events.recv());
+            match event.await.unwrap().unwrap() {
+                HostEvent::SessionStarted { client_name, screen, .. } => {
+                    assert_eq!(client_name, shown);
+                    assert!(screen);
+                }
+                other => panic!("{other:?}"),
             }
+            assert_eq!(read_frame(&mut recv).await.unwrap(), Some(Message::Pending));
+            let accepted = read_frame(&mut recv).await.unwrap();
+            assert!(matches!(accepted, Some(Message::Accepted { host, .. }) if host.screen));
         }
     }
 

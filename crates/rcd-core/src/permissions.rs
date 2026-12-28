@@ -12,7 +12,7 @@
 //!   Windows asks on its own the first time the app listens. The rule can also be added with an
 //!   administrator (UAC) prompt; if dismissing the first question left rules that block all UDP
 //!   to this program, the same prompt removes those. A block from a policy, or limited to some
-//!   addresses, services or interfaces, is only reported.
+//!   addresses, services, interfaces or ports, is only reported.
 
 /// Something the user has to allow, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,7 +421,8 @@ mod windows {
 
     // Use ActiveStore so that group policy and local rules are evaluated together. Only
     // ASCII fields cross the console; PowerShell compares the Unicode paths and aliases. A rule may
-    // name the program with variables (%ProgramFiles%). `Own` is what `UNBLOCK` removes, unless `Scoped`.
+    // name the program with variables (%ProgramFiles%). `Own` is what `UNBLOCK` removes, unless `Scoped`:
+    // a block of some local ports is not, but still counts as a block if it covers ours.
     const QUERY: &str = r"
 $ErrorActionPreference = 'Stop'
 $networks = @(Get-NetConnectionProfile)
@@ -460,7 +461,8 @@ foreach ($rule in $rules) {
     if (!$address -or $null -eq $aliases -or $null -eq $type) { exit 1 }
     $scoped = (($address.LocalAddress -join ',') -ne 'Any' -or ($address.RemoteAddress -join ',') -ne 'Any' -or
                ($ports.RemotePort -join ',') -ne 'Any' -or ($type -join ',') -ne 'Any')
-    $own = $rule.PolicyStoreSourceType -eq 'Local' -and $program -eq $env:RCD_FIREWALL_EXE -and $aliases -contains 'Any'
+    $own = $rule.PolicyStoreSourceType -eq 'Local' -and $program -eq $env:RCD_FIREWALL_EXE -and
+           $aliases -contains 'Any' -and ($ports.LocalPort -join ',') -eq 'Any'
     foreach ($net in $networks) {
         if ($aliases -notcontains 'Any' -and $aliases -notcontains $net.InterfaceAlias) { continue }
         if ($noLocalRules -contains $net.InterfaceIndex -and $rule.PolicyStoreSourceType -eq 'Local') { continue }
@@ -501,7 +503,7 @@ foreach ($rule in $rules) {
                 detail: "O Windows cria essa regra quando o aviso dele é cancelado. Ao confirmar como administrador, você \
                          permitirá a entrada de UDP para este aplicativo em todas as redes, inclusive públicas, e removerá \
                          as regras locais que bloqueiam toda a entrada de UDP deste aplicativo. Bloqueios restritos (por \
-                         endereço, serviço, interface ou porta remota) e as outras regras não mudam."
+                         endereço, serviço, interface ou porta) e as outras regras não mudam."
                     .into(),
                 action: Some(Action::UnblockFirewall),
             },
@@ -548,7 +550,7 @@ try {
 
     // Runs elevated, after `$exe = '...';`. It removes only what blocks all UDP now, as `QUERY`
     // sees it, and allows first, so a failure up to there changes nothing; a block limited to some
-    // addresses, service, interface or remote port stays. Rules go one by one: the cmdlets take an
+    // addresses, service, interface or ports stays. Rules go one by one: the cmdlets take an
     // empty selection for every rule there is. The first thing it does, without any cmdlet, is to
     // leave only the system's modules to load. No double quotes, since this is one argument.
     const UNBLOCK: &str = r"
@@ -569,8 +571,8 @@ try {
         $alias = $rule | Get-NetFirewallInterfaceFilter;
         $type = $rule | Get-NetFirewallInterfaceTypeFilter;
         $all = $true;
-        foreach ($limit in $service.Service, $address.LocalAddress, $address.RemoteAddress, $ports.RemotePort,
-                 $alias.InterfaceAlias, $type.InterfaceType) {
+        foreach ($limit in $service.Service, $address.LocalAddress, $address.RemoteAddress, $ports.LocalPort,
+                 $ports.RemotePort, $alias.InterfaceAlias, $type.InterfaceType) {
             $limit = $limit -join ',';
             if (!$limit) { exit 1 };
             if ($limit -ne 'Any') { $all = $false };
@@ -659,6 +661,7 @@ function rules {
     rule $app local @{ LocalAddress = '10.0.0.1' }
     rule $app remote @{ RemoteAddress = '10.0.5.0/24', '10.0.6.0/24' }
     rule $app port @{ RemotePort = '53' }
+    rule $app listen @{ LocalPort = '47800', '5000' }
     rule $app alias @{ InterfaceAlias = 'Ethernet' }
     rule $app type @{ InterfaceType = 'Wireless' }
     rule $app package @{ Package = 'S-1-15-2-1' }
@@ -729,6 +732,11 @@ function Remove-NetFirewallRule($InputObject) { [Console]::WriteLine('remove ' +
                 assert_eq!(code, Some(0), "{snapshot}");
                 let ours = |line: &&str| line.contains("Action=Block|") && line.ends_with("Scoped=False|Own=True");
                 assert_eq!(snapshot.lines().filter(ours).count(), expected, "{snapshot}");
+                // Not ours to remove, a block of some local ports still blocks the app on them.
+                let listen = |line: &&str| line.starts_with("Network=") || line.contains("|LPort=47800,5000|");
+                let lines = snapshot.lines().filter(listen).collect::<Vec<_>>().join("\n");
+                assert_eq!(firewall_state(&lines, "Current", &[47800]), Firewall::Blocked, "{lines}");
+                assert_eq!(firewall_state(&lines, "Current", &[47801]), Firewall::Missing, "{lines}");
             }
         }
     }

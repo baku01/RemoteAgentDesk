@@ -62,8 +62,8 @@ const PROMPT_HISTORY_LIMIT: usize = 60;
 const TOAST_TIME: Duration = Duration::from_millis(2100);
 /// How long quitting waits for a conversation being saved.
 const SAVE_WAIT: Duration = Duration::from_secs(3);
-/// Enter and Space decide nothing this soon after a request shows up or a key is typed: they were
-/// probably meant for the field the person was typing in.
+/// Enter and Space decide nothing, and Tab chooses nothing, this soon after a request shows up or a
+/// key is typed: they were probably meant for the field the person was typing in.
 const APPROVAL_GUARD: Duration = Duration::from_secs(1);
 /// What accepting allows. The click is the only thing asked of the person, so it says everything.
 const APPROVAL_TERMS: &str = "Se você aceitar, essa pessoa e o Claude poderão ver e alterar arquivos, executar comandos, ver a tela \
@@ -89,15 +89,27 @@ enum Approval {
 }
 
 impl Approval {
-    /// What `event` decides at `now`. The guard counts from `since`: when the request appeared or,
-    /// if later, the last key typed. Tab and the arrows are not typing: they choose the button.
-    fn press(self, event: &gpui::KeyDownEvent, since: &mut Instant, now: Instant) -> Option<Self> {
-        let decided = self.activation(event, now.saturating_duration_since(*since));
-        let moves = matches!(event.keystroke.key.as_str(), "tab" | "up" | "down" | "left" | "right");
-        if decided.is_none() && !moves {
-            *since = now;
+    /// What `event` decides at `now`, or the button it chooses. The guard counts from `since`: when
+    /// the request appeared or, if later, the last key typed. Whoever types is not answering, so
+    /// typing also goes back to Reject; a Tab held down counts as typing. The arrows do nothing.
+    fn press(&mut self, event: &gpui::KeyDownEvent, since: &mut Instant, now: Instant) -> Option<Self> {
+        let idle = now.saturating_duration_since(*since);
+        let decided = self.activation(event, idle);
+        if decided.is_some() {
+            return decided;
         }
-        decided
+        let mods = &event.keystroke.modifiers;
+        let chooses = !event.is_held && !mods.control && !mods.platform && !mods.alt;
+        match event.keystroke.key.as_str() {
+            "tab" if chooses && idle >= APPROVAL_GUARD => *self = self.other(),
+            "tab" if chooses => {}
+            "up" | "down" | "left" | "right" => {}
+            _ => {
+                *self = Self::Reject;
+                *since = now;
+            }
+        }
+        None
     }
 
     /// What `event` decides, `idle` after the guard started.
@@ -267,7 +279,8 @@ pub struct Workspace {
     pub model: String,
     /// The chosen effort; `effort` is the one in use.
     pub effort_ix: usize,
-    /// What Claude may do on the host (the access menu); full access again in each connection.
+    /// What Claude may do on the host (the access menu). A choice lasts while the app is open,
+    /// across connections too; the title bar shows a narrower mode.
     pub access: Access,
     pub id_copied: bool,
     pub _id_copied_reset: Option<Task<()>>,
@@ -938,19 +951,13 @@ impl Workspace {
             return;
         }
         let decided = self.approval.press(event, &mut self.approval_since, Instant::now());
-        if event.is_held {
-            return;
-        }
-        let key = &event.keystroke;
         if self.incoming.is_none() {
-            if matches!(key.key.as_str(), "escape" | "enter" | "space") {
+            if !event.is_held && matches!(event.keystroke.key.as_str(), "escape" | "enter" | "space") {
                 self.close_lightbox(window, cx);
             }
             return;
         }
-        if key.key == "tab" {
-            self.approval = self.approval.other();
-        } else if let Some(target) = decided {
+        if let Some(target) = decided {
             self.decide_incoming(target == Approval::Accept, window, cx);
         }
         cx.notify();
@@ -1208,8 +1215,6 @@ impl Workspace {
                 }
             }
         });
-        // A narrower mode chosen in an earlier session does not carry over.
-        self.access = Access::default();
         session.set_access(self.access);
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
         let mut config = self.claude_config();
@@ -2419,29 +2424,55 @@ mod tests {
     }
 
     #[test]
-    fn typing_restarts_the_approval_guard_but_choosing_a_button_does_not() {
-        let start = Instant::now();
-        let mut since = start;
-        let mut press = |key: &str, is_held, at| {
-            let keystroke = gpui::Keystroke::parse(key).unwrap();
-            let event = gpui::KeyDownEvent { keystroke, is_held };
-            Approval::Accept.press(&event, &mut since, start + Duration::from_millis(at))
+    fn accepting_by_keyboard_takes_a_pause_a_tab_and_a_new_press() {
+        // Each key with its time in milliseconds since the request; `*` is a key held down.
+        let decided = |keys: &str| {
+            let start = Instant::now();
+            let (mut approval, mut since, mut decided) = (Approval::default(), start, None);
+            for press in keys.split(' ') {
+                let (key, at) = press.split_once('@').unwrap();
+                let event = gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key.trim_end_matches('*')).unwrap(),
+                    is_held: key.ends_with('*'),
+                };
+                decided = approval.press(&event, &mut since, start + Duration::from_millis(at.parse().unwrap()));
+            }
+            decided
         };
-        // A sentence typed without looking decides nothing, however long it is.
-        for (key, at) in [("a", 900), ("space", 1800), ("b", 2700), ("space", 3600), ("enter", 4500)] {
-            assert_eq!(press(key, false, at), None, "{key} at {at}");
+        for keys in [
+            "tab@1000 enter@1001",
+            "shift-tab@1000 space@1001",
+            "a@500 tab@1500 enter@1501",
+            "tab@1000 tab@1100 tab@1200 enter@1300",
+            "tab@1000 left@1100 up@1200 enter@1201",
+        ] {
+            assert_eq!(decided(keys), Some(Approval::Accept), "{keys}");
         }
-        // A key held down is still typing.
-        assert_eq!(press("b", true, 5400), None);
-        assert_eq!(press("space", false, 6300), None);
-        for key in ["tab", "shift-tab", "up", "down", "left", "right"] {
-            assert_eq!(press(key, false, 7299), None);
+        for keys in [
+            "enter@1000",
+            "escape@0",
+            "tab@1000 escape@1001",
+            // A form filled in without looking, with a pause before Enter.
+            "1@100 0@200 tab@300 2@400 0@500 enter@1600",
+            "a@100 tab@1200 b@1300 enter@2400",
+            "tab@1000 backspace@1100 enter@2200",
+            "tab@1000 ctrl-tab@1100 enter@2200",
+            // Too soon to choose.
+            "tab@999 enter@1000",
+            "a@500 tab@1499 enter@1500",
+            // A Tab held down never stays on Accept.
+            "tab@1000 tab*@1500 tab*@1530 enter@2600",
+            "tab@1000 tab*@1500 tab*@1530 tab*@1560 enter@2600",
+        ] {
+            assert_eq!(decided(keys), Some(Approval::Reject), "{keys}");
         }
-        assert_eq!(press("space", false, 7300), Some(Approval::Accept));
-        // Neither does a decision restart it.
-        assert_eq!(press("enter", false, 7301), Some(Approval::Accept));
-        assert_eq!(press("a", false, 7302), None);
-        assert_eq!(press("escape", false, 7303), Some(Approval::Reject));
+        for keys in [
+            "a@900 space@1800 b@2700 space@3600 enter@4500",
+            "b*@1000 space@1900",
+            "tab@1000 tab*@1500 enter@1600",
+        ] {
+            assert_eq!(decided(keys), None, "{keys}");
+        }
     }
 
     #[test]
