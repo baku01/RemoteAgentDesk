@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn candidates_best_first() {
-        let ips = [ip("192.168.0.5"), ip("2804:14c:65a1:8000::5"), ip("fe80::1"), ip("100.70.1.2")];
+        let ips = [ip("192.168.0.5"), ip("2804:14c:1111:2222::5"), ip("fe80::1"), ip("100.70.1.2")];
         let mapping = portmap::Mapping {
             protocol: portmap::Protocol::Upnp,
             external: sa("100.70.1.2:47800"),
@@ -1586,7 +1586,7 @@ mod tests {
         assert_eq!(
             c,
             vec![
-                sa("[2804:14c:65a1:8000::5]:47800"),
+                sa("[2804:14c:1111:2222::5]:47800"),
                 sa("189.40.3.7:61000"),
                 sa("192.168.0.5:47800"),
                 sa("100.70.1.2:47800"),
@@ -1610,36 +1610,36 @@ mod tests {
             ip("2803:9810::1"),
             ip("2803:9810::2"),
             ip("2803:9810::3"),
-            ip("fd00:3265:925d:10::1"),
-            ip("fd00:3265:925d:10::2"),
-            ip("fd00:3265:925d:10::3"),
+            ip("fd00:1111:2222:10::1"),
+            ip("fd00:1111:2222:10::2"),
+            ip("fd00:1111:2222:10::3"),
             ip("192.168.1.49"),
         ];
         let seen_v6 = Some(sa("[2803:9810::3]:47800"));
-        let c = gather_candidates(47800, true, Some(sa("179.238.115.127:13920")), &[], seen_v6, None, &ips);
+        let c = gather_candidates(47800, true, Some(sa("179.238.111.111:13920")), &[], seen_v6, None, &ips);
         assert_eq!(
             c,
             vec![
                 sa("[2803:9810::3]:47800"),
                 sa("[2803:9810::1]:47800"),
-                sa("179.238.115.127:13920"),
+                sa("179.238.111.111:13920"),
                 sa("192.168.1.49:47800"),
-                sa("[fd00:3265:925d:10::1]:47800"),
-                sa("[fd00:3265:925d:10::2]:47800"),
+                sa("[fd00:1111:2222:10::1]:47800"),
+                sa("[fd00:1111:2222:10::2]:47800"),
             ]
         );
     }
 
     #[test]
     fn a_short_outage_does_not_change_the_nat() {
-        let public = Some(sa("179.238.115.127:13920"));
+        let public = Some(sa("179.238.111.111:13920"));
         let easy = (NatKind::Easy, public);
         let nothing = (NatKind::Blocked, None);
         assert_eq!(settle(easy, nothing, true, 1), easy);
         assert_eq!(settle(easy, nothing, true, MAX_STUN_MISSES), nothing);
         assert_eq!(settle(easy, nothing, false, 1), nothing, "another network: nothing carries over");
         // One server answered: a new address is news, the NAT's kind is not.
-        let moved = Some(sa("179.238.115.200:4000"));
+        let moved = Some(sa("179.238.111.222:4000"));
         assert_eq!(settle(easy, (NatKind::Unknown, moved), true, 0), (NatKind::Easy, moved));
         let symmetric = (NatKind::Symmetric, public);
         assert_eq!(settle(easy, symmetric, true, 0), symmetric);
@@ -1650,14 +1650,14 @@ mod tests {
     fn spraying_covers_every_public_address_seen() {
         let candidates = vec![
             sa("[2606:4700:110::1]:47800"),
-            sa("104.28.196.208:25772"),
+            sa("104.28.111.111:25772"),
             sa("192.168.0.5:47800"),
-            sa("104.28.228.207:65481"),
+            sa("104.28.222.222:65481"),
         ];
-        let record = Record::new(&Identity::generate(), NatKind::Symmetric, Some(ip("104.28.196.208")), candidates);
+        let record = Record::new(&Identity::generate(), NatKind::Symmetric, Some(ip("104.28.111.111")), candidates);
         assert_eq!(
             spray_targets(&record),
-            vec![(ip("104.28.196.208"), Some(25772)), (ip("104.28.228.207"), Some(65481))]
+            vec![(ip("104.28.111.111"), Some(25772)), (ip("104.28.222.222"), Some(65481))]
         );
     }
 
@@ -1665,16 +1665,16 @@ mod tests {
     fn routable_skips_ipv6_we_cannot_reach() {
         // The Starlink host's record, seen from an IPv4-only computer.
         let theirs = [
-            sa("[2803:9810:4077:ed10:62be:57b4:1153:2055]:47800"),
-            sa("179.238.115.127:13920"),
-            sa("[fd00:3265:925d:10:3eca:fc63:c687:c699]:47800"),
+            sa("[2803:9810:1111:2222:3333:4444:5555:6666]:47800"),
+            sa("179.238.111.111:13920"),
+            sa("[fd00:1111:2222:10:3333:4444:5555:6666]:47800"),
             sa("192.168.1.49:47800"),
         ];
         let v4_only: Vec<IpAddr> = vec!["192.168.0.83".parse().unwrap(), "fe80::1".parse().unwrap()];
         assert_eq!(routable(&theirs, &v4_only), vec![theirs[1], theirs[3]]);
         let global: Vec<IpAddr> = vec!["2804:14c::1".parse().unwrap()];
         assert_eq!(routable(&theirs, &global), vec![theirs[0], theirs[1], theirs[3]]);
-        let same_site: Vec<IpAddr> = vec!["fd00:3265:925d:20::5".parse().unwrap()];
+        let same_site: Vec<IpAddr> = vec!["fd00:1111:2222:20::5".parse().unwrap()];
         assert_eq!(routable(&theirs, &same_site), vec![theirs[1], theirs[2], theirs[3]]);
         let other_site: Vec<IpAddr> = vec!["fd12:3456:789a::5".parse().unwrap()];
         assert_eq!(routable(&theirs, &other_site), vec![theirs[1], theirs[3]]);

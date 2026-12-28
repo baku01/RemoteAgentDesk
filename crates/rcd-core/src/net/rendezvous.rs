@@ -260,17 +260,17 @@ mod tests {
 
     fn record(identity: &Identity) -> Record {
         let candidates = vec![
-            "[2804:14c:65a1:8000:1234:5678:9abc:def0]:47800".parse().unwrap(),
-            "189.40.103.217:61234".parse().unwrap(),
+            "[2804:14c:1111:2222:1234:5678:9abc:def0]:47800".parse().unwrap(),
+            "189.40.111.222:61234".parse().unwrap(),
             "100.64.12.34:47800".parse().unwrap(),
             "192.168.0.187:47800".parse().unwrap(),
             "[fd00::1234:5678:9abc:def0]:47800".parse().unwrap(),
             "10.0.0.5:47800".parse().unwrap(),
             "172.16.0.5:47800".parse().unwrap(),
-            "[2804:14c:65a1:8000::1]:47800".parse().unwrap(),
+            "[2804:14c:1111:2222::1]:47800".parse().unwrap(),
             "1.1.1.1:1".parse().unwrap(),
         ];
-        let mut r = Record::new(identity, NatKind::Easy, Some("189.40.103.217".parse().unwrap()), candidates);
+        let mut r = Record::new(identity, NatKind::Easy, Some("189.40.111.222".parse().unwrap()), candidates);
         r.nonce = Some("00112233445566778899aabbccddeeff".into());
         r
     }
@@ -303,7 +303,7 @@ mod tests {
 
         // Genuine, then altered on the way.
         let genuine = String::from_utf8(record(&host).encode(&host).unwrap()).unwrap();
-        let altered = genuine.replace("189.40.103.217:61234", "6.6.6.6:61234");
+        let altered = genuine.replace("189.40.111.222:61234", "6.6.6.6:61234");
         assert_ne!(genuine, altered);
         assert!(Record::decode(altered.as_bytes()).is_none());
     }

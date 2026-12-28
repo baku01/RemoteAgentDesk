@@ -141,7 +141,7 @@ mod tests {
         let request = binding_request(&txid);
         assert!(is_stun(&request));
         assert_eq!(parse_binding_request(&request), Some(txid));
-        for mapped in ["189.40.3.7:61234", "[2804:14c:65a1::1f]:47800"] {
+        for mapped in ["189.40.3.7:61234", "[2804:14c:1111::1f]:47800"] {
             let mapped: SocketAddr = mapped.parse().unwrap();
             let response = binding_response(&txid, mapped);
             assert_eq!(parse_binding_response(&response), Some((txid, mapped)));
