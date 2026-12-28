@@ -301,6 +301,9 @@ async fn nothing_runs_from_an_answer_that_did_not_complete() {
     }
 }
 
+/// What the API answers, what runs on the host and the error the turn ends with.
+type CallCase = (Vec<(u16, String)>, &'static [&'static str], Option<&'static str>);
+
 #[tokio::test]
 async fn each_call_runs_once() {
     let done = || answer(json!([message("ok")]));
@@ -316,8 +319,7 @@ async fn each_call_runs_once() {
         let calls: Vec<Value> = calls.iter().map(|(id, path)| list(id, path)).collect();
         answer(json!(calls))
     };
-    // What the API answers, what runs and the error.
-    let cases: [(Vec<(u16, String)>, &[&str], Option<&str>); 5] = [
+    let cases: [CallCase; 5] = [
         (vec![ask(&[("1", "a"), ("2", "b")]), done()], &["a", "b"], None),
         (vec![ask(&[("1", "a"), ("1", "a")]), done()], &["a"], None),
         (vec![ask(&[("1", "a"), ("1", "b")])], &[], Some("duas chamadas")),
