@@ -35,6 +35,11 @@ use crate::workspace::{OpenTerminal, Workspace};
 actions!(remote_agent_desk, [Quit]);
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if rcd_core::update::macos::moved_to_current_name() {
+        return;
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)

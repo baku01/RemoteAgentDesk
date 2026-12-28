@@ -236,13 +236,7 @@ pub fn restart() -> Result<Restart> {
     // this one, and checks the screen permissions against the new signature.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = macos::app_bundle() {
-        use std::os::unix::process::CommandExt as _;
-
-        let mut open = Command::new("open");
-        open.arg("-n").arg(&bundle).arg("--args").args(std::env::args_os().skip(1));
-        // This process ends right after: launchd may then kill what is left of its group.
-        open.process_group(0);
-        return Ok(Restart(open));
+        return Ok(Restart(macos::open_again(&bundle)));
     }
     let mut command = Command::new(exe);
     command.args(std::env::args_os().skip(1));
@@ -267,20 +261,111 @@ fn startable(exe: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub mod macos {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
 
     use anyhow::{bail, Context as _, Result};
 
+    /// What the `.app` was called before v0.1.23, and is called now. Finder and the Dock show the
+    /// file's name, which `install_bundle` keeps.
+    const OLD_NAME: &str = "RemoteClaudeDesk.app";
+    const NAME: &str = "RemoteAgentDesk.app";
+
+    /// Gives an `.app` installed under the old name the current one and opens it from there. Then
+    /// this returns true and the process has to end: its own path is gone. Whatever is in the way,
+    /// the app stays as it is and goes on. Only for startup, before anything is in use.
+    pub fn moved_to_current_name() -> bool {
+        let open = |renamed: &Path| open_again(renamed).status().is_ok_and(|status| status.success());
+        app_bundle().is_some_and(|bundle| rename_app(&bundle, only_instance, open))
+    }
+
+    /// A name the user chose stays. So does a link: the app it leads to would not be renamed.
+    fn rename_app(bundle: &Path, alone: impl FnOnce() -> bool, open: impl FnOnce(&Path) -> bool) -> bool {
+        let old_name = bundle.file_name().is_some_and(|name| name == OLD_NAME);
+        let folder = bundle.symlink_metadata().is_ok_and(|info| info.is_dir());
+        if !old_name || !folder || !alone() {
+            return false;
+        }
+        let renamed = bundle.with_file_name(NAME);
+        if rename_to_free(bundle, &renamed).is_err() {
+            return false;
+        }
+        if open(&renamed) {
+            return true;
+        }
+        let _ = rename_to_free(&renamed, bundle);
+        false
+    }
+
+    /// `std::fs::rename` would replace an empty folder. This fails if there is anything at `to`.
+    fn rename_to_free(from: &Path, to: &Path) -> Result<()> {
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const RENAME_EXCL: c_uint = 4;
+
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    /// Another instance would be left with a path that is gone, unable to update or restart.
+    /// After an update the previous one may still be ending, so this waits a little.
+    fn only_instance() -> bool {
+        for _ in 0..20 {
+            let Ok(listing) = processes() else { return false };
+            if !another_open(&listing, std::process::id()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// Every user's processes, one per line: the ID and the program's path.
+    fn processes() -> Result<String> {
+        let output = Command::new("ps").args(["-axww", "-o", "pid=", "-o", "comm="]).output()?;
+        if !output.status.success() {
+            bail!("ps falhou");
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// In any folder: `ps` may write the rest of the path differently (accents, links).
+    fn another_open(listing: &str, pid: u32) -> bool {
+        let inside = format!("{OLD_NAME}/Contents/MacOS/");
+        listing.lines().any(|line| {
+            let (id, program) = line.trim().split_once(' ').unwrap_or_default();
+            program.contains(&inside) && id != pid.to_string()
+        })
+    }
+
+    /// Opens `bundle` as a new instance, with the arguments of this one.
+    pub(super) fn open_again(bundle: &Path) -> Command {
+        let mut open = Command::new("open");
+        open.arg("-n").arg(bundle).arg("--args").args(std::env::args_os().skip(1));
+        // This process ends right after: launchd may then kill what is left of its group.
+        open.process_group(0);
+        open
+    }
+
     /// The `.app` the running executable is in (`<Name>.app/Contents/MacOS/<exe>`), unless
-    /// macOS runs it from a read-only translocated copy.
+    /// macOS runs it from a read-only translocated copy or it was renamed or moved since.
     pub fn app_bundle() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let macos_dir = exe.parent()?;
         let contents = macos_dir.parent()?;
         let bundle = contents.parent()?;
         let in_bundle = macos_dir.file_name()? == "MacOS" && contents.file_name()? == "Contents" && bundle.extension()? == "app";
-        (in_bundle && !bundle.to_string_lossy().contains("/AppTranslocation/")).then(|| bundle.to_path_buf())
+        let usable = in_bundle && !bundle.to_string_lossy().contains("/AppTranslocation/") && bundle.is_dir();
+        usable.then(|| bundle.to_path_buf())
     }
 
     /// Intact and signed with a certificate (an ad-hoc signature names no authority): installed
@@ -347,6 +432,135 @@ pub mod macos {
             bail!("{program} falhou: {}", String::from_utf8_lossy(&output.stderr).trim());
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// An `.app` whose content says which one it is.
+        fn app(dir: &Path, name: &str) -> PathBuf {
+            let bundle = dir.join(name);
+            std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+            std::fs::write(bundle.join("Contents/id"), name).unwrap();
+            bundle
+        }
+
+        fn id(bundle: &Path) -> String {
+            std::fs::read_to_string(bundle.join("Contents/id")).unwrap()
+        }
+
+        fn names(dir: &Path) -> Vec<String> {
+            let entries = std::fs::read_dir(dir).unwrap();
+            let mut names: Vec<String> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+
+        fn never(_: &Path) -> bool {
+            panic!("nothing to open")
+        }
+
+        #[test]
+        fn the_old_name_becomes_the_current_one_and_opens_there() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = app(dir.path(), OLD_NAME);
+            let new = dir.path().join(NAME);
+            assert!(rename_app(&old, || true, |path| path == new && id(path) == OLD_NAME));
+            assert_eq!(names(dir.path()), [NAME]);
+            // The app opened from there has nothing left to do, so it never opens another.
+            assert!(!rename_app(&new, || true, never));
+            assert_eq!(names(dir.path()), [NAME]);
+        }
+
+        #[test]
+        fn a_chosen_name_or_a_link_stays() {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["Meu RemoteClaudeDesk.app", "RemoteClaudeDesk 2.app", "remoteclaudedesk.app"] {
+                assert!(!rename_app(&app(dir.path(), name), || true, never));
+                assert_eq!(names(dir.path()), [name]);
+                std::fs::remove_dir_all(dir.path().join(name)).unwrap();
+            }
+            let target = app(dir.path(), "Outro.app");
+            let link = dir.path().join(OLD_NAME);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(!rename_app(&link, || true, never));
+            assert_eq!(names(dir.path()), ["Outro.app", OLD_NAME]);
+        }
+
+        #[test]
+        fn nothing_at_the_current_name_is_replaced() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = app(dir.path(), OLD_NAME);
+            let new = app(dir.path(), NAME);
+            assert!(!rename_app(&old, || true, never));
+            assert_eq!(id(&old), OLD_NAME);
+            assert_eq!(id(&new), NAME);
+
+            // Nor an empty folder or a broken link.
+            std::fs::remove_dir_all(&new).unwrap();
+            std::fs::create_dir(&new).unwrap();
+            assert!(!rename_app(&old, || true, never));
+            std::fs::remove_dir(&new).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("gone"), &new).unwrap();
+            assert!(!rename_app(&old, || true, never));
+            assert_eq!(names(dir.path()), [NAME, OLD_NAME]);
+            assert_eq!(id(&old), OLD_NAME);
+        }
+
+        #[test]
+        fn a_folder_that_cannot_change_keeps_the_old_name() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let old = app(dir.path(), OLD_NAME);
+            let allow = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            allow(0o555);
+            let moved = rename_app(&old, || true, |_| true);
+            allow(0o755);
+            assert!(!moved);
+            assert_eq!(id(&old), OLD_NAME);
+        }
+
+        #[test]
+        fn failing_to_open_takes_the_name_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = app(dir.path(), OLD_NAME);
+            assert!(!rename_app(&old, || true, |_| false));
+            assert_eq!(names(dir.path()), [OLD_NAME]);
+            assert_eq!(id(&old), OLD_NAME);
+
+            // Unless something took the old name meanwhile: both stay.
+            let put_another = |_: &Path| {
+                std::fs::create_dir(&old).unwrap();
+                false
+            };
+            assert!(!rename_app(&old, || true, put_another));
+            assert_eq!(names(dir.path()), [NAME, OLD_NAME]);
+            assert_eq!(id(&dir.path().join(NAME)), OLD_NAME);
+        }
+
+        #[test]
+        fn another_instance_keeps_the_old_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = app(dir.path(), OLD_NAME);
+            assert!(!rename_app(&old, || false, never));
+            assert_eq!(names(dir.path()), [OLD_NAME]);
+
+            let listing = "    1 /sbin/launchd\n  \
+                           70 /Applications/RemoteClaudeDesk.app/Contents/MacOS/remote-claude-desk\n  \
+                           71 /Applications/RemoteAgentDesk.app/Contents/MacOS/remote-claude-desk\n";
+            assert!(!another_open(listing, 70));
+            assert!(another_open(listing, 71));
+            assert!(another_open(listing, 7));
+        }
+
+        #[test]
+        fn running_programs_are_listed_with_their_path() {
+            let exe = std::env::current_exe().unwrap();
+            let line = format!("{} {}", std::process::id(), exe.display());
+            assert!(processes().unwrap().lines().any(|l| l.trim() == line));
+        }
     }
 }
 
