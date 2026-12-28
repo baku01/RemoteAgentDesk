@@ -48,6 +48,24 @@ pub struct Outcome {
     pub image: Option<Image>,
 }
 
+/// Transport metadata stays out of the agent's tool results and saved conversations.
+#[derive(Debug)]
+pub struct Reply {
+    pub outcome: Outcome,
+    pub version: Option<String>,
+    pub unchanged: Option<bool>,
+}
+
+impl From<Outcome> for Reply {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            version: None,
+            unchanged: None,
+        }
+    }
+}
+
 impl Outcome {
     pub fn ok(output: impl Into<String>) -> Self {
         Self {
@@ -69,10 +87,14 @@ impl Outcome {
 /// `screen::Screen` and are answered by `host` instead.
 /// Runs `op` if `access` allows it (see `access::check`).
 pub async fn execute(op: Op, root: &Path, access: Access) -> Outcome {
+    execute_request(op.unconditional(), root, access).await.outcome
+}
+
+pub(crate) async fn execute_request(op: Op, root: &Path, access: Access) -> Reply {
     if let Err(refusal) = crate::access::check(&op, access, root) {
-        return Outcome::err(refusal);
+        return Outcome::err(refusal).into();
     }
-    match op {
+    let outcome = match op {
         Op::Read { path, offset, limit } => read(&resolve(root, &path), offset, limit).await,
         Op::Grep {
             pattern,
@@ -125,12 +147,13 @@ pub async fn execute(op: Op, root: &Path, access: Access) -> Outcome {
         } => edit(&resolve(root, &path), &old_string, &new_string, replace_all).await,
         Op::Bash { command, timeout_ms } => bash(&command, root, timeout_ms, access).await,
         Op::List { path } => list(&resolve(root, &path)).await,
-        Op::ReadRaw { path } => read_raw(&resolve(root, &path)).await,
+        Op::ReadRaw { path, if_version } => return read_raw_if(&resolve(root, &path), if_version).await,
         Op::ListEntries { path } => list_entries(&resolve(root, &path)).await,
         Op::ScreenState { .. } | Op::Screenshot { .. } | Op::ScreenAct { .. } => {
             Outcome::err("screen control is not available in this session")
         }
-    }
+    };
+    outcome.into()
 }
 
 /// File work that blocks (parsing a workbook, walking a tree) off the async threads.
@@ -150,19 +173,45 @@ async fn blocking(work: impl FnOnce() -> anyhow::Result<String> + Send + 'static
 }
 
 pub async fn read_raw(path: &Path) -> Outcome {
+    read_raw_if(path, None).await.outcome
+}
+
+async fn read_raw_if(path: &Path, if_version: Option<String>) -> Reply {
+    use sha2::{Digest, Sha256};
+
     match tokio::fs::metadata(path).await {
-        Ok(m) if m.is_dir() => return Outcome::err(format!("{} is a directory", path.display())),
-        Ok(m) if m.len() > MAX_RAW_BYTES => return Outcome::err(format!("{} is too large to show ({} bytes)", path.display(), m.len())),
+        Ok(m) if m.is_dir() => return Outcome::err(format!("{} is a directory", path.display())).into(),
+        Ok(m) if m.len() > MAX_RAW_BYTES => {
+            return Outcome::err(format!("{} is too large to show ({} bytes)", path.display(), m.len())).into();
+        }
         Ok(_) => {}
-        Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
+        Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())).into(),
     }
-    match tokio::fs::read(path).await {
-        Ok(bytes) => match text::decode(bytes) {
-            Some((text, _)) => Outcome::ok(text.strip_prefix('\u{feff}').unwrap_or(&text)),
-            None => Outcome::err(format!("{} is a binary file", path.display())),
-        },
-        Err(e) => Outcome::err(format!("cannot read {}: {e}", path.display())),
-    }
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())).into(),
+    };
+    let label = path.display().to_string();
+    // Hash the same snapshot we decode. Size and mtime alone can miss an edit.
+    tokio::task::spawn_blocking(move || {
+        let version = format!("{:x}", Sha256::digest(&bytes));
+        let Some((text, _)) = text::decode(bytes) else {
+            return Outcome::err(format!("{label} is a binary file")).into();
+        };
+        let unchanged = if_version.as_ref() == Some(&version);
+        let outcome = if unchanged {
+            Outcome::ok("")
+        } else {
+            Outcome::ok(text.strip_prefix('\u{feff}').unwrap_or(&text))
+        };
+        Reply {
+            outcome,
+            version: Some(version),
+            unchanged: Some(unchanged),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Outcome::err(format!("cannot prepare the file: {e}")).into())
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]

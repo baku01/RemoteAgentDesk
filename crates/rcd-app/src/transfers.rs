@@ -99,6 +99,7 @@ impl Workspace {
     /// The system's file picker, then `upload_to`. Folders can be picked on macOS; Windows'
     /// picker takes files or folders, not both, so there folders are dragged in instead.
     pub fn pick_upload(&mut self, dir: String, cx: &mut Context<Self>) {
+        let connection = self.connection;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: cfg!(target_os = "macos"),
@@ -107,7 +108,11 @@ impl Workspace {
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |this, cx| this.upload_to(dir, paths, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if this.connection == connection {
+                        this.upload_to(dir, paths, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -163,6 +168,7 @@ impl Workspace {
                 view.state = state;
                 // Whatever arrived shows in the tree, even if not all of it did.
                 if let Some(dir) = refresh {
+                    this.invalidate_files(cx);
                     this.load_dir(dir, cx);
                 }
                 if let Some((message, accent)) = toast {

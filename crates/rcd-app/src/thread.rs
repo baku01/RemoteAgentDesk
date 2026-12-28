@@ -1356,7 +1356,15 @@ fn render_tool(
                     selection,
                 ));
                 if !output.is_empty() {
-                    body = body.child(output_block(ix, output, state == ToolState::Failed, PREVIEW_LINES, expanded, ws, selection));
+                    body = body.child(output_block(
+                        ix,
+                        output,
+                        state == ToolState::Failed,
+                        PREVIEW_LINES,
+                        expanded,
+                        ws,
+                        selection,
+                    ));
                 }
             }
             "todo" => {
@@ -1364,7 +1372,15 @@ fn render_tool(
             }
             _ => {
                 if !output.is_empty() {
-                    body = body.child(output_block(ix, output, state == ToolState::Failed, PREVIEW_LINES, expanded, ws, selection));
+                    body = body.child(output_block(
+                        ix,
+                        output,
+                        state == ToolState::Failed,
+                        PREVIEW_LINES,
+                        expanded,
+                        ws,
+                        selection,
+                    ));
                 }
             }
         }

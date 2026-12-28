@@ -148,7 +148,7 @@ async fn connect(
     pair_controller: &Node,
     id: &str,
     statuses: &Statuses,
-) -> anyhow::Result<(RemoteSession, HostInfo, mpsc::UnboundedReceiver<SessionEvent>)> {
+) -> anyhow::Result<(RemoteSession, HostInfo, mpsc::Receiver<SessionEvent>)> {
     controller::connect(pair_controller, id, |s| statuses.lock().unwrap().push(s)).await
 }
 
@@ -287,7 +287,7 @@ async fn exercise_session(
     dir: &std::path::Path,
     session: RemoteSession,
     info: HostInfo,
-    mut session_events: mpsc::UnboundedReceiver<SessionEvent>,
+    mut session_events: mpsc::Receiver<SessionEvent>,
     mut events: mpsc::UnboundedReceiver<HostEvent>,
 ) {
     assert_eq!(info.root, dir.display().to_string());

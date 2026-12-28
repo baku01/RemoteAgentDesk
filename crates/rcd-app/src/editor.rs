@@ -8,10 +8,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, size, uniform_list, App, Bounds, Context, CursorStyle, DispatchPhase, Element, ElementId,
-    Entity, Focusable, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollStrategy, SharedString, Style, TextRun, UniformListScrollHandle,
-    WeakEntity, Window,
+    actions, div, point, prelude::*, px, size, uniform_list, App, Bounds, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity,
+    Focusable, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, ScrollStrategy, SharedString, Style, TextRun, UniformListScrollHandle, WeakEntity, Window,
 };
 use rcd_core::protocol::Op;
 
@@ -68,20 +67,32 @@ type Lines = Arc<Vec<HighlightedLine>>;
 type Matches = Arc<Vec<(usize, Range<usize>)>>;
 
 #[derive(Default)]
-struct Revision(Option<Rc<()>>);
+struct Revision {
+    token: Option<Rc<()>>,
+    version: Option<String>,
+    loading: bool,
+}
 
 impl Revision {
     fn start(&mut self, force: bool) -> Option<Rc<()>> {
-        if !force && self.0.is_some() {
+        if !force && self.loading {
             return None;
         }
+        if force {
+            self.version = None;
+        }
         let token = Rc::new(());
-        self.0 = Some(token.clone());
+        self.token = Some(token.clone());
+        self.loading = true;
         Some(token)
     }
 
     fn current(&self, token: &Rc<()>) -> bool {
-        self.0.as_ref().is_some_and(|current| Rc::ptr_eq(current, token))
+        self.token.as_ref().is_some_and(|current| Rc::ptr_eq(current, token))
+    }
+
+    fn confirms(&self, version: Option<&str>) -> bool {
+        self.version.is_some() && self.version.as_deref() == version
     }
 }
 
@@ -126,7 +137,7 @@ pub struct Tab {
 }
 
 enum TabKind {
-    File(FileView),
+    File(Box<FileView>),
     Terminal,
 }
 
@@ -135,7 +146,6 @@ pub struct FileView {
     raw_text: Arc<String>,
     revision: Revision,
     horizontal: Rc<Horizontal>,
-    loading: bool,
     error: Option<String>,
     pub active_line: Option<usize>,
     pub active_col: usize,
@@ -237,7 +247,7 @@ impl Tab {
 
     pub(crate) fn differs_from_read(&self, output: &str) -> bool {
         let TabKind::File(file) = &self.kind else { return false };
-        !file.loading && file.revision.0.is_some() && read_differs(&file.lines, output)
+        !file.revision.loading && file.revision.token.is_some() && read_differs(&file.lines, output)
     }
 
     fn file(path: String) -> Self {
@@ -245,12 +255,11 @@ impl Tab {
         Self {
             path,
             title,
-            kind: TabKind::File(FileView {
+            kind: TabKind::File(Box::new(FileView {
                 lines: Arc::new(Vec::new()),
                 raw_text: Arc::new(String::new()),
                 revision: Revision::default(),
                 horizontal: Rc::default(),
-                loading: false,
                 error: None,
                 active_line: None,
                 active_col: 0,
@@ -259,7 +268,7 @@ impl Tab {
                 drag_granularity: 1,
                 drag_anchor: None,
                 scroll: UniformListScrollHandle::new(),
-            }),
+            })),
         }
     }
 }
@@ -299,10 +308,10 @@ impl Workspace {
         let mut interrupted = Vec::new();
         for tab in &mut remote.tabs {
             if let TabKind::File(file) = &mut tab.kind {
-                file.revision = Revision::default();
-                if file.loading {
+                if file.revision.loading {
                     interrupted.push(tab.path.clone());
                 }
+                file.revision = Revision::default();
             }
         }
         for path in interrupted {
@@ -314,20 +323,30 @@ impl Workspace {
         let connection = self.connection;
         let Some(file) = self.file_mut(&path) else { return };
         let Some(token) = file.revision.start(force) else { return };
-        file.loading = true;
+        let if_version = file.revision.version.clone();
         let target = path.clone();
-        self.call_remote(Op::ReadRaw { path }, cx, move |this, outcome, cx| {
+        self.call_remote(Op::ReadRaw { path, if_version }, cx, move |this, reply, cx| {
             let Some(file) = this.file_mut(&target) else { return };
             if !file.revision.current(&token) {
                 return;
             }
+            let outcome = reply.outcome;
             if !outcome.ok {
-                file.loading = false;
                 file.error = Some(outcome.output);
                 file.revision = Revision::default();
                 return;
             }
+            if reply.unchanged == Some(true) {
+                if file.revision.confirms(reply.version.as_deref()) && outcome.output.is_empty() {
+                    file.revision.loading = false;
+                } else {
+                    file.revision = Revision::default();
+                    file.error = Some("O host não confirmou a versão solicitada do arquivo.".into());
+                }
+                return;
+            }
             let lang = Lang::from_path(&target);
+            let version = reply.version;
             let raw = Arc::new(outcome.output);
             let text = raw.clone();
             let highlighting = cx.background_spawn(async move { highlight_text(lang, &text) });
@@ -343,7 +362,8 @@ impl Workspace {
                     }
                     file.lines = lines;
                     file.raw_text = raw;
-                    file.loading = false;
+                    file.revision.version = version;
+                    file.revision.loading = false;
                     file.error = None;
                     file.selection = None;
                     file.horizontal = Rc::default();
@@ -854,7 +874,7 @@ impl Workspace {
                                     div()
                                         .flex_none()
                                         .text_color(color(theme::DIM))
-                                        .child(format!("{line_count} linhas")),
+                                        .child(crate::ui::line_count_label(line_count)),
                                 )
                             })
                             .child(
@@ -941,7 +961,7 @@ impl Workspace {
                     .rounded(px(5.))
                     .bg(color(theme::BG))
                     .border_1()
-                    .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                    .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER_STRONG }))
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| this.find.field.update(cx, |f, _| f.focus(window))))
                     .child(icon(Icon::Search, color(theme::DIM)).size(px(12.)))
@@ -1174,7 +1194,9 @@ impl Element for CodeLineElement {
         if let Some(range) = prepaint.sel.take().filter(|r| !r.is_empty()) {
             let start = origin + point(range.start, px(0.));
             let bounds = Bounds::new(start, size(range.end - range.start, theme::CODE_LINE));
-            window.paint_quad(fill(bounds, color(theme::SELECTION_BG).opacity(0.8)));
+            for quad in crate::text_field::selection_quads(bounds) {
+                window.paint_quad(quad);
+            }
         }
         let _ = shaped.paint(origin, theme::CODE_LINE, window, cx);
 
@@ -1482,11 +1504,21 @@ mod tests {
         let manual = revision.start(true).unwrap();
         assert!(!revision.current(&first));
         assert!(revision.current(&manual));
+        assert!(!revision.confirms(None));
+        revision.loading = false;
+        revision.version = Some("v1".into());
+        let cached = revision.start(false).unwrap();
+        assert!(revision.confirms(Some("v1")));
+        assert!(!revision.confirms(Some("v2")));
+        assert!(!revision.confirms(None));
+        assert!(revision.start(false).is_none());
         let lines = highlight_text(Lang::Plain, "um\ndois\ttrês");
         let excerpt = "<type>file</type>\n<content>\n2: dois\ttrês\n\n";
         assert!(!read_differs(&lines, excerpt));
         assert!(read_differs(&lines, &excerpt.replace("dois", "quatro")));
         let changed = revision.start(true).unwrap();
+        assert!(!revision.current(&cached));
+        assert!(!revision.confirms(Some("v1")));
         assert!(!revision.current(&manual));
         assert!(revision.current(&changed));
         assert!(!Revision::default().current(&changed));

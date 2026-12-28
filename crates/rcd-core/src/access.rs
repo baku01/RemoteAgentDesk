@@ -45,7 +45,7 @@ impl Access {
             (Access::ReadOnly, true) => "Lê e pesquisa; sem comandos nem alterações",
             (Access::WorkspaceWrite, false) => "Altera só a pasta da sessão, comandos inclusive",
             (Access::WorkspaceWrite, true) => "Arquivos só na pasta; no Windows, comandos não ficam presos",
-            (Access::FullAccess, _) => "Arquivos, comandos e tela sem restrição",
+            (Access::FullAccess, _) => "Arquivos e comandos sem restrição",
         }
     }
 

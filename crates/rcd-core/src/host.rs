@@ -384,7 +384,7 @@ async fn session(
         allowed: screen_allowed.clone(),
         calls: HashMap::new(),
     };
-    let mut tasks = tokio::task::JoinSet::<(u64, Outcome)>::new();
+    let mut tasks = tokio::task::JoinSet::<(u64, tools::Reply)>::new();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (terminal, terminal_rx) = mpsc::channel(PTY_WINDOW / PTY_CHUNK);
     let credits = pty_credit.then(|| Arc::new(Semaphore::new(PTY_WINDOW / PTY_CHUNK)));
@@ -415,18 +415,19 @@ async fn session(
                     let screen = screen.clone();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let task = tasks.spawn(tools::CANCELLED.scope(cancelled.clone(), async move {
-                        let outcome = if op.is_screen() {
-                            match crate::access::check(&op, access, &root) {
+                        let reply = if op.is_screen() {
+                            let outcome = match crate::access::check(&op, access, &root) {
                                 Err(refusal) => Outcome::err(refusal),
                                 Ok(()) => match screen {
                                     Some(s) => s.run(op).await,
                                     None => Outcome::err("the remote user did not allow screen control in this session"),
                                 },
-                            }
+                            };
+                            outcome.into()
                         } else {
-                            tools::execute(op, &root, access).await
+                            tools::execute_request(op, &root, access).await
                         };
-                        (id, outcome)
+                        (id, reply)
                     }));
                     running.calls.insert(id, Call { task, cancelled, activity_id, summary });
                 }
@@ -478,8 +479,9 @@ async fn session(
                 Some(Err(e)) => break format!("conexão perdida: {e:#}"),
             },
             Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => match result {
-                Ok((task_id, (id, outcome))) => {
+                Ok((task_id, (id, reply))) => {
                     if running.calls.get(&id).is_some_and(|call| call.task.id() == task_id) {
+                        let outcome = reply.outcome;
                         let call = running.calls.remove(&id).unwrap();
                         let state = if outcome.ok { ActivityState::Done } else { ActivityState::Failed };
                         activity(call.activity_id, call.summary.clone(), state);
@@ -488,6 +490,8 @@ async fn session(
                             ok: outcome.ok,
                             output: outcome.output,
                             image: outcome.image,
+                            version: reply.version,
+                            unchanged: reply.unchanged,
                         });
                     }
                 }
@@ -676,6 +680,8 @@ mod tests {
             ok: true,
             output: "ok".into(),
             image: None,
+            version: None,
+            unchanged: None,
         };
         let closed = Message::Closed { reason: "fim".into() };
         tokio::time::timeout(Duration::from_secs(5), async {

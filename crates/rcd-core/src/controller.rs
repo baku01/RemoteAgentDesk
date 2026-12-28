@@ -14,7 +14,7 @@ use crate::identity;
 use crate::net::{Node, PathKind, Progress};
 use crate::protocol::{read_frame, write_frame, Access, HostInfo, Message, Op, PROTOCOL_VERSION};
 use crate::pty::{PTY_CHUNK, PTY_WINDOW};
-use crate::tools::Outcome;
+use crate::tools::{Outcome, Reply};
 
 /// Progress while connecting, for the UI.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,16 +41,33 @@ pub enum SessionEvent {
 
 /// Keeps the frame charged until the last consumer (including the UI queue) drops it.
 #[derive(Debug, Clone)]
-pub struct TerminalBytes(Arc<TerminalFrame>);
+pub struct TerminalBytes {
+    data: Vec<u8>,
+    credits: Vec<Arc<TerminalCredit>>,
+}
+
+impl From<Vec<u8>> for TerminalBytes {
+    fn from(data: Vec<u8>) -> Self {
+        let credits = Vec::new();
+        Self { data, credits }
+    }
+}
+
+impl TerminalBytes {
+    /// Coalescing output must retain the permits of every contributing frame.
+    pub fn append(&mut self, mut other: Self) {
+        self.data.append(&mut other.data);
+        self.credits.append(&mut other.credits);
+    }
+}
 
 #[derive(Debug)]
-struct TerminalFrame {
-    data: Vec<u8>,
+struct TerminalCredit {
     credit: Option<mpsc::UnboundedSender<Message>>,
     _permit: OwnedSemaphorePermit,
 }
 
-impl Drop for TerminalFrame {
+impl Drop for TerminalCredit {
     fn drop(&mut self) {
         if let Some(out) = &self.credit {
             let _ = out.send(Message::PtyConsumed);
@@ -62,13 +79,13 @@ impl std::ops::Deref for TerminalBytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.0.data
+        &self.data
     }
 }
 
 impl PartialEq for TerminalBytes {
     fn eq(&self, other: &Self) -> bool {
-        self.0.data == other.0.data
+        self.data == other.data
     }
 }
 
@@ -78,7 +95,7 @@ pub async fn connect(
     node: &Node,
     target_id: &str,
     on_status: impl Fn(ConnectStatus),
-) -> Result<(RemoteSession, HostInfo, mpsc::UnboundedReceiver<SessionEvent>)> {
+) -> Result<(RemoteSession, HostInfo, mpsc::Receiver<SessionEvent>)> {
     let connected = node
         .connect(target_id, |p| {
             on_status(match p {
@@ -124,7 +141,8 @@ pub async fn connect(
     };
 
     let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    // Leave room for revocation, shell exit and close even with a full terminal window.
+    let (events_tx, events_rx) = mpsc::channel(PTY_WINDOW / PTY_CHUNK + 3);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let writer_conn = connected.conn.clone();
     let writer = tokio::spawn(async move {
@@ -141,11 +159,23 @@ pub async fn connect(
     tokio::spawn(async move {
         let budget = Arc::new(Semaphore::new(PTY_WINDOW / PTY_CHUNK));
         let reason = loop {
-            match read_frame(&mut rd).await {
-                Ok(Some(Message::Response { id, ok, output, image })) => {
+            let event = match read_frame(&mut rd).await {
+                Ok(Some(Message::Response {
+                    id,
+                    ok,
+                    output,
+                    image,
+                    version,
+                    unchanged,
+                })) => {
                     if let Some(tx) = reader_pending.lock().unwrap().as_mut().and_then(|p| p.remove(&id)) {
-                        let _ = tx.send(Outcome { ok, output, image });
+                        let _ = tx.send(Reply {
+                            outcome: Outcome { ok, output, image },
+                            version,
+                            unchanged,
+                        });
                     }
+                    continue;
                 }
                 Ok(Some(Message::PtyOutput { data })) => {
                     if data.len() > PTY_CHUNK {
@@ -156,23 +186,27 @@ pub async fn connect(
                         permit = budget.clone().acquire_owned() => permit.expect("budget stays open"),
                         _ = reader_conn.closed() => break "conexão encerrada".into(),
                     };
-                    let frame = TerminalFrame {
-                        data,
+                    let guard = TerminalCredit {
                         credit: credit.clone(),
                         _permit: permit,
                     };
-                    let _ = events_tx.send(SessionEvent::PtyOutput(TerminalBytes(Arc::new(frame))));
+                    SessionEvent::PtyOutput(TerminalBytes {
+                        data,
+                        credits: vec![Arc::new(guard)],
+                    })
                 }
-                Ok(Some(Message::ScreenRevoked)) if screen_revoked => {
-                    let _ = events_tx.send(SessionEvent::ScreenRevoked);
-                }
-                Ok(Some(Message::PtyExit { code })) => {
-                    let _ = events_tx.send(SessionEvent::PtyExit(code));
-                }
+                Ok(Some(Message::ScreenRevoked)) if screen_revoked => SessionEvent::ScreenRevoked,
+                Ok(Some(Message::PtyExit { code })) => SessionEvent::PtyExit(code),
                 Ok(Some(Message::Closed { reason })) => break reason,
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => continue,
                 Ok(None) => break "o computador remoto fechou a conexão".into(),
                 Err(e) => break format!("conexão perdida: {e:#}"),
+            };
+            if let Err(mpsc::error::TrySendError::Full(event)) = events_tx.try_send(event) {
+                tokio::select! {
+                    _ = events_tx.send(event) => {}
+                    _ = reader_conn.closed() => break "conexão encerrada".into(),
+                }
             }
         };
         // Calls still waiting fail instead of hanging (their senders drop here), and later
@@ -180,7 +214,7 @@ pub async fn connect(
         reader_pending.lock().unwrap().take();
         writer.abort();
         reader_conn.close(0u32.into(), b"bye");
-        let _ = events_tx.send(SessionEvent::Closed(reason));
+        let _ = events_tx.send(SessionEvent::Closed(reason)).await;
     });
 
     let session = RemoteSession {
@@ -200,7 +234,7 @@ pub async fn connect(
 }
 
 /// Calls waiting for their response; `None` once the connection is closed.
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Outcome>>>>>;
+type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>>;
 
 struct PendingCall<'a> {
     pending: &'a Pending,
@@ -271,6 +305,11 @@ impl RemoteSession {
 
     /// Runs `op` on the host, under the current access mode.
     pub async fn call(&self, op: Op) -> Result<Outcome> {
+        Ok(self.call_with_version(op.unconditional()).await?.outcome)
+    }
+
+    /// The file viewer can request and validate a bodyless ReadRaw response.
+    pub async fn call_with_version(&self, op: Op) -> Result<Reply> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         match self.inner.pending.lock().unwrap().as_mut() {
@@ -343,21 +382,27 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn terminal_credit_waits_for_the_last_consumer() {
+    #[test]
+    fn terminal_credit_waits_for_the_last_consumer() {
         let (out, mut messages) = mpsc::unbounded_channel();
-        let budget = Arc::new(Semaphore::new(1));
-        let bytes = TerminalBytes(Arc::new(TerminalFrame {
+        let budget = Arc::new(Semaphore::new(2));
+        let frame = || TerminalBytes {
             data: vec![1; PTY_CHUNK],
-            credit: Some(out),
-            _permit: budget.clone().acquire_owned().await.unwrap(),
-        }));
+            credits: vec![Arc::new(TerminalCredit {
+                credit: Some(out.clone()),
+                _permit: budget.clone().try_acquire_owned().unwrap(),
+            })],
+        };
+        let mut bytes = frame();
+        bytes.append(frame());
         let queued = bytes.clone();
         drop(bytes);
         assert!(messages.try_recv().is_err());
         assert_eq!(budget.available_permits(), 0);
         drop(queued);
-        assert_eq!(budget.available_permits(), 1);
+        assert_eq!(budget.available_permits(), 2);
         assert_eq!(messages.try_recv().unwrap(), Message::PtyConsumed);
+        assert_eq!(messages.try_recv().unwrap(), Message::PtyConsumed);
+        assert!(messages.try_recv().is_err());
     }
 }

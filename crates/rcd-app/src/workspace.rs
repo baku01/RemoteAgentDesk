@@ -17,7 +17,7 @@ use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, H
 use rcd_core::identity::{self, recent_hosts, Identity};
 use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
 use rcd_core::protocol::{Access, HostInfo, Image, Op, DEFAULT_PORT, DISCOVERY_PORT};
-use rcd_core::tools::Outcome;
+use rcd_core::tools::{Outcome, Reply};
 use tokio::sync::mpsc;
 
 use crate::editor::{EditorCloseFind, EditorCloseTab, EditorFind, FindState, Tab};
@@ -425,7 +425,16 @@ impl Workspace {
 
     fn pump(&self, mut rx: mpsc::UnboundedReceiver<Update>, origin: Option<Generation>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
-            while let Some(update) = rx.recv().await {
+            let mut pending = None;
+            loop {
+                let update = match pending.take() {
+                    Some(update) => update,
+                    None => match rx.recv().await {
+                        Some(update) => update,
+                        None => break,
+                    },
+                };
+                let update = delta_batch(update, &mut pending, || rx.try_recv().ok());
                 let result = this.update_in(cx, |this, window, cx| this.apply(update, origin, window, cx));
                 if result.is_err() {
                     break;
@@ -623,17 +632,22 @@ impl Workspace {
     pub fn check_permissions(&mut self, action: Option<rcd_core::permissions::Action>, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let issues = rt
+            let result = rt
                 .spawn_blocking(move || {
-                    if let Some(action) = action {
-                        let _ = rcd_core::permissions::run(action);
-                    }
-                    rcd_core::permissions::request_at_startup()
+                    let error = action.and_then(|action| rcd_core::permissions::run(action).err());
+                    (rcd_core::permissions::request_at_startup(), error)
                 })
-                .await
-                .unwrap_or_default();
+                .await;
             let _ = this.update(cx, |this, cx| {
-                this.permission_issues = issues;
+                match result {
+                    Ok((issues, error)) => {
+                        this.permission_issues = issues;
+                        if let Some(error) = error {
+                            this.show_toast(error.to_string(), theme::RED, cx);
+                        }
+                    }
+                    Err(e) => this.show_toast(format!("Falha ao verificar permissões. {e}"), theme::RED, cx),
+                }
                 cx.notify();
             });
         })
@@ -998,10 +1012,10 @@ impl Workspace {
                     ),
                     ConnectStatus::Found { lan: true } => ("Encontrado na rede local. Conectando…".into(), None),
                     ConnectStatus::Found { lan: false } => ("Encontrado pela internet. Abrindo caminho direto…".into(), None),
-                    ConnectStatus::Connecting(addr) => (
-                        format!("Caminho aberto ({}). Conectando com segurança…", PathKind::of(addr, false).label()),
-                        None,
-                    ),
+                    ConnectStatus::Connecting(addr) => {
+                        let path = PathKind::of(addr, false).label();
+                        (format!("Tentando conexão segura via {path}…"), None)
+                    }
                     ConnectStatus::WaitingForApproval { code } => ("Aguardando a outra pessoa aceitar o pedido…".into(), Some(code)),
                 };
                 let _ = status_tx.send(msg);
@@ -1077,7 +1091,7 @@ impl Workspace {
         &mut self,
         session: RemoteSession,
         info: HostInfo,
-        mut events: mpsc::UnboundedReceiver<SessionEvent>,
+        mut events: mpsc::Receiver<SessionEvent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1190,7 +1204,7 @@ impl Workspace {
         self.attachments.clear();
         if let ConnectState::Connected(remote) = &self.connect {
             let _ = remote.agent.send(AgentCommand::Cancel);
-            // C3: remote.session.close();
+            remote.session.close();
         }
         self.find.open = false;
         self.find.clear();
@@ -1233,22 +1247,22 @@ impl Workspace {
         }
     }
 
-    pub fn call_remote(&self, op: Op, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Outcome, &mut Context<Self>) + 'static) {
+    pub fn call_remote(&self, op: Op, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Reply, &mut Context<Self>) + 'static) {
         let Some(remote) = self.remote() else { return };
         let session = remote.session.clone();
         let connection = self.connection;
-        let call = self.rt.spawn(async move { session.call(op).await });
+        let call = self.rt.spawn(async move { session.call_with_version(op).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = match call.await {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => Outcome::err(format!("{e:#}")),
-                Err(e) => Outcome::err(e.to_string()),
+            let reply = match call.await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(e)) => Outcome::err(format!("{e:#}")).into(),
+                Err(e) => Outcome::err(e.to_string()).into(),
             };
             let _ = this.update(cx, |this, cx| {
-                let Some(outcome) = this.connection.receive(connection, outcome) else {
+                let Some(reply) = this.connection.receive(connection, reply) else {
                     return;
                 };
-                done(this, outcome, cx);
+                done(this, reply, cx);
                 cx.notify();
             });
         })
@@ -1496,10 +1510,16 @@ impl Workspace {
     fn on_session_event(&mut self, ev: SessionEvent, cx: &mut Context<Self>) {
         let Some(remote) = self.remote_mut() else { return };
         match ev {
+            SessionEvent::ScreenRevoked => {
+                remote.info.screen = false;
+                cx.notify();
+            }
             SessionEvent::PtyOutput(data) => {
                 if let Some(t) = &remote.terminal {
                     t.update(cx, |t, cx| t.feed(&data, cx));
                 }
+                // Return every credit after feed, or discard the batch if the tab was closed.
+                drop(data);
             }
             SessionEvent::PtyExit(code) => {
                 if let Some(t) = &remote.terminal {
@@ -1507,6 +1527,8 @@ impl Workspace {
                 }
             }
             SessionEvent::Closed(reason) => {
+                let _ = remote.agent.send(AgentCommand::Cancel);
+                remote.info.screen = false;
                 remote.running = false;
                 remote.restoring = false;
                 cx.notify();
@@ -1617,6 +1639,27 @@ async fn join<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A:
     (ra.unwrap(), rb.unwrap())
 }
 
+/// Each pump belongs to one connection. Keep conversation and event boundaries within it.
+fn delta_batch(mut update: Update, pending: &mut Option<Update>, mut next: impl FnMut() -> Option<Update>) -> Update {
+    let (id, buf, thinking) = match &mut update {
+        Update::Agent(id, AgentEvent::TextDelta(buf)) => (*id, buf, false),
+        Update::Agent(id, AgentEvent::ThinkingDelta(buf)) => (*id, buf, true),
+        _ => return update,
+    };
+    for _ in 1..64 {
+        let Some(other) = next() else { break };
+        match &other {
+            Update::Agent(origin, AgentEvent::TextDelta(delta)) if !thinking && *origin == id => buf.push_str(delta),
+            Update::Agent(origin, AgentEvent::ThinkingDelta(delta)) if thinking && *origin == id => buf.push_str(delta),
+            _ => {
+                *pending = Some(other);
+                break;
+            }
+        }
+    }
+    update
+}
+
 const TERMINAL_BATCH_BYTES: usize = 64 * 1024;
 
 fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next: impl FnMut() -> Option<SessionEvent>) -> SessionEvent {
@@ -1626,7 +1669,7 @@ fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next
             break;
         }
         match next() {
-            Some(SessionEvent::PtyOutput(bytes)) if data.len() + bytes.len() <= TERMINAL_BATCH_BYTES => data.extend(bytes),
+            Some(SessionEvent::PtyOutput(bytes)) if data.len() + bytes.len() <= TERMINAL_BATCH_BYTES => data.append(bytes),
             other => {
                 *pending = other;
                 break;
@@ -1708,13 +1751,13 @@ async fn agent_loop(
                 };
                 drop(tx);
                 let usage = forward.await.unwrap_or_default();
+                // Let the UI finish the turn now. Keep saves ordered before the next command.
+                let closed = updates.send(Update::TurnDone(conversation, error)).is_err();
                 if let Some(meta) = record.as_mut() {
                     meta.turns += 1;
                     meta.usage.add(&usage);
                     meta.updated_at = history::now();
-                    if let Some(id) = agent.cli_session() {
-                        meta.cli_session = Some(id.to_string());
-                    }
+                    meta.cli_session = agent.cli_session().map(str::to_owned);
                     let saved = save_conversation(meta.clone(), agent.messages().to_vec()).await;
                     let _ = updates.send(Update::Saved(conversation, Box::new(saved)));
                 }
@@ -1722,7 +1765,7 @@ async fn agent_loop(
                     agent.clear_history();
                     record = None;
                 }
-                if updates.send(Update::TurnDone(conversation, error)).is_err() {
+                if closed {
                     break;
                 }
             }
@@ -1985,7 +2028,7 @@ impl Workspace {
                     .rounded(px(10.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
-                    .border_color(color(theme::BORDER_STRONG))
+                    .border_color(color(theme::BORDER_SUBTLE))
                     .shadow_lg()
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -2269,7 +2312,7 @@ impl Workspace {
                     .rounded(px(12.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
-                    .border_color(color(theme::BORDER_STRONG))
+                    .border_color(color(theme::BORDER_SUBTLE))
                     .shadow_lg()
                     .child(body)
                     .child(footer),
@@ -2295,7 +2338,7 @@ mod tests {
         assert_eq!(connection.receive(b, ("/src", "B")), Some(("/src", "B")));
         assert!(connection.receive(a, listing).is_none());
         assert!(connection.receive(a, closed).is_none());
-        assert!(connection.receive(a, SessionEvent::PtyOutput(vec![1])).is_none());
+        assert!(connection.receive(a, SessionEvent::PtyOutput(vec![1].into())).is_none());
         assert_eq!(connection.receive(b, "resposta"), Some("resposta"));
     }
 
@@ -2326,22 +2369,50 @@ mod tests {
     }
 
     #[test]
+    fn delta_batches_stop_at_transitions_conversations_and_the_limit() {
+        use AgentEvent::{TextDelta, ThinkingDelta};
+        let a = Generation(1);
+        let b = Generation(2);
+        let mut queue = [
+            Update::Agent(a, ThinkingDelta("á".into())),
+            Update::Agent(a, TextDelta("b".into())),
+            Update::Agent(b, TextDelta("c".into())),
+            Update::TurnDone(b, None),
+        ]
+        .into_iter();
+        let mut pending = None;
+        let first = Update::Agent(a, ThinkingDelta("ol".into()));
+        let batch = delta_batch(first, &mut pending, || queue.next());
+        assert!(matches!(batch, Update::Agent(_, ThinkingDelta(s)) if s == "olá"));
+        let batch = delta_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert!(matches!(batch, Update::Agent(id, TextDelta(s)) if id == a && s == "b"));
+        let batch = delta_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert!(matches!(batch, Update::Agent(id, TextDelta(s)) if id == b && s == "c"));
+        assert!(matches!(pending.take(), Some(Update::TurnDone(_, None))));
+        let delta = || Update::Agent(a, TextDelta("x".into()));
+        let batch = delta_batch(delta(), &mut pending, || Some(delta()));
+        assert!(matches!(batch, Update::Agent(_, TextDelta(s)) if s.len() == 64));
+    }
+
+    #[test]
     fn terminal_batches_respect_byte_limit_and_event_order() {
         use SessionEvent::*;
         let mut queue = [
-            PtyOutput(vec![2, 3]),
-            PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2]),
+            PtyOutput(vec![2, 3].into()),
+            PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2].into()),
+            ScreenRevoked,
             PtyExit(Some(0)),
             Closed("fim".into()),
         ]
         .into_iter();
         let mut pending = None;
-        let batch = terminal_batch(PtyOutput(vec![1]), &mut pending, || queue.next());
-        assert_eq!(batch, PtyOutput(vec![1, 2, 3]));
+        let batch = terminal_batch(PtyOutput(vec![1].into()), &mut pending, || queue.next());
+        assert_eq!(batch, PtyOutput(vec![1, 2, 3].into()));
         let batch = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
-        assert_eq!(batch, PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2]));
-        let exit = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
-        assert_eq!(exit, PtyExit(Some(0)));
+        assert_eq!(batch, PtyOutput(vec![4; TERMINAL_BATCH_BYTES - 2].into()));
+        let revoked = terminal_batch(pending.take().unwrap(), &mut pending, || queue.next());
+        assert_eq!(revoked, ScreenRevoked);
+        assert_eq!(queue.next(), Some(PtyExit(Some(0))));
         assert_eq!(queue.next(), Some(Closed("fim".into())));
     }
 

@@ -230,7 +230,7 @@ impl Tree {
         }
         for e in entries {
             let path: SharedString = self.join(dir, &e.name).into();
-            let open = e.dir && self.expanded.contains(path.as_str());
+            let open = e.dir && self.expanded.contains::<str>(&path);
             if !filtered || e.name.to_lowercase().contains(needle) {
                 let name = if filtered { self.relative(&path) } else { e.name.clone() };
                 out.push(RowKind::Entry {
@@ -239,7 +239,7 @@ impl Tree {
                     depth,
                     dir: e.dir,
                     open,
-                    loading: e.dir && self.loading.contains(path.as_str()),
+                    loading: e.dir && self.loading.contains::<str>(&path),
                 });
             }
             if open || (filtered && e.dir) {
@@ -276,9 +276,9 @@ impl Workspace {
         let dirs = remote.tree.ready(shown);
         for path in dirs {
             let target = path.clone();
-            self.call_remote(Op::ListEntries { path }, cx, move |this, outcome, cx| {
+            self.call_remote(Op::ListEntries { path }, cx, move |this, reply, cx| {
                 if let Some(remote) = this.remote_mut() {
-                    remote.tree.finish(target, outcome);
+                    remote.tree.finish(target, reply.outcome);
                     this.flush_tree(cx);
                 }
             });
@@ -321,7 +321,7 @@ impl Workspace {
     pub fn render_tree_pane(&mut self, width: gpui::Pixels, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div().flex().flex_col().flex_none().w(width).h_full().bg(color(theme::BG));
         let filter_text = self.tree_filter.read(cx).text().to_string();
-        let filter_focused = self.tree_filter.focus_handle(cx).is_focused(window);
+        let focused = self.tree_filter.focus_handle(cx).is_focused(window);
         let Some(remote) = self.remote_mut() else { return pane };
         let rows = remote.tree.rows(&filter_text);
         let root_loading = remote.tree.loading.contains(&remote.tree.root);
@@ -388,7 +388,7 @@ impl Workspace {
                     .rounded(px(5.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
-                    .border_color(color(if filter_focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                    .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER_STRONG }))
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| this.tree_filter.update(cx, |f, _| f.focus(window))))
                     .child(icon(Icon::Search, color(theme::DIM)).size(px(12.)))
@@ -448,7 +448,9 @@ impl Workspace {
                     .py(px(4.))
                     .text_size(theme::UI_TEXT)
                     // Dropped anywhere else in the tree: into the session folder.
-                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(color(theme::HOVER)))
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                        style.bg(color(theme::HOVER)).border_1().border_color(color(theme::ACCENT))
+                    })
                     .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
                         this.upload_to(drop_root.clone(), paths.paths().to_vec(), cx);
                     }))
@@ -493,7 +495,8 @@ impl Workspace {
                 open,
                 loading,
             } => {
-                let selected = self.remote().and_then(|r| r.tree.selected.as_deref()) == Some(path.as_str());
+                let full_path: &str = &path;
+                let selected = self.remote().and_then(|r| r.tree.selected.as_deref()) == Some(full_path);
                 let click_path = path.clone();
                 let tip_path = path.clone();
                 let download_path = path.clone();
@@ -525,7 +528,12 @@ impl Workspace {
                     .pr(px(8.))
                     .cursor_pointer()
                     .tooltip(tooltip(tip_path))
-                    .when(selected, |d| d.bg(color(theme::SELECTED)).text_color(color(theme::TEXT_BRIGHT)))
+                    .when(selected, |d| {
+                        d.bg(color(theme::SELECTED))
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .border_l_2()
+                            .border_color(color(theme::ACCENT))
+                    })
                     .when(!selected, |d| d.hover(|s| s.bg(color(theme::HOVER))))
                     .child(if dir {
                         if loading {
@@ -571,7 +579,7 @@ impl Workspace {
                             })),
                     )
                     .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
-                        style.bg(color(theme::SELECTED)).text_color(color(theme::TEXT_BRIGHT))
+                        style.bg(color(theme::SELECTED)).border_1().border_color(color(theme::ACCENT))
                     })
                     .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
                         if let Some(remote) = this.remote() {

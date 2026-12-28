@@ -353,23 +353,24 @@ impl Workspace {
             .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx)))
     }
 
-    /// Whether others can reach this computer by its ID, and how. Hover explains.
+    /// Publication of this computer's ID and the network observations behind it.
     fn render_network_status(&self) -> impl IntoElement {
-        use rcd_core::net::{DhtState, NatKind};
+        use rcd_core::net::DhtState;
         let net = &self.net;
-        let (dot, label) = match (net.dht, net.published, net.nat) {
-            (_, _, NatKind::Blocked) => (theme::RED, "UDP bloqueado"),
-            (DhtState::Ready, true, _) => (theme::GREEN, "Internet direta"),
-            (DhtState::Starting, _, _) | (DhtState::Ready, false, _) => (theme::YELLOW, "Conectando DHT…"),
+        let (dot, label) = match (net.dht, net.published) {
             _ if !net.refreshed => (theme::YELLOW, "Verificando rede…"),
-            _ => (theme::YELLOW, "Só rede local"),
+            (DhtState::Ready, true) => (theme::GREEN, "ID publicado na DHT"),
+            (DhtState::Ready, false) => (theme::YELLOW, "Publicação pendente"),
+            (DhtState::Starting, _) => (theme::YELLOW, "Conectando à DHT…"),
+            (DhtState::Off, _) => (theme::YELLOW, "DHT desativada"),
+            (DhtState::Unreachable, _) => (theme::YELLOW, "DHT indisponível"),
         };
         let mut details = vec![net.nat.label().to_string()];
         if net.ipv6 {
             details.push("IPv6".into());
         }
         if let Some(m) = net.mapping {
-            details.push(format!("porta aberta via {}", m.protocol.label()));
+            details.push(format!("porta mapeada via {}", m.protocol.label()));
         }
         let tip = format!(
             "{label}. Rede deste computador: {}.\nConexões são sempre diretas entre os dois computadores, sem servidor no meio.",

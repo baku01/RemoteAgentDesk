@@ -119,6 +119,32 @@ async fn session_lifecycle(end_at_host: bool) {
     assert!(info.screen);
     handle.stop_screen();
     assert_eq!(updates.recv().await, Some(SessionEvent::ScreenRevoked));
+    let read = |if_version| Op::ReadRaw {
+        path: "preview.txt".into(),
+        if_version,
+    };
+    let file = root.join("preview.txt");
+    std::fs::write(&file, "first\nold").unwrap();
+    let first = session.call_with_version(read(None)).await.unwrap();
+    assert!(first.outcome.ok);
+    assert_eq!(first.outcome.output, "first\nold");
+    assert_eq!(first.unchanged, Some(false));
+    let version = first.version.unwrap();
+    let same = session.call_with_version(read(Some(version.clone()))).await.unwrap();
+    assert!(same.outcome.ok && same.outcome.output.is_empty());
+    assert_eq!(same.unchanged, Some(true));
+    assert_eq!(same.version.as_ref(), Some(&version));
+    std::fs::write(&file, "first\nnew").unwrap();
+    let changed = session.call_with_version(read(Some(version.clone()))).await.unwrap();
+    assert_ne!(changed.version.as_ref(), Some(&version));
+    assert_eq!(changed.unchanged, Some(false));
+    assert_eq!(changed.outcome.output, "first\nnew");
+    std::fs::write(&file, "").unwrap();
+    let empty = session.call_with_version(read(changed.version)).await.unwrap();
+    assert!(empty.outcome.ok && empty.outcome.output.is_empty());
+    assert_eq!(empty.unchanged, Some(false));
+    assert!(empty.version.is_some());
+
     let list = || Op::List { path: ".".into() };
     assert!(session.call(list()).await.unwrap().ok);
     session.set_access(Access::FullAccess);
