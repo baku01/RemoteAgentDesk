@@ -126,7 +126,8 @@ fn decide_with(
         while let Some(ev) = events.recv().await {
             match ev {
                 HostEvent::Incoming(req) => {
-                    assert_eq!(req.client_name, identity::machine_name());
+                    // A long name is cut (CI machines have those).
+                    assert!(identity::machine_name().starts_with(req.client_name.trim_end_matches('…')));
                     let _ = code_tx.send(req.code.clone());
                     match answer {
                         Some(screen) => req.accept(screen),
