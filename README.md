@@ -354,7 +354,7 @@ prevalecem sobre a interface.
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `RCD_BACKEND` | o escolhido no app | `cli` ou `anthropic` |
+| `RCD_BACKEND` | o escolhido no app | `cli` ou `anthropic`. Com outro valor, nada é enviado e o app mostra o motivo |
 | `RCD_CLAUDE_PATH` | procurado no `PATH` | Caminho do executável `claude` |
 | `ANTHROPIC_API_KEY` | nenhum | Chave da API, quando nenhuma foi salva no app |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API |

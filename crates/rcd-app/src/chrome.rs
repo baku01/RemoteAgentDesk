@@ -318,20 +318,23 @@ impl Workspace {
     fn render_claude_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.claude_config();
         let api = config.backend == rcd_core::agent::Backend::Anthropic;
-        let checking = self.claude_online.is_none() && (!api || config.api_key.is_some());
+        let checking = self.claude_online.is_none() && (!api || config.api().is_some());
         let (dot, label) = match (api, self.claude_online) {
+            _ if config.blocked().is_some() => (theme::RED, "IA indisponível"),
             (false, Some(true)) => (theme::GREEN, "Claude Code"),
             (false, Some(false)) => (theme::RED, "Sem Claude Code"),
             (false, None) => (theme::YELLOW, "Claude Code…"),
-            (true, _) if config.api_key.is_none() => (theme::YELLOW, "API sem chave"),
+            (true, _) if config.api().is_none() => (theme::YELLOW, "API sem chave"),
             (true, Some(true)) => (theme::GREEN, "API"),
             (true, Some(false)) => (theme::RED, "API indisponível"),
             (true, None) => (theme::YELLOW, "API…"),
         };
-        let tip = if api {
+        let tip = if let Some(reason) = config.blocked() {
+            reason.to_string()
+        } else if api {
             format!(
                 "API da Anthropic em {} (cobrança por token). Clique para testar a chave.",
-                config.base_url
+                config.address()
             )
         } else if self.claude_online == Some(false) {
             "Claude Code CLI (`claude`) não encontrado. Instale-o e entre na sua conta; clique para procurar de novo.".to_string()
@@ -339,7 +342,7 @@ impl Workspace {
             let version = self.claude_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
             format!(
                 "Claude Code CLI{version} em {}. Clique para verificar a instalação de novo.",
-                config.base_url
+                config.address()
             )
         };
         status_item("claude-status", false)

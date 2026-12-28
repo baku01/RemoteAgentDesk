@@ -548,12 +548,7 @@ impl Workspace {
         self.claude_check += 1;
         let seq = self.claude_check;
         let config = self.claude_config();
-        let check = self.rt.spawn(async move {
-            match config.backend {
-                Backend::ClaudeCode => agent::cli::version().await,
-                Backend::Anthropic => agent::check(&config).await.then(String::new),
-            }
-        });
+        let check = self.rt.spawn(async move { agent::check(&config).await });
         let config = self.claude_config();
         let listing = self.rt.spawn(async move { models::list(&config).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -585,12 +580,14 @@ impl Workspace {
         if self.claude.backend == backend {
             return;
         }
-        self.claude.backend = backend;
-        self.editing_api_key = false;
         let msg = match backend {
             Backend::ClaudeCode => "Usando o Claude Code CLI",
             Backend::Anthropic => "Usando API da Anthropic",
+            // Not offered until they work.
+            Backend::CodexCli | Backend::OpenAi => return,
         };
+        self.claude.backend = backend;
+        self.editing_api_key = false;
         self.save_claude_settings(Some((msg, theme::ACCENT)), cx);
     }
 

@@ -12,6 +12,7 @@ use crate::theme::{self, color};
 use crate::ui::{enter, menu_item, menu_title, popover};
 use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS};
 use rcd_core::agent::models::ModelInfo;
+use rcd_core::agent::Backend;
 use rcd_core::protocol::Access;
 
 actions!(remote_agent_desk, [ToggleEditor, ToggleFiles]);
@@ -296,10 +297,11 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(kind, choice, window, cx)))
         });
 
-        let model_provider = if self.claude_config().backend == rcd_core::agent::Backend::Anthropic {
-            "Claude (API da Anthropic)"
-        } else {
-            "Claude (Claude Code CLI)"
+        let model_provider = match self.claude_config().backend {
+            Backend::Anthropic => "Claude (API da Anthropic)",
+            Backend::ClaudeCode => "Claude (Claude Code CLI)",
+            Backend::CodexCli => "Codex CLI",
+            Backend::OpenAi => "API da OpenAI",
         };
         let body = popover()
             .id("menu")

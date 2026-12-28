@@ -540,9 +540,11 @@ impl Workspace {
     /// Anthropic API (per-token billing on the user's key), and whether it is ready.
     fn render_claude_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.claude_config();
+        let blocked = config.blocked().is_some();
         let api = config.backend == Backend::Anthropic;
-        let has_key = config.api_key.is_some();
+        let has_key = config.api().is_some();
         let (dot_color, status_text): (_, gpui::SharedString) = match (api, has_key, self.claude_online) {
+            _ if blocked => (theme::RED, config.blocked().unwrap_or_default().to_string().into()),
             (true, false, _) => (theme::YELLOW, "API da Anthropic: falta a chave".into()),
             (_, _, None) => (
                 theme::YELLOW,
@@ -663,16 +665,18 @@ impl Workspace {
                     .gap(px(8.))
                     .text_size(px(12.))
                     .text_color(color(theme::MUTED))
-                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.base_url.clone()))
+                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.address().to_string()))
                     .child("·")
                     .child(div().min_w_0().ellipsis().child(format!("{} ({})", self.model_name(), EFFORTS[self.effort()]))),
             )
-            .child(hint(if api {
+            .child(hint(if blocked {
+                "Nada é enviado enquanto o serviço escolhido estiver indisponível."
+            } else if api {
                 "Cobrança por token. A leitura do cache custa 10% do preço de entrada. O app corta resultados grandes em cerca de 12 mil tokens e remove imagens antigas de ferramentas em lotes de 5, preservando as 3 mais recentes."
             } else {
                 "Usa o login ou provedor configurado no Claude Code deste computador. Confira a cobrança no provedor. As ferramentas locais do CLI ficam desligadas."
             }))
-            .when(!api && self.claude_online == Some(false), |d| {
+            .when(!api && !blocked && self.claude_online == Some(false), |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
@@ -745,7 +749,7 @@ impl Workspace {
         }
         let focused = self.api_key_field.focus_handle(cx).is_focused(window);
         let typed = !self.api_key_field.read(cx).text().trim().is_empty();
-        let env_key = self.claude.api_key.is_none() && self.claude_config().api_key.is_some();
+        let env_key = self.claude.api_key.is_none() && self.claude_config().api().is_some();
         div()
             .flex()
             .flex_col()

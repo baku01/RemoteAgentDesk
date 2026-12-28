@@ -1756,12 +1756,14 @@ mod tests {
             cache_read: 21_800,
             cache_write: 1_100,
             output: 1_234,
+            ..Usage::default()
         };
         let conversation = Usage {
             input: 4_000,
             cache_read: 50_000,
             cache_write: 4_400,
             output: 3_100,
+            ..Usage::default()
         };
         assert_eq!(
             usage_line(&turn, 3, &conversation),

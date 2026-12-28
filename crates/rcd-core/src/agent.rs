@@ -1,20 +1,20 @@
 //! The agent loop. RemoteAgentDesk is the *harness*: Claude runs on this machine, and every
 //! tool it calls is executed on the remote host through the accepted session.
 //!
-//! Claude runs one of two ways:
+//! Claude runs one of two ways (`service` says which, and where its requests go):
 //! - `Backend::ClaudeCode` (the default): the CLI uses its configured login or provider.
 //!   It drives the conversation and calls our tools through an in-process MCP server (see `cli`).
-//! - `Backend::Anthropic`: this loop calls the Messages API directly, billed per token to the
-//!   user's API key. We request automatic prompt caching and a thinking summary, cap tool
-//!   results and drop old screenshots from the history.
+//! - `Backend::Anthropic`: `round` calls the Messages API directly (see `anthropic`), billed per
+//!   token to the user's API key. We request automatic prompt caching and a thinking summary,
+//!   cap tool results and drop old screenshots from the history.
+//!
+//! Either way `dispatch` turns the calls into remote operations.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use futures_util::future::BoxFuture;
-use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
@@ -23,189 +23,25 @@ use crate::controller::RemoteSession;
 use crate::protocol::{HostInfo, Image, Op};
 use crate::tools::Outcome;
 
-pub mod cli;
+mod anthropic;
+mod cli;
+pub mod codex;
+mod dispatch;
 pub mod models;
+pub mod openai;
+mod process;
+mod round;
+pub mod secrets;
+mod service;
+
+pub use service::{AgentConfig, Backend, ClaudeSettings, Target};
 
 pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// Opus 5.5's own default on the API; `high` makes Claude think more on every request, and
 /// thinking is billed as output, the dearest token.
 pub const DEFAULT_EFFORT: &str = "medium";
-const MAX_TOKENS: u32 = 32_000;
-/// Straight to the API, where every character is paid for and then re-read from cache on every
-/// later request: about 12,000 tokens, close to Claude Code's own limits. The system prompt
-/// (`system_prompt`) states this number.
-const MAX_RESULT_CHARS_API: usize = 50_000;
-/// Retries of an API request refused for load (429, 5xx, 529) before anything streamed.
-const MAX_RETRIES: u32 = 3;
-const SETTINGS_FILE: &str = "claude.json";
-/// Screenshots kept whole in the history sent to the API; older ones become a note.
-const KEEP_SCREENSHOTS: usize = 3;
-/// Older screenshots go this many at a time. Each removal changes the history before the cache
-/// point, so the rest is cached anew once; in batches that happens once every few screenshots
-/// instead of on every one (as in Anthropic's computer-use demo, `loop.py`, MIT).
-const PRUNE_BATCH: usize = 5;
 const INTERRUPTED: &str = "[Request interrupted by user for tool use]";
-const PRUNED_SCREENSHOT: &str = "[Older image removed to save tokens. Take a new screenshot or read the file again if you need to see it.]";
-
-/// Where Claude runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Backend {
-    /// The Claude Code CLI (`claude`) on this machine, on the user's own Claude login. Settings
-    /// from before it chose the local proxy it replaced.
-    #[default]
-    #[serde(alias = "proxy")]
-    ClaudeCode,
-    /// The Anthropic Messages API, billed per token to the user's API key.
-    Anthropic,
-}
-
-/// The user's choice in the app, in `claude.json` in the config directory.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ClaudeSettings {
-    #[serde(default)]
-    pub backend: Backend,
-    /// The Anthropic API key, kept in a file only this user can read and never sent anywhere
-    /// but the API.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-}
-
-impl ClaudeSettings {
-    pub fn path() -> Result<PathBuf> {
-        Ok(crate::identity::config_dir()?.join(SETTINGS_FILE))
-    }
-
-    /// The saved settings, or the defaults (the Claude Code CLI) when there are none.
-    pub fn load() -> Self {
-        Self::path()
-            .ok()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let json = serde_json::to_vec_pretty(self)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path)?;
-        // `mode` only applies to new files; an older one is narrowed too.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::io::Write::write_all(&mut file, &json)?;
-        Ok(())
-    }
-
-    /// `sk-ant-…WXYZ`, to show which key is saved without showing it.
-    pub fn key_hint(&self) -> Option<String> {
-        let key = self.api_key.as_deref()?.trim();
-        let chars: Vec<char> = key.chars().collect();
-        if chars.len() < 12 {
-            return Some("…".into());
-        }
-        let head: String = chars[..7].iter().collect();
-        let tail: String = chars[chars.len() - 4..].iter().collect();
-        Some(format!("{head}…{tail}"))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct AgentConfig {
-    pub backend: Backend,
-    /// Base URL of the API (`/v1/messages` is appended), or where the Claude Code CLI was found.
-    pub base_url: String,
-    /// The API key (`Backend::Anthropic`).
-    pub api_key: Option<String>,
-    pub model: String,
-    /// low | medium | high | xhigh | max
-    pub effort: Option<String>,
-}
-
-impl AgentConfig {
-    /// The defaults and the environment only (see `from_settings`).
-    pub fn from_env() -> Self {
-        Self::from_settings(&ClaudeSettings::default())
-    }
-
-    /// The user's settings, overridden by the environment: `RCD_BACKEND` (`cli` or
-    /// `anthropic`), `RCD_CLAUDE_PATH` (see `cli::locate`), `ANTHROPIC_API_KEY` (when no key is
-    /// saved), `ANTHROPIC_BASE_URL`, `RCD_MODEL`, `RCD_EFFORT`.
-    pub fn from_settings(settings: &ClaudeSettings) -> Self {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let backend = match var("RCD_BACKEND").as_deref().map(str::trim) {
-            Some("anthropic" | "api") => Backend::Anthropic,
-            Some("cli" | "claude" | "claude-code" | "claude_code") => Backend::ClaudeCode,
-            _ => settings.backend,
-        };
-        let (base_url, api_key) = match backend {
-            Backend::ClaudeCode => (cli::located().map_or_else(|| "claude".into(), |e| e.display()), None),
-            Backend::Anthropic => (
-                var("ANTHROPIC_BASE_URL").unwrap_or_else(|| ANTHROPIC_API_URL.into()),
-                settings
-                    .api_key
-                    .clone()
-                    .filter(|k| !k.trim().is_empty())
-                    .or_else(|| var("ANTHROPIC_API_KEY")),
-            ),
-        };
-        Self {
-            backend,
-            base_url,
-            api_key: api_key.map(|k| k.trim().to_string()),
-            model: var("RCD_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into()),
-            effort: Some(var("RCD_EFFORT").unwrap_or_else(|| DEFAULT_EFFORT.into())),
-        }
-    }
-
-    fn max_result_chars(&self) -> usize {
-        match self.backend {
-            Backend::Anthropic => MAX_RESULT_CHARS_API,
-            Backend::ClaudeCode => cli::MAX_RESULT_CHARS,
-        }
-    }
-
-    /// For error messages.
-    fn service(&self) -> &'static str {
-        match self.backend {
-            Backend::Anthropic => "a API da Anthropic",
-            Backend::ClaudeCode => "o Claude Code CLI",
-        }
-    }
-}
-
-/// Models from before adaptive thinking: the API answers 400 to `thinking: adaptive` and, but
-/// for Opus 4.5, to `output_config.effort`.
-const PRE_ADAPTIVE: [&str; 7] = [
-    "claude-3",
-    "claude-haiku-4",
-    "claude-sonnet-4-2",
-    "claude-sonnet-4-5",
-    "claude-opus-4-2",
-    "claude-opus-4-1",
-    "claude-opus-4-5",
-];
-
-fn adaptive_thinking(model: &str) -> bool {
-    !PRE_ADAPTIVE.iter().any(|p| model.starts_with(p))
-}
-
-fn effort_supported(model: &str) -> bool {
-    adaptive_thinking(model) || model.starts_with("claude-opus-4-5")
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
@@ -241,6 +77,8 @@ pub struct Usage {
     pub cache_read: u64,
     pub cache_write: u64,
     pub output: u64,
+    /// The part of `output` spent on reasoning, when the service says so. Not to be added to it.
+    pub reasoning: u64,
 }
 
 impl Usage {
@@ -254,6 +92,7 @@ impl Usage {
         self.cache_read += other.cache_read;
         self.cache_write += other.cache_write;
         self.output += other.output;
+        self.reasoning += other.reasoning;
     }
 
     /// Takes the fields present in a `usage` object (`message_start` has all of them,
@@ -271,25 +110,29 @@ impl Usage {
     }
 }
 
-/// Whether Claude can be reached as configured, without spending tokens: the CLI is installed
-/// and runs, or the API accepts the key (listing models is free).
-pub async fn check(config: &AgentConfig) -> bool {
+/// Whether the service can be reached as configured, without spending tokens: the CLI is
+/// installed and runs (its version), or the API accepts the key (an empty string; listing
+/// models is free).
+pub async fn check(config: &AgentConfig) -> Option<String> {
+    if config.blocked().is_some() {
+        return None;
+    }
     match config.backend {
-        Backend::ClaudeCode => cli::version().await.is_some(),
+        Backend::ClaudeCode => cli::version().await,
         Backend::Anthropic => {
-            let Some(key) = &config.api_key else { return false };
-            let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() else {
-                return false;
-            };
-            let url = format!("{}/v1/models?limit=1", config.base_url.trim_end_matches('/'));
-            client
+            let (base_url, key) = config.api()?;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().ok()?;
+            let url = format!("{}/v1/models?limit=1", base_url.trim_end_matches('/'));
+            let answer = client
                 .get(url)
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .send()
                 .await
-                .is_ok_and(|r| r.status().is_success())
+                .ok()?;
+            answer.status().is_success().then(String::new)
         }
+        Backend::CodexCli | Backend::OpenAi => None,
     }
 }
 
@@ -415,93 +258,21 @@ impl Agent {
         runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        if let Some(reason) = self.config.blocked() {
+            bail!("{reason}");
+        }
         if runner.screen_revoked() {
             self.revoke_screen();
         }
-        if self.config.backend == Backend::ClaudeCode {
-            return self.run_turn_cli(prompt, images, runner, events).await;
-        }
-        self.set_cli_session(None);
-        self.close_dangling_tool_calls();
-        self.push_user_blocks(prompt_blocks(prompt, images));
-        loop {
-            self.prune_old_screenshots();
-            let (content, stop_reason) = self.request(events).await?;
-            let calls: Vec<(String, String, Value)> = content
-                .iter()
-                .filter(|b| b["type"] == "tool_use")
-                .map(|b| {
-                    (
-                        b["id"].as_str().unwrap_or_default().to_string(),
-                        b["name"].as_str().unwrap_or_default().to_string(),
-                        b["input"].clone(),
-                    )
-                })
-                .collect();
-            if !content.is_empty() {
-                self.messages_mut().push(json!({ "role": "assistant", "content": content }));
+        match self.config.backend {
+            Backend::ClaudeCode => self.run_turn_cli(prompt, images, runner, events).await,
+            Backend::Anthropic => {
+                self.set_cli_session(None);
+                self.close_dangling_tool_calls();
+                self.push_user_blocks(prompt_blocks(prompt, images));
+                round::run(&mut anthropic::Messages(self), anthropic::MAX_RESULT_CHARS, runner, events).await
             }
-            if stop_reason != "tool_use" || calls.is_empty() {
-                return Ok(());
-            }
-
-            let mut results = Vec::with_capacity(calls.len());
-            for (id, name, input) in calls {
-                let _ = events.send(AgentEvent::ToolStarted {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                });
-                let outcome = if name == "todo" {
-                    todo(&input)
-                } else {
-                    run_tool(&name, &input, runner).await
-                };
-                let output = limit_result(outcome.output, self.config.max_result_chars());
-                let _ = events.send(AgentEvent::ToolFinished {
-                    id: id.clone(),
-                    ok: outcome.ok,
-                    output: output.clone(),
-                    image: outcome.image.clone(),
-                });
-                let mut content = vec![json!({ "type": "text", "text": output })];
-                if let Some(image) = outcome.image {
-                    content.push(json!({
-                        "type": "image",
-                        "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
-                    }));
-                }
-                let mut result = json!({ "type": "tool_result", "tool_use_id": id, "content": content });
-                if !outcome.ok {
-                    result["is_error"] = json!(true);
-                }
-                results.push(result);
-            }
-            self.push_user_blocks(results);
-        }
-    }
-
-    /// API only: all but the newest `KEEP_SCREENSHOTS` screenshots become a short note, in
-    /// batches of `PRUNE_BATCH` (so the cached prefix changes rarely). The CLI manages its own
-    /// context.
-    fn prune_old_screenshots(&mut self) {
-        if self.config.backend != Backend::Anthropic {
-            return;
-        }
-        // (message, tool result, part) of every image, oldest first.
-        let mut images = Vec::new();
-        for (m, message) in self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user") {
-            for (r, result) in message["content"].as_array().into_iter().flatten().enumerate() {
-                for (p, part) in result["content"].as_array().into_iter().flatten().enumerate() {
-                    if result["type"] == "tool_result" && part["type"] == "image" {
-                        images.push((m, r, p));
-                    }
-                }
-            }
-        }
-        let excess = images.len().saturating_sub(KEEP_SCREENSHOTS);
-        for &(m, r, p) in &images[..excess - excess % PRUNE_BATCH] {
-            self.messages_mut()[m]["content"][r]["content"][p] = json!({ "type": "text", "text": PRUNED_SCREENSHOT });
+            Backend::CodexCli | Backend::OpenAi => bail!("{}", self.config.backend.unavailable()),
         }
     }
 
@@ -550,100 +321,6 @@ impl Agent {
         }
         self.messages_mut().push(json!({ "role": "user", "content": blocks }));
     }
-
-    fn request_body(&self) -> Value {
-        let mut body = json!({
-            "model": self.config.model,
-            "max_tokens": MAX_TOKENS,
-            "stream": true,
-            "system": system_prompt(&self.host),
-            "tools": self.tools,
-            "messages": self.messages(),
-        });
-        let model = self.config.model.as_str();
-        if let Some(effort) = self.config.effort.as_ref().filter(|_| effort_supported(model)) {
-            body["output_config"] = json!({ "effort": effort });
-        }
-        // Automatic caching: everything up to the newest block is cached, and the next request
-        // (same system, tools and history, plus more) reads it at 10% of the price.
-        body["cache_control"] = json!({ "type": "ephemeral" });
-        // Claude 5 models think by default but hide it; ask for the summary the thread shows
-        // (billed the same). Older Opus and Sonnet 4.x think only when asked.
-        if adaptive_thinking(model) {
-            body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
-        }
-        body
-    }
-
-    fn send(&self) -> reqwest::RequestBuilder {
-        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
-        let req = self
-            .client
-            .post(&url)
-            .header("anthropic-version", "2023-06-01")
-            .json(&self.request_body());
-        req.header("x-api-key", self.config.api_key.as_deref().unwrap_or_default())
-    }
-
-    /// One streamed request; returns the assistant content blocks and the stop reason.
-    async fn request(&self, events: &UnboundedSender<AgentEvent>) -> Result<(Vec<Value>, String)> {
-        if self.config.api_key.is_none() {
-            bail!("falta a chave da API da Anthropic: informe-a na tela inicial (Claude → API da Anthropic)");
-        }
-        let service = self.config.service();
-        let mut attempt = 0;
-        let resp = loop {
-            let resp = self.send().send().await.map_err(|e| anyhow!("falha ao chamar {service}: {e}"))?;
-            let status = resp.status();
-            if status.is_success() {
-                break resp;
-            }
-            // Overloaded or rate limited: the API asks to come back shortly.
-            if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529) && attempt < MAX_RETRIES {
-                let wait = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                    .map(Duration::from_secs)
-                    .unwrap_or(Duration::from_secs(2 << attempt))
-                    .min(Duration::from_secs(30));
-                attempt += 1;
-                tokio::time::sleep(wait).await;
-                continue;
-            }
-            let text = resp.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .unwrap_or(text);
-            if status.as_u16() == 401 {
-                bail!("a API da Anthropic recusou a chave (401): {message}");
-            }
-            bail!("{service} respondeu {status}: {message}");
-        };
-
-        let done = |turn: StreamedTurn| {
-            if turn.usage != Usage::default() {
-                let _ = events.send(AgentEvent::Usage(turn.usage));
-            }
-            turn.finish()
-        };
-        let mut turn = StreamedTurn::default();
-        let mut parser = SseParser::default();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| anyhow!("a resposta de {service} foi interrompida: {e}"))?;
-            for (event, data) in parser.push(&chunk) {
-                if turn.apply(&event, &data, events)? {
-                    return Ok(done(turn));
-                }
-            }
-        }
-        if turn.stop_reason.is_some() {
-            return Ok(done(turn));
-        }
-        bail!("a resposta de {service} terminou antes do fim da mensagem")
-    }
 }
 
 /// A prompt as user content: the images first, as the vision docs advise, then the text.
@@ -658,236 +335,26 @@ fn prompt_blocks(prompt: &str, images: &[Image]) -> Vec<Value> {
     blocks
 }
 
-/// The `todo` tool runs here, not on the host: the list lives in the conversation, and its
-/// result is what the user sees.
-fn todo(input: &Value) -> Outcome {
-    let Some(items) = input["items"].as_array() else {
-        return Outcome::err("items must be a list of {content, status}");
-    };
-    let mut out = String::new();
-    for item in items {
-        let content = item["content"].as_str().unwrap_or_default().trim();
-        if content.is_empty() {
-            continue;
-        }
-        let mark = match item["status"].as_str() {
-            Some("done") => "[x]",
-            Some("in_progress") => "[>]",
-            _ => "[ ]",
-        };
-        out.push_str(&format!("{mark} {content}\n"));
+/// A finished call as user content.
+fn tool_result(id: &str, outcome: &Outcome) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": outcome.output })];
+    if let Some(image) = &outcome.image {
+        content.push(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
+        }));
     }
-    if out.is_empty() {
-        out = "(empty list)".into();
+    let mut result = json!({ "type": "tool_result", "tool_use_id": id, "content": content });
+    if !outcome.ok {
+        result["is_error"] = json!(true);
     }
-    Outcome::ok(out)
+    result
 }
 
-async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome {
-    let op = match Op::from_tool_call(name, input) {
-        Ok(op) => op,
-        Err(e) => {
-            return Outcome::err(format!("{e:#}"));
-        }
-    };
-    match runner.run(op).await {
-        Ok(outcome) => outcome,
-        Err(e) => Outcome::err(format!("{e:#}")),
-    }
-}
-
-/// Budget in UTF-16 units for JS clients, but report omitted Unicode scalar values.
-fn limit_result(text: String, limit: usize) -> String {
-    if text.len() <= limit || text.encode_utf16().count() <= limit {
-        return text;
-    }
-    let marker = |n: usize| format!("\n\n[... {n} characters omitted ...]\n\n");
-    let reserved = marker(text.len()).len();
-    if reserved > limit {
-        return "…".repeat(limit.min(1));
-    }
-    let half = (limit - reserved) / 2;
-    let fits = || {
-        let mut used = 0;
-        move |c: &char| {
-            used += c.len_utf16();
-            used <= half
-        }
-    };
-    let head: usize = text.chars().take_while(fits()).map(char::len_utf8).sum();
-    let tail: usize = text.chars().rev().take_while(fits()).map(char::len_utf8).sum();
-    let end = text.len() - tail;
-    let omitted = text[head..end].chars().count();
-    format!("{}{}{}", &text[..head], marker(omitted), &text[end..])
-}
-
-/// Accumulates one streamed assistant message.
-#[derive(Default)]
-struct StreamedTurn {
-    blocks: Vec<Option<Value>>,
-    partial_json: Vec<String>,
-    stop_reason: Option<String>,
-    usage: Usage,
-}
-
-impl StreamedTurn {
-    /// Returns true at `message_stop`.
-    fn apply(&mut self, event: &str, data: &str, events: &UnboundedSender<AgentEvent>) -> Result<bool> {
-        if data.is_empty() {
-            return Ok(false);
-        }
-        let mut v: Value = serde_json::from_str(data).map_err(|e| anyhow!("evento SSE inválido ({event}): {e}"))?;
-        if !v["type"].is_string() {
-            v["type"] = json!(event);
-        }
-        self.apply_value(&v, events)
-    }
-
-    /// One already-parsed stream event (the CLI's `stream_event`s carry them as JSON).
-    fn apply_value(&mut self, v: &Value, events: &UnboundedSender<AgentEvent>) -> Result<bool> {
-        let kind = v["type"].as_str().unwrap_or_default();
-        match kind {
-            "content_block_start" => {
-                let index = v["index"].as_u64().unwrap_or(0) as usize;
-                if self.blocks.len() <= index {
-                    self.blocks.resize(index + 1, None);
-                    self.partial_json.resize(index + 1, String::new());
-                }
-                let block = v["content_block"].clone();
-                if block["type"] == "thinking" {
-                    let _ = events.send(AgentEvent::ThinkingStarted);
-                    if let Some(initial) = block["thinking"].as_str().filter(|s| !s.is_empty()) {
-                        let _ = events.send(AgentEvent::ThinkingDelta(initial.to_string()));
-                    }
-                }
-                self.blocks[index] = Some(block);
-            }
-            "content_block_delta" => {
-                let index = v["index"].as_u64().unwrap_or(0) as usize;
-                let delta = &v["delta"];
-                let Some(Some(block)) = self.blocks.get_mut(index) else {
-                    return Ok(false);
-                };
-                match delta["type"].as_str() {
-                    Some("text_delta") => {
-                        let text = delta["text"].as_str().unwrap_or_default();
-                        append(block, "text", text);
-                        let _ = events.send(AgentEvent::TextDelta(text.to_string()));
-                    }
-                    Some("input_json_delta") => self.partial_json[index].push_str(delta["partial_json"].as_str().unwrap_or_default()),
-                    Some("thinking_delta") => {
-                        let text = delta["thinking"].as_str().unwrap_or_default();
-                        append(block, "thinking", text);
-                        if !text.is_empty() {
-                            let _ = events.send(AgentEvent::ThinkingDelta(text.to_string()));
-                        }
-                    }
-                    Some("signature_delta") => block["signature"] = delta["signature"].clone(),
-                    _ => {}
-                }
-            }
-            "content_block_stop" => {
-                let index = v["index"].as_u64().unwrap_or(0) as usize;
-                if let Some(Some(block)) = self.blocks.get_mut(index) {
-                    if block["type"] == "thinking" {
-                        let _ = events.send(AgentEvent::ThinkingFinished);
-                    } else if block["type"] == "tool_use" {
-                        let raw = self.partial_json[index].trim();
-                        if !raw.is_empty() {
-                            block["input"] = serde_json::from_str(raw).map_err(|e| anyhow!("entrada de ferramenta inválida: {e}"))?;
-                        } else if !block["input"].is_object() {
-                            block["input"] = json!({});
-                        }
-                    }
-                }
-            }
-            "message_start" => self.usage.merge(&v["message"]["usage"]),
-            "message_delta" => {
-                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
-                    self.stop_reason = Some(reason.to_string());
-                }
-                self.usage.merge(&v["usage"]);
-            }
-            "message_stop" => return Ok(true),
-            "error" => bail!("{}", v["error"]["message"].as_str().unwrap_or("erro no stream")),
-            _ => {} // ping
-        }
-        Ok(false)
-    }
-
-    fn finish(self) -> (Vec<Value>, String) {
-        let content = self
-            .blocks
-            .into_iter()
-            .flatten()
-            .filter(|b| match b["type"].as_str() {
-                Some("text") => !b["text"].as_str().unwrap_or_default().is_empty(),
-                // Thinking is only replayable with its signature.
-                Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
-                // Encrypted thinking: the API wants it back untouched, like signed thinking.
-                Some("redacted_thinking") => true,
-                Some("tool_use") => true,
-                _ => false,
-            })
-            .collect();
-        (content, self.stop_reason.unwrap_or_else(|| "end_turn".into()))
-    }
-}
-
-fn append(block: &mut Value, field: &str, text: &str) {
-    match &mut block[field] {
-        Value::String(current) => current.push_str(text),
-        other => *other = Value::String(text.to_string()),
-    }
-}
-
-/// Splits a byte stream into server-sent events. Bytes are buffered until a blank line, so a
-/// UTF-8 sequence split across chunks is never decoded in halves.
-#[derive(Default)]
-struct SseParser {
-    buf: Vec<u8>,
-}
-
-impl SseParser {
-    fn push(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        while let Some((end, sep)) = find_blank_line(&self.buf) {
-            let raw: Vec<u8> = self.buf.drain(..end + sep).collect();
-            let text = String::from_utf8_lossy(&raw[..end]);
-            let mut event = String::new();
-            let mut data = Vec::new();
-            for line in text.lines() {
-                if let Some(v) = line.strip_prefix("event:") {
-                    event = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("data:") {
-                    data.push(v.strip_prefix(' ').unwrap_or(v).to_string());
-                }
-                // ":" comments are keepalives
-            }
-            if !event.is_empty() || !data.is_empty() {
-                out.push((event, data.join("\n")));
-            }
-        }
-        out
-    }
-}
-
-fn find_blank_line(buf: &[u8]) -> Option<(usize, usize)> {
-    for i in 0..buf.len() {
-        if buf[i..].starts_with(b"\n\n") {
-            return Some((i, 2));
-        }
-        if buf[i..].starts_with(b"\r\n\r\n") {
-            return Some((i, 4));
-        }
-    }
-    None
-}
-
-pub fn system_prompt(host: &HostInfo) -> String {
+/// `assistant` is who the model is told it is.
+pub fn system_prompt(assistant: &str, host: &HostInfo) -> String {
     format!(
-        "You are Claude, working through RemoteAgentDesk. You run on the user's machine, but every tool you have \
+        "You are {assistant}, working through RemoteAgentDesk. You run on the user's machine, but every tool you have \
          acts on a REMOTE computer that its owner has allowed you to use:\n\n\
          - Remote computer: {name} (ID {id})\n\
          - Operating system: {os}\n\
@@ -1240,6 +707,7 @@ fn file_tool_definitions() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::anthropic::PRUNED_SCREENSHOT;
     use super::*;
 
     fn agent(backend: Backend) -> Agent {
@@ -1253,8 +721,10 @@ mod tests {
         };
         let config = AgentConfig {
             backend,
-            base_url: String::new(),
-            api_key: None,
+            target: Target::Http {
+                base_url: String::new(),
+                api_key: None,
+            },
             model: DEFAULT_MODEL.into(),
             effort: None,
         };
@@ -1269,7 +739,7 @@ mod tests {
             agent.set_cli_session(Some("session".into()));
             let messages = agent.shared_messages();
             assert_eq!(agent.tools, tool_definitions(true));
-            assert!(system_prompt(&agent.host).ends_with(SCREEN_PROMPT));
+            assert!(system_prompt("Claude", &agent.host).ends_with(SCREEN_PROMPT));
             agent.revoke_screen();
             agent.revoke_screen();
             let body = agent.request_body();
@@ -1404,21 +874,41 @@ mod tests {
     }
 
     #[test]
-    fn usage_comes_from_message_start_and_delta() {
-        let mut turn = StreamedTurn::default();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":3000,"cache_creation_input_tokens":200,"output_tokens":1}}}"#;
-        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":345}}"#;
-        turn.apply("message_start", start, &tx).unwrap();
-        turn.apply("message_delta", delta, &tx).unwrap();
-        let expected = Usage {
-            input: 12,
-            cache_read: 3000,
-            cache_write: 200,
-            output: 345,
-        };
-        assert_eq!(turn.usage, expected);
-        assert_eq!(turn.usage.total_input(), 3212);
+    fn reasoning_is_part_of_the_output() {
+        let mut total: Usage = serde_json::from_str(r#"{"input":0,"output":0}"#).unwrap();
+        assert_eq!(total, Usage::default(), "saved before reasoning was counted");
+        total.add(&Usage {
+            input: 60,
+            cache_read: 40,
+            output: 25,
+            reasoning: 10,
+            ..Usage::default()
+        });
+        assert_eq!((total.total_input() + total.output, total.reasoning), (125, 10));
+    }
+
+    struct NoTools;
+
+    impl ToolRunner for NoTools {
+        fn run(&self, op: Op) -> BoxFuture<'_, Result<Outcome>> {
+            panic!("nothing should run: {op:?}")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_service_leaves_the_conversation_alone() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for backend in [Backend::ClaudeCode, Backend::Anthropic, Backend::CodexCli, Backend::OpenAi] {
+            let mut agent = agent(backend);
+            agent.config.target = Target::Blocked("motivo".into());
+            agent.set_cli_session(Some("session".into()));
+            let error = agent.run_turn("oi", &[], &NoTools, &tx).await.unwrap_err();
+            assert_eq!(error.to_string(), "motivo");
+            assert!(check(&agent.config).await.is_none());
+            assert_eq!(models::list(&agent.config).await.unwrap_err().to_string(), "motivo");
+            assert!(agent.messages().is_empty() && rx.try_recv().is_err());
+            assert_eq!(agent.cli_session(), Some("session"));
+        }
     }
 
     #[test]
@@ -1436,122 +926,5 @@ mod tests {
             !new.contains("5.1") && new.contains("${name}:") && new.contains(r"'.\folder\name.ps1'"),
             "{new}"
         );
-    }
-
-    #[test]
-    fn api_options_follow_what_each_model_accepts() {
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-7"] {
-            assert!(adaptive_thinking(model) && effort_supported(model), "{model}");
-        }
-        assert!(!adaptive_thinking("claude-haiku-4-5-20251001") && !effort_supported("claude-haiku-4-5-20251001"));
-        assert!(!adaptive_thinking("claude-opus-4-5-20251101") && effort_supported("claude-opus-4-5-20251101"));
-    }
-
-    #[test]
-    fn saved_key_is_shown_by_its_ends_only() {
-        let settings = ClaudeSettings {
-            backend: Backend::Anthropic,
-            api_key: Some("sk-ant-api03-SECRETSECRET-WXYZ".into()),
-        };
-        assert_eq!(settings.key_hint().as_deref(), Some("sk-ant-…WXYZ"));
-        let json = serde_json::to_string(&settings).unwrap();
-        assert_eq!(serde_json::from_str::<ClaudeSettings>(&json).unwrap(), settings);
-        // An empty file means the CLI, and so does the local proxy it replaced.
-        assert_eq!(serde_json::from_str::<ClaudeSettings>("{}").unwrap().backend, Backend::ClaudeCode);
-        let old: ClaudeSettings = serde_json::from_str(r#"{"backend":"proxy","api_key":"k"}"#).unwrap();
-        assert_eq!((old.backend, old.api_key.as_deref()), (Backend::ClaudeCode, Some("k")));
-    }
-
-    #[test]
-    fn sse_parser_handles_split_chunks_and_keepalives() {
-        let mut p = SseParser::default();
-        let all =
-            "event: ping\ndata: {\"type\":\"ping\"}\n\n: keepalive\n\nevent: content_block_delta\ndata: {\"text\":\"olá\"}\n\n".as_bytes();
-        let mut got = Vec::new();
-        for chunk in all.chunks(5) {
-            got.extend(p.push(chunk));
-        }
-        assert_eq!(
-            got,
-            vec![
-                ("ping".to_string(), "{\"type\":\"ping\"}".to_string()),
-                ("content_block_delta".to_string(), "{\"text\":\"olá\"}".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn deltas_reuse_the_block_buffer() {
-        for field in ["text", "thinking"] {
-            let mut block = json!({});
-            append(&mut block, field, "início");
-            let mut value = block[field].as_str().unwrap().to_string();
-            let delta = "á🦀\n";
-            value.reserve(delta.len() * 5000);
-            let address = value.as_ptr();
-            block[field] = Value::String(value);
-            for _ in 0..5000 {
-                append(&mut block, field, delta);
-            }
-            let result = block[field].as_str().unwrap();
-            assert_eq!(result.as_ptr(), address);
-            assert_eq!(result, format!("início{}", delta.repeat(5000)));
-        }
-    }
-
-    #[test]
-    fn streamed_turn_emits_thinking_deltas() {
-        let mut turn = StreamedTurn::default();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let events = [
-            (
-                "content_block_start",
-                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
-            ),
-            (
-                "content_block_delta",
-                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Analisando "}}"#,
-            ),
-            (
-                "content_block_delta",
-                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"o arquivo."}}"#,
-            ),
-            (
-                "content_block_delta",
-                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}"#,
-            ),
-            ("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
-            (
-                "content_block_start",
-                r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
-            ),
-            (
-                "content_block_delta",
-                r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Feito."}}"#,
-            ),
-            ("content_block_stop", r#"{"type":"content_block_stop","index":1}"#),
-            ("message_stop", r#"{"type":"message_stop"}"#),
-        ];
-        for (ev, data) in events {
-            turn.apply(ev, data, &tx).unwrap();
-        }
-        let mut got = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            got.push(ev);
-        }
-        assert_eq!(
-            got,
-            vec![
-                AgentEvent::ThinkingStarted,
-                AgentEvent::ThinkingDelta("Analisando ".into()),
-                AgentEvent::ThinkingDelta("o arquivo.".into()),
-                AgentEvent::ThinkingFinished,
-                AgentEvent::TextDelta("Feito.".into()),
-            ]
-        );
-        let (blocks, _) = turn.finish();
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(blocks[0]["thinking"], "Analisando o arquivo.");
-        assert_eq!(blocks[0]["signature"], "sig123");
     }
 }

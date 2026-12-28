@@ -1,0 +1,78 @@
+[
+  {
+    "role": "user",
+    "content": [
+      {
+        "type": "image",
+        "source": {
+          "type": "base64",
+          "media_type": "image/png",
+          "data": "iVBORw0KGgo="
+        }
+      },
+      {
+        "type": "text",
+        "text": "o que tem na foto?"
+      }
+    ]
+  },
+  {
+    "role": "assistant",
+    "content": [
+      {
+        "type": "thinking",
+        "thinking": "Vou ler.",
+        "signature": "sig"
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "read",
+        "input": {
+          "path": "foto.png"
+        }
+      }
+    ]
+  },
+  {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [
+          {
+            "type": "text",
+            "text": "Image foto.png"
+          },
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgo="
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "Um quadrado. Vou anotar."
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_2",
+        "name": "write",
+        "input": {
+          "path": "nota.txt",
+          "content": "quadrado"
+        }
+      }
+    ]
+  }
+]

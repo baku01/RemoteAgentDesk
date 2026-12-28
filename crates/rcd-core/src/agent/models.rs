@@ -18,8 +18,9 @@ pub struct ModelInfo {
     pub id: String,
     /// `Opus 5.5`.
     pub name: String,
-    /// The effort levels it accepts; empty when it has none, or the service does not say.
-    pub efforts: Vec<String>,
+    /// The effort levels it accepts, none if it has no such setting; `None` when the service
+    /// does not say.
+    pub efforts: Option<Vec<String>>,
 }
 
 impl ModelInfo {
@@ -28,12 +29,12 @@ impl ModelInfo {
         Self {
             id: id.into(),
             name: id.into(),
-            efforts: Vec::new(),
+            efforts: None,
         }
     }
 
     pub fn accepts_effort(&self, effort: &str) -> bool {
-        self.efforts.is_empty() || self.efforts.iter().any(|e| e == effort)
+        self.efforts.as_ref().is_none_or(|levels| levels.iter().any(|e| e == effort))
     }
 }
 
@@ -53,17 +54,21 @@ pub fn fallback() -> Vec<ModelInfo> {
 
 /// Asks the configured service; never an empty list.
 pub async fn list(config: &AgentConfig) -> Result<Vec<ModelInfo>> {
+    if let Some(reason) = config.blocked() {
+        bail!("{reason}");
+    }
     let asked = async {
         match config.backend {
             Backend::ClaudeCode => cli::models().await.map(|answer| from_cli(&answer)),
             Backend::Anthropic => from_api(config).await,
+            Backend::CodexCli | Backend::OpenAi => bail!("{}", config.backend.unavailable()),
         }
     };
     let models = tokio::time::timeout(TIMEOUT, asked)
         .await
         .map_err(|_| anyhow!("sem resposta em {} s", TIMEOUT.as_secs()))??;
     if models.is_empty() {
-        bail!("{} não informou nenhum modelo", config.service());
+        bail!("{} não informou nenhum modelo", config.backend.service());
     }
     Ok(models)
 }
@@ -95,10 +100,15 @@ fn from_cli(models: &Value) -> Vec<ModelInfo> {
         out.push(ModelInfo {
             id: id.into(),
             name: m["displayName"].as_str().unwrap_or(id).into(),
-            efforts: strings(&m["supportedEffortLevels"]),
+            efforts: known(strings(&m["supportedEffortLevels"])),
         });
     }
     out
+}
+
+/// Neither service tells a model without the setting from one it says nothing about.
+fn known(levels: Vec<String>) -> Option<Vec<String>> {
+    Some(levels).filter(|l| !l.is_empty())
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -111,10 +121,10 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 async fn from_api(config: &AgentConfig) -> Result<Vec<ModelInfo>> {
-    let Some(key) = &config.api_key else {
+    let Some((base_url, key)) = config.api() else {
         bail!("falta a chave da API");
     };
-    let url = format!("{}/v1/models?limit=1000", config.base_url.trim_end_matches('/'));
+    let url = format!("{}/v1/models?limit=1000", base_url.trim_end_matches('/'));
     let resp = reqwest::Client::new()
         .get(url)
         .header("x-api-key", key)
@@ -138,12 +148,14 @@ fn parse_api(answer: &Value) -> Vec<ModelInfo> {
                 id: id.into(),
                 name: name.strip_prefix("Claude ").unwrap_or(name).into(),
                 // Next to the levels there is `supported`, a plain boolean.
-                efforts: levels
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, level)| level["supported"] == true)
-                    .map(|(name, _)| name.clone())
-                    .collect(),
+                efforts: known(
+                    levels
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, level)| level["supported"] == true)
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                ),
             })
         })
         .collect()
@@ -180,7 +192,13 @@ mod tests {
             } } },
         ] }));
         assert_eq!(models[0].name, "Fable 5.2");
-        assert_eq!(models[1].efforts, ["low"]);
+        assert!(models[0].accepts_effort("max"), "nothing said, nothing refused");
+        assert_eq!(models[1].efforts, Some(vec!["low".to_string()]));
+        let without = ModelInfo {
+            efforts: Some(Vec::new()),
+            ..ModelInfo::unlisted("m")
+        };
+        assert!(!without.accepts_effort("low"));
         assert_eq!(preferred(&models).unwrap().id, DEFAULT_MODEL);
     }
 

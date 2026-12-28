@@ -1,8 +1,11 @@
 //! Run the test binary itself as the CLI on both platforms. Only the isolated driver has
 //! synthetic credentials, a private config directory and a replacement for the located CLI.
 
+use std::ffi::OsString;
+
 use super::*;
-use crate::agent::{AgentConfig, Backend, ClaudeSettings};
+use crate::agent::dispatch::limit_result;
+use crate::agent::{AgentConfig, Backend, ClaudeSettings, Target};
 use crate::history::SessionMeta;
 use crate::protocol::{HostInfo, Op};
 
@@ -152,16 +155,16 @@ async fn driver() {
             .map(OsString::from)
             .to_vec(),
     };
-    *LOCATED.lock().unwrap() = Some(exe.clone());
+    *CLAUDE.found.lock().unwrap() = Some(exe.clone());
     let mut direct = AgentConfig::from_settings(&ClaudeSettings {
         backend: Backend::Anthropic,
         api_key: None,
     });
-    assert_eq!(direct.api_key.as_deref(), Some("test-key"));
-    assert!(version_of(&exe).await.is_some());
+    assert_eq!(direct.api().unwrap().1, "test-key");
+    assert!(version_of(command(&exe)).await.is_some());
     let config = AgentConfig::from_env();
     assert_eq!(config.backend, Backend::ClaudeCode);
-    assert!(config.api_key.is_none());
+    assert!(config.api().is_none());
     assert_eq!(crate::agent::models::list(&config).await.unwrap()[0].id, "test-model");
     let mut host = host();
     host.screen = true;
@@ -218,7 +221,10 @@ async fn driver() {
     meta.cli_session = agent.cli_session().map(str::to_owned);
     history::save(&meta, &agent.shared_messages()).unwrap();
     let (mut meta, messages) = history::load(&meta.id).unwrap();
-    direct.api_key = None;
+    direct.target = Target::Http {
+        base_url: String::new(),
+        api_key: None,
+    };
     let mut api = Agent::new(direct, &host);
     api.restore(messages);
     api.set_cli_session(meta.cli_session.clone());

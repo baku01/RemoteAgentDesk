@@ -1,5 +1,5 @@
 //! `Backend::ClaudeCode`: Claude through the local CLI (`claude -p`) with its configured
-//! login or provider. See `Executable::command` for the environment filter.
+//! login or provider. See `command` for the environment filter.
 //!
 //! The CLI runs as one long-lived process per conversation, in its streaming JSON mode:
 //! - stdin and stdout carry one JSON object per line. We write `control_request`s and `user`
@@ -18,21 +18,23 @@
 //!   is killed), a model change, screen revocation and a reopened saved conversation carry on.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::AsyncWrite;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use super::{limit_result, prompt_blocks, run_tool, todo, Agent, AgentEvent, StreamedTurn, ToolRunner, Usage};
+use super::anthropic::{adaptive_thinking, effort_supported, StreamedTurn};
+use super::dispatch::{self, ToolCall};
+use super::process::{self, read_frames, version_of, Executable, Program, StderrTail};
+use super::{prompt_blocks, system_prompt, tool_result, Agent, AgentEvent, ToolRunner, Usage, INTERRUPTED};
 use crate::history::{self, Entry};
 use crate::protocol::Image;
 use crate::tools::{self, Outcome};
@@ -47,8 +49,6 @@ const SERVER: &str = "rcd";
 const TOOL_PREFIX: &str = "mcp__rcd__";
 /// Above this character limit the CLI may give the model a local file instead of the result.
 pub(super) const MAX_RESULT_CHARS: usize = 50_000;
-/// Of the CLI's stderr, kept for error messages.
-const STDERR_TAIL: usize = 4096;
 /// A conversation from the other backends, given as context to a new CLI session.
 const EARLIER_MAX_CHARS: usize = 60_000;
 const ENTRYPOINT: &str = "remote-agent-desk";
@@ -80,169 +80,40 @@ fn custom_gateway() -> bool {
 }
 
 // -------------------------------------------------------------------------------------------
-// Finding the executable
+// The executable
 
-/// How to start the CLI: its program and the arguments that come before ours (`node cli.js`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Executable {
-    pub program: PathBuf,
-    pub prefix: Vec<OsString>,
+static CLAUDE: Program = Program {
+    name: "claude",
+    variable: "RCD_CLAUDE_PATH",
+    home: &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin"],
+    package: &["@anthropic-ai", "claude-code"],
+    native: &["bin", "claude.exe"],
+    script: &["cli.js"],
+    found: Mutex::new(None),
+};
+
+fn command(exe: &Executable) -> Command {
+    let mut c = exe.command();
+    for key in INHERITED {
+        c.env_remove(key);
+    }
+    // A custom gateway may require its own bearer token and routing headers.
+    if !custom_gateway() {
+        c.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_CUSTOM_HEADERS");
+    }
+    c.env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT);
+    c
 }
 
-impl Executable {
-    fn plain(program: PathBuf) -> Self {
-        Self {
-            program,
-            prefix: Vec::new(),
-        }
-    }
-
-    /// For showing where it is.
-    pub fn display(&self) -> String {
-        match self.prefix.last() {
-            Some(script) => PathBuf::from(script).display().to_string(),
-            None => self.program.display().to_string(),
-        }
-    }
-
-    fn command(&self) -> Command {
-        let mut c = Command::new(&self.program);
-        c.args(&self.prefix);
-        if let Some(path) = search_path() {
-            c.env("PATH", path);
-        }
-        for key in INHERITED {
-            c.env_remove(key);
-        }
-        // A custom gateway may require its own bearer token and routing headers.
-        if !custom_gateway() {
-            c.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_CUSTOM_HEADERS");
-        }
-        c.env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT);
-        // The app has no console; without this the CLI would open a console window.
-        #[cfg(windows)]
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        c
-    }
-}
-
-/// The last `locate` result, so the UI can show it without searching again.
-static LOCATED: Mutex<Option<Executable>> = Mutex::new(None);
-
-/// Where `locate` last found the CLI, if it did.
-pub fn located() -> Option<Executable> {
-    LOCATED.lock().unwrap().clone()
-}
-
-/// Finds the CLI: `RCD_CLAUDE_PATH`, then the PATH of the user's login shell (an app opened
-/// from the Dock or Finder does not get it), then where its installers put it. Blocks (it may
-/// run the login shell once).
-pub fn locate() -> Option<Executable> {
-    let found = locate_uncached();
-    (*LOCATED.lock().unwrap()).clone_from(&found);
-    found
-}
-
-fn locate_uncached() -> Option<Executable> {
-    // Read here, off the async threads, so starting the CLI later does not wait for it.
-    let _ = tools::login_environment();
-    if let Some(path) = std::env::var_os("RCD_CLAUDE_PATH").filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(path);
-        return path.is_file().then(|| resolve(path));
-    }
-    if let Some(path) = search_path() {
-        for dir in std::env::split_paths(&path) {
-            for name in executable_names() {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(resolve(candidate));
-                }
-            }
-        }
-    }
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-    let mut known = vec![
-        home.join(".local/bin"),
-        home.join(".claude/local"),
-        home.join(".npm-global/bin"),
-        home.join(".bun/bin"),
-        home.join(".volta/bin"),
-    ];
-    if cfg!(windows) {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            known.push(PathBuf::from(appdata).join("npm"));
-        }
-    } else {
-        known.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
-    }
-    known
-        .into_iter()
-        .flat_map(|dir| executable_names().iter().map(move |name| dir.join(name)))
-        .find(|p| p.is_file())
-        .map(resolve)
-}
-
-fn executable_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["claude.exe", "claude.cmd"]
-    } else {
-        &["claude"]
-    }
-}
-
-/// The app's PATH, after the login shell's (which has the user's profile additions).
-fn search_path() -> Option<OsString> {
-    let login = tools::login_environment()
-        .and_then(|env| env.iter().find(|(k, _)| k == "PATH"))
-        .map(|(_, v)| OsString::from(v));
-    let own = std::env::var_os("PATH");
-    match (login, own) {
-        (Some(login), Some(own)) => {
-            let paths: Vec<PathBuf> = std::env::split_paths(&login).chain(std::env::split_paths(&own)).collect();
-            std::env::join_paths(paths).ok().or(Some(login))
-        }
-        (login, own) => login.or(own),
-    }
-}
-
-/// npm's `claude.cmd` on Windows is a batch shim around `node cli.js` (or the package's own
-/// `claude.exe`); starting those directly avoids `cmd.exe` and its quoting.
-fn resolve(path: PathBuf) -> Executable {
-    let is_cmd = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    if !is_cmd {
-        return Executable::plain(path);
-    }
-    let package = path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("node_modules")
-        .join("@anthropic-ai")
-        .join("claude-code");
-    let native = package.join("bin").join("claude.exe");
-    if native.is_file() {
-        return Executable::plain(native);
-    }
-    let script = package.join("cli.js");
-    if script.is_file() {
-        let node = path.parent().map(|d| d.join("node.exe")).filter(|n| n.is_file());
-        return Executable {
-            program: node.unwrap_or_else(|| PathBuf::from("node")),
-            prefix: vec![script.into_os_string()],
-        };
-    }
-    Executable::plain(path)
+/// Where the CLI was last found, if it was.
+pub(super) fn located() -> Option<Executable> {
+    CLAUDE.located()
 }
 
 async fn installed() -> Result<Executable> {
     match located() {
         Some(exe) => Ok(exe),
-        None => tokio::task::spawn_blocking(locate)
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| anyhow!(NOT_INSTALLED)),
+        None => CLAUDE.search().await.ok_or_else(|| anyhow!(NOT_INSTALLED)),
     }
 }
 
@@ -250,8 +121,7 @@ async fn installed() -> Result<Executable> {
 /// prompt is sent, so nothing is spent and no session is created. The caller sets the timeout.
 pub(super) async fn models() -> Result<Value> {
     let exe = installed().await?;
-    let mut child = exe
-        .command()
+    let mut child = command(&exe)
         .args(BASE_ARGUMENTS)
         .current_dir(workdir()?)
         .stdin(Stdio::piped())
@@ -278,26 +148,9 @@ pub(super) async fn models() -> Result<Value> {
 }
 
 /// `claude --version` (e.g. `2.1.345`), if the CLI is installed and runs.
-pub async fn version() -> Option<String> {
-    let exe = tokio::task::spawn_blocking(locate).await.ok().flatten()?;
-    version_of(&exe).await
-}
-
-async fn version_of(exe: &Executable) -> Option<String> {
-    let mut cmd = exe.command();
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await.ok()?.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace()
-        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .map(String::from)
+pub(super) async fn version() -> Option<String> {
+    let exe = CLAUDE.search().await?;
+    version_of(command(&exe)).await
 }
 
 // -------------------------------------------------------------------------------------------
@@ -308,7 +161,7 @@ pub(super) struct Process {
     child: Child,
     input: UnboundedSender<Value>,
     frames: UnboundedReceiver<Incoming>,
-    stderr: Arc<Mutex<String>>,
+    stderr: StderrTail,
     model: String,
     effort: Option<String>,
 }
@@ -317,7 +170,7 @@ impl Process {
     async fn spawn(system: &str, model: String, effort: Option<String>, session: &Session, tools: &Value) -> Result<Self> {
         let exe = installed().await?;
         let dir = workdir()?;
-        let mut cmd = exe.command();
+        let mut cmd = command(&exe);
         cmd.args(arguments(&model, effort.as_deref(), session))
             .current_dir(&dir)
             .stdin(Stdio::piped())
@@ -329,24 +182,10 @@ impl Process {
             .with_context(|| format!("não consegui iniciar o Claude Code CLI ({})", exe.display()))?;
         let mut stdin = child.stdin.take().context("sem stdin")?;
         let stdout = child.stdout.take().context("sem stdout")?;
-        let mut stderr_pipe = child.stderr.take().context("sem stderr")?;
+        let stderr = StderrTail::drain(child.stderr.take().context("sem stderr")?);
 
         let (tx, lines) = mpsc::unbounded_channel();
         tokio::spawn(read_frames(stdout, tx));
-        let stderr = Arc::new(Mutex::new(String::new()));
-        let sink = stderr.clone();
-        tokio::spawn(async move {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = stderr_pipe.read(&mut chunk).await {
-                let mut tail = sink.lock().unwrap();
-                tail.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                if tail.len() > STDERR_TAIL * 2 {
-                    let cut = tail.len() - STDERR_TAIL;
-                    let cut = (cut..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
-                    tail.replace_range(..cut, "");
-                }
-            }
-        });
 
         // The prompt may follow at once; the CLI reads `initialize` first.
         let init = json!({
@@ -386,7 +225,7 @@ impl Process {
         let status = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
         // The stderr reader may still be catching up.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let stderr = self.stderr_tail();
+        let stderr = self.stderr.text();
         let code = match status {
             Ok(Ok(s)) => s.code().map_or_else(|| "sem código".to_string(), |c| c.to_string()),
             _ => "?".into(),
@@ -401,14 +240,6 @@ impl Process {
         } else {
             anyhow!("o Claude Code CLI encerrou (código {code}): {stderr}")
         }
-    }
-
-    fn stderr_tail(&self) -> String {
-        let tail = self.stderr.lock().unwrap();
-        let tail = tail.trim();
-        let start = tail.len().saturating_sub(STDERR_TAIL);
-        let start = (start..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
-        tail[start..].to_string()
     }
 }
 
@@ -447,12 +278,12 @@ const BASE_ARGUMENTS: [&str; 12] = [
 fn arguments(model: &str, effort: Option<&str>, session: &Session) -> Vec<String> {
     let mut args = BASE_ARGUMENTS.map(String::from).to_vec();
     args.push(format!("--model={model}"));
-    if super::adaptive_thinking(model) {
+    if adaptive_thinking(model) {
         // Claude 5 thinks by default but hides it; the summary is what the thread shows.
         args.push("--thinking=adaptive".into());
         args.push("--thinking-display=summarized".into());
     }
-    if let Some(effort) = effort.filter(|_| super::effort_supported(model)) {
+    if let Some(effort) = effort.filter(|_| effort_supported(model)) {
         args.push(format!("--effort={effort}"));
     }
     match session {
@@ -469,42 +300,9 @@ fn workdir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
-
 async fn write_line(stdin: &mut (impl AsyncWrite + Unpin), value: &Value) -> Result<()> {
-    let mut line = serde_json::to_vec(value)?;
-    line.push(b'\n');
-    let write = async {
-        stdin.write_all(&line).await?;
-        stdin.flush().await
-    };
-    let error = "o Claude Code CLI parou de ler a entrada";
-    tokio::time::timeout(WRITE_TIMEOUT, write).await.context(error)?.context(error)
-}
-
-/// One JSON object per line; anything else (a stray log line) is skipped. The channel closes
-/// when the process closes its stdout.
-async fn read_frames(stdout: tokio::process::ChildStdout, tx: UnboundedSender<Value>) {
-    let mut reader = BufReader::with_capacity(1 << 16, stdout);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&line);
-                let text = text.trim();
-                if !text.starts_with('{') {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_str::<Value>(text) {
-                    if tx.send(value).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    }
+    let written = process::write_line(stdin, value).await;
+    written.context("o Claude Code CLI parou de ler a entrada")
 }
 
 fn new_session_id() -> String {
@@ -550,18 +348,14 @@ struct Pending<'a> {
 
 impl<'a> Pending<'a> {
     fn new(mut call: Call, runner: &'a dyn ToolRunner, events: &UnboundedSender<AgentEvent>, timeout: Duration) -> Self {
-        let input = call.input.take();
-        let name = call.name.clone();
-        let _ = events.send(AgentEvent::ToolStarted {
+        let started = ToolCall {
             id: call.tool_id.clone(),
-            name: name.clone(),
-            input: input.clone(),
-        });
+            name: call.name.clone(),
+            input: call.input.take(),
+        };
+        let running = dispatch::start(started, runner, events);
         let future = Box::pin(async move {
-            if name == "todo" {
-                return todo(&input);
-            }
-            tokio::time::timeout(timeout, run_tool(&name, &input, runner))
+            tokio::time::timeout(timeout, running)
                 .await
                 .unwrap_or_else(|_| Outcome::err("A ferramenta excedeu o tempo máximo de execução."))
         });
@@ -648,7 +442,7 @@ impl Agent {
                     Some(id) => Session::Resume(id.clone()),
                     None => Session::New(new_session_id()),
                 };
-                let prompt = super::system_prompt(&self.host);
+                let prompt = system_prompt("Claude", &self.host);
                 let p = Process::spawn(&prompt, model, effort, &session, &self.tools).await?;
                 let (Session::New(id) | Session::Resume(id)) = session;
                 self.cli_session = Some(id);
@@ -684,14 +478,14 @@ impl Agent {
                 Incoming::Frame(frame) => {
                     if frame["type"] == "result" {
                         for task in pending.drain(..) {
-                            self.finish_tool(&mut state, &task.call.tool_id, Outcome::err(super::INTERRUPTED), events);
+                            self.finish_tool(&mut state, &task.call.tool_id, Outcome::err(INTERRUPTED), events);
                         }
                     }
                     if let Some(done) = self.on_frame(&mut state, frame, events)? {
                         if let Err(error) = done {
                             // The CLI writes why to stderr just before the result.
                             tokio::time::sleep(Duration::from_millis(150)).await;
-                            if process.stderr_tail().contains("No conversation found") {
+                            if process.stderr.text().contains("No conversation found") {
                                 return Err(NoConversation.into());
                             }
                             return Err(error);
@@ -703,14 +497,14 @@ impl Agent {
                 cancel => {
                     if let Some(index) = pending.iter().position(|task| task.cancelled_by(&cancel)) {
                         let call = pending.remove(index).call;
-                        self.finish_tool(&mut state, &call.tool_id, Outcome::err(super::INTERRUPTED), events);
+                        self.finish_tool(&mut state, &call.tool_id, Outcome::err(INTERRUPTED), events);
                     }
                 }
             }
         }
         drop(pending);
         let error = process.exit_error().await;
-        if process.stderr_tail().contains("No conversation found") {
+        if process.stderr.text().contains("No conversation found") {
             return Err(NoConversation.into());
         }
         Err(error)
@@ -804,26 +598,11 @@ impl Agent {
     }
 
     fn finish_tool(&mut self, state: &mut TurnState, id: &str, outcome: Outcome, events: &UnboundedSender<AgentEvent>) -> Value {
-        let output = limit_result(outcome.output, MAX_RESULT_CHARS);
-        let _ = events.send(AgentEvent::ToolFinished {
-            id: id.to_string(),
-            ok: outcome.ok,
-            output: output.clone(),
-            image: outcome.image.clone(),
-        });
-
-        let mut content = vec![json!({ "type": "text", "text": output })];
-        let mut mcp_content = vec![json!({ "type": "text", "text": output })];
+        let outcome = dispatch::finish(id, outcome, MAX_RESULT_CHARS, events);
+        let result = tool_result(id, &outcome);
+        let mut mcp_content = vec![json!({ "type": "text", "text": outcome.output })];
         if let Some(image) = &outcome.image {
-            content.push(json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
-            }));
             mcp_content.push(json!({ "type": "image", "data": image.data, "mimeType": image.media_type }));
-        }
-        let mut result = json!({ "type": "tool_result", "tool_use_id": id, "content": content });
-        if !outcome.ok {
-            result["is_error"] = json!(true);
         }
         // The CLI runs tools while the message that asked for them is still streaming; its
         // result goes to the history after that message.
@@ -1052,11 +831,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("claude.cmd");
         std::fs::write(&shim, "@echo off").unwrap();
-        assert_eq!(resolve(shim.clone()).program, shim);
+        assert_eq!(CLAUDE.resolve(shim.clone()).program, shim);
         let package = dir.path().join("node_modules/@anthropic-ai/claude-code");
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(package.join("cli.js"), "").unwrap();
-        let exe = resolve(shim);
+        let exe = CLAUDE.resolve(shim);
         assert_eq!(exe.prefix.len(), 1);
         assert_eq!(PathBuf::from(&exe.prefix[0]), package.join("cli.js"));
     }
