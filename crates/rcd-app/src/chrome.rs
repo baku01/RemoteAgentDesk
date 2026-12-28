@@ -106,7 +106,10 @@ impl Workspace {
                             )
                             .id("title-screen-badge")
                             .occlude()
-                            .tooltip(tooltip("O computador remoto liberou controle da tela nesta sessão")),
+                            .tooltip(tooltip(
+                                "O computador remoto liberou a tela ao aceitar esta sessão. Ele pode retirar o acesso \
+                                 a qualquer momento, e versões antigas do app não avisam aqui.",
+                            )),
                         )
                     })
                     .when_some(access_badge, |d, mode| {
@@ -178,6 +181,7 @@ impl Workspace {
         let (machine, state): (String, &str) = match &self.connect {
             ConnectState::Connected(r) if r.closed.is_some() => (r.info.name.clone(), "Sessão encerrada"),
             ConnectState::Connected(r) if r.running => (r.info.name.clone(), "Claude trabalhando"),
+            ConnectState::Connected(r) if self.saving() => (r.info.name.clone(), "Salvando…"),
             ConnectState::Connected(r) => (r.info.name.clone(), "Conectado"),
             ConnectState::Connecting { .. } => (rcd_core::identity::machine_name(), "Conectando"),
             ConnectState::Idle { .. } => (rcd_core::identity::machine_name(), "Este computador"),

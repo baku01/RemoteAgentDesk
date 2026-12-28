@@ -99,6 +99,7 @@ impl Workspace {
     pub fn toggle_editor(&mut self, cx: &mut Context<Self>) {
         self.panels.editor = !self.panels.editor;
         self.panels.editor_shown += self.panels.editor as usize;
+        self.recheck_file(cx);
         cx.notify();
     }
 
@@ -178,14 +179,19 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            let field = if matches!(self.connect, ConnectState::Connected(_)) {
-                &self.composer
-            } else {
-                &self.id_field
-            };
-            field.update(cx, |f, _| f.focus(window));
-            cx.notify();
+            self.focus_field(window, cx);
         }
+    }
+
+    /// The screen's main field, for when nothing else has the focus.
+    pub(crate) fn focus_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = if matches!(self.connect, ConnectState::Connected(_)) {
+            &self.composer
+        } else {
+            &self.id_field
+        };
+        field.update(cx, |f, _| f.focus(window));
+        cx.notify();
     }
 
     fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
