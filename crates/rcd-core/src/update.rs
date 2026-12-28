@@ -284,21 +284,37 @@ pub mod macos {
     }
 
     /// A name the user chose stays. So does a link: the app it leads to would not be renamed.
-    fn rename_app(bundle: &Path, alone: impl FnOnce() -> bool, open: impl FnOnce(&Path) -> bool) -> bool {
+    /// `alone` gets how many times to look for another instance.
+    fn rename_app(bundle: &Path, alone: impl Fn(u32) -> bool, open: impl FnOnce(&Path) -> bool) -> bool {
         let old_name = bundle.file_name().is_some_and(|name| name == OLD_NAME);
         let folder = bundle.symlink_metadata().is_ok_and(|info| info.is_dir());
-        if !old_name || !folder || !alone() {
+        let renamed = bundle.with_file_name(NAME);
+        // What `rename_to_free` would refuse anyway, seen before waiting for another instance.
+        let possible = renamed.symlink_metadata().is_err() && bundle.parent().is_some_and(writable);
+        if !old_name || !folder || !possible || !alone(20) {
             return false;
         }
-        let renamed = bundle.with_file_name(NAME);
         if rename_to_free(bundle, &renamed).is_err() {
             return false;
         }
-        if open(&renamed) {
+        // Another one may have started from the old path just before the rename.
+        if alone(1) && open(&renamed) {
             return true;
         }
         let _ = rename_to_free(&renamed, bundle);
         false
+    }
+
+    fn writable(dir: &Path) -> bool {
+        extern "C" {
+            fn access(path: *const c_char, mode: c_int) -> c_int;
+        }
+        const W_OK: c_int = 2;
+
+        let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { access(dir.as_ptr(), W_OK) == 0 }
     }
 
     /// `std::fs::rename` would replace an empty folder. This fails if there is anything at `to`.
@@ -317,14 +333,17 @@ pub mod macos {
     }
 
     /// Another instance would be left with a path that is gone, unable to update or restart.
-    /// After an update the previous one may still be ending, so this waits a little.
-    fn only_instance() -> bool {
-        for _ in 0..20 {
+    /// After an update the previous one may still be ending, so this looks up to `tries`
+    /// times, a tenth of a second apart.
+    fn only_instance(tries: u32) -> bool {
+        for attempt in 0..tries {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             let Ok(listing) = processes() else { return false };
             if !another_open(&listing, std::process::id()) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
         false
     }
@@ -461,15 +480,19 @@ pub mod macos {
             panic!("nothing to open")
         }
 
+        fn no_wait(_: u32) -> bool {
+            panic!("nothing to wait for")
+        }
+
         #[test]
         fn the_old_name_becomes_the_current_one_and_opens_there() {
             let dir = tempfile::tempdir().unwrap();
             let old = app(dir.path(), OLD_NAME);
             let new = dir.path().join(NAME);
-            assert!(rename_app(&old, || true, |path| path == new && id(path) == OLD_NAME));
+            assert!(rename_app(&old, |_| true, |path| path == new && id(path) == OLD_NAME));
             assert_eq!(names(dir.path()), [NAME]);
             // The app opened from there has nothing left to do, so it never opens another.
-            assert!(!rename_app(&new, || true, never));
+            assert!(!rename_app(&new, no_wait, never));
             assert_eq!(names(dir.path()), [NAME]);
         }
 
@@ -477,14 +500,14 @@ pub mod macos {
         fn a_chosen_name_or_a_link_stays() {
             let dir = tempfile::tempdir().unwrap();
             for name in ["Meu RemoteClaudeDesk.app", "RemoteClaudeDesk 2.app", "remoteclaudedesk.app"] {
-                assert!(!rename_app(&app(dir.path(), name), || true, never));
+                assert!(!rename_app(&app(dir.path(), name), no_wait, never));
                 assert_eq!(names(dir.path()), [name]);
                 std::fs::remove_dir_all(dir.path().join(name)).unwrap();
             }
             let target = app(dir.path(), "Outro.app");
             let link = dir.path().join(OLD_NAME);
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(!rename_app(&link, || true, never));
+            assert!(!rename_app(&link, no_wait, never));
             assert_eq!(names(dir.path()), ["Outro.app", OLD_NAME]);
         }
 
@@ -493,17 +516,24 @@ pub mod macos {
             let dir = tempfile::tempdir().unwrap();
             let old = app(dir.path(), OLD_NAME);
             let new = app(dir.path(), NAME);
-            assert!(!rename_app(&old, || true, never));
+            assert!(!rename_app(&old, no_wait, never));
             assert_eq!(id(&old), OLD_NAME);
             assert_eq!(id(&new), NAME);
 
             // Nor an empty folder or a broken link.
             std::fs::remove_dir_all(&new).unwrap();
             std::fs::create_dir(&new).unwrap();
-            assert!(!rename_app(&old, || true, never));
+            assert!(!rename_app(&old, no_wait, never));
             std::fs::remove_dir(&new).unwrap();
             std::os::unix::fs::symlink(dir.path().join("gone"), &new).unwrap();
-            assert!(!rename_app(&old, || true, never));
+            assert!(!rename_app(&old, no_wait, never));
+            assert_eq!(names(dir.path()), [NAME, OLD_NAME]);
+            assert_eq!(id(&old), OLD_NAME);
+
+            // Nor what appears after the first look.
+            std::fs::remove_file(&new).unwrap();
+            let put_folder = |_: u32| std::fs::create_dir(&new).is_ok();
+            assert!(!rename_app(&old, put_folder, never));
             assert_eq!(names(dir.path()), [NAME, OLD_NAME]);
             assert_eq!(id(&old), OLD_NAME);
         }
@@ -516,7 +546,7 @@ pub mod macos {
             let old = app(dir.path(), OLD_NAME);
             let allow = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
             allow(0o555);
-            let moved = rename_app(&old, || true, |_| true);
+            let moved = rename_app(&old, no_wait, never);
             allow(0o755);
             assert!(!moved);
             assert_eq!(id(&old), OLD_NAME);
@@ -526,7 +556,7 @@ pub mod macos {
         fn failing_to_open_takes_the_name_back() {
             let dir = tempfile::tempdir().unwrap();
             let old = app(dir.path(), OLD_NAME);
-            assert!(!rename_app(&old, || true, |_| false));
+            assert!(!rename_app(&old, |_| true, |_| false));
             assert_eq!(names(dir.path()), [OLD_NAME]);
             assert_eq!(id(&old), OLD_NAME);
 
@@ -535,7 +565,7 @@ pub mod macos {
                 std::fs::create_dir(&old).unwrap();
                 false
             };
-            assert!(!rename_app(&old, || true, put_another));
+            assert!(!rename_app(&old, |_| true, put_another));
             assert_eq!(names(dir.path()), [NAME, OLD_NAME]);
             assert_eq!(id(&dir.path().join(NAME)), OLD_NAME);
         }
@@ -544,8 +574,18 @@ pub mod macos {
         fn another_instance_keeps_the_old_name() {
             let dir = tempfile::tempdir().unwrap();
             let old = app(dir.path(), OLD_NAME);
-            assert!(!rename_app(&old, || false, never));
+            assert!(!rename_app(&old, |_| false, never));
             assert_eq!(names(dir.path()), [OLD_NAME]);
+
+            // Also one that started just before the rename. That second look does not wait.
+            let started_meanwhile = |tries: u32| {
+                let renamed = names(dir.path()) == [NAME];
+                assert_eq!(renamed, tries == 1);
+                !renamed
+            };
+            assert!(!rename_app(&old, started_meanwhile, never));
+            assert_eq!(names(dir.path()), [OLD_NAME]);
+            assert_eq!(id(&old), OLD_NAME);
 
             let listing = "    1 /sbin/launchd\n  \
                            70 /Applications/RemoteClaudeDesk.app/Contents/MacOS/remote-claude-desk\n  \

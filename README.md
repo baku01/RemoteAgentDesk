@@ -49,8 +49,8 @@ posterior. Se algum estiver numa versão anterior, atualize pelo próprio app ne
 
 No macOS, um app instalado como `RemoteClaudeDesk.app` passa a se chamar `RemoteAgentDesk.app`
 sozinho ao abrir, se a pasta permitir e não houver outro com esse nome nem outra janela do app
-aberta. No Windows, você pode manter o nome antigo do `.exe`: renomeá-lo ou movê-lo pode exigir
-nova autorização do firewall.
+aberta. Atalho, script ou item de início com o caminho antigo precisa ser refeito. No Windows, você
+pode manter o nome antigo do `.exe`: renomeá-lo ou movê-lo pode exigir nova autorização do firewall.
 
 Baixe o `.zip` da sua plataforma na [última release](https://github.com/baku01/RemoteAgentDesk/releases/latest).
 
