@@ -77,6 +77,14 @@ pub trait Ellipsis: Styled + Sized {
 
 impl<T: Styled> Ellipsis for T {}
 
+pub fn line_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 linha".into()
+    } else {
+        format!("{count} linhas")
+    }
+}
+
 // -------------------------------------------------------------------------------------------
 // Controls
 
@@ -91,7 +99,7 @@ pub fn icon_button(id: impl Into<ElementId>, glyph: Icon, active: bool) -> State
         .size(px(24.))
         .rounded(px(5.))
         .cursor_pointer()
-        .when(active, |d| d.bg(color(theme::HOVER)))
+        .when(active, |d| d.bg(color(theme::HOVER)).border_1().border_color(color(theme::ACCENT)))
         .hover(|s| s.bg(color(theme::HOVER_STRONG)))
         .active(|s| s.bg(color(theme::SELECTED)))
         .child(icon(glyph, color(if active { theme::TEXT_BRIGHT } else { theme::MUTED })))
@@ -131,7 +139,7 @@ pub fn pulse_dot(id: impl Into<ElementId>, size: Pixels, c: u32) -> impl IntoEle
         Animation::new(Duration::from_millis(1800))
             .repeat()
             .with_easing(bounce(ease_in_out)),
-        |el, t| el.opacity(0.45 + 0.55 * t),
+        |el, t| el.opacity(0.75 + 0.25 * t),
     )
 }
 
@@ -151,7 +159,7 @@ pub fn action_button(
     variant: ButtonVariant,
 ) -> Stateful<Div> {
     let icon_color = match variant {
-        ButtonVariant::Primary | ButtonVariant::Danger => 0x1b1d22,
+        ButtonVariant::Primary | ButtonVariant::Danger => theme::BUTTON_INK,
         ButtonVariant::Warning => theme::YELLOW,
         ButtonVariant::Secondary => theme::MUTED,
     };
@@ -172,9 +180,9 @@ pub fn action_button(
         .map(|d| match variant {
             ButtonVariant::Primary => d
                 .bg(color(theme::ACCENT))
-                .text_color(color(0x1b1d22))
-                .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.75)),
+                .text_color(color(theme::BUTTON_INK))
+                .hover(|s| s.bg(color(theme::ACCENT_HOVER)))
+                .active(|s| s.bg(color(theme::ACCENT_PRESSED))),
             ButtonVariant::Secondary => d
                 .bg(color(theme::ELEVATED))
                 .border_1()
@@ -191,10 +199,10 @@ pub fn action_button(
                 .active(|s| s.bg(color(theme::SELECTED))),
             ButtonVariant::Danger => d
                 .bg(color(theme::RED))
-                .text_color(color(0x1b1d22))
+                .text_color(color(theme::BUTTON_INK))
                 .font_weight(FontWeight::SEMIBOLD)
-                .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.75)),
+                .hover(|s| s.bg(color(theme::RED_HOVER)))
+                .active(|s| s.bg(color(theme::RED_PRESSED))),
         })
         .when_some(glyph, |d, g| d.child(icon(g, color(icon_color)).size(px(13.))))
         .child(label.into())
@@ -233,7 +241,7 @@ pub fn toast(id: usize, message: SharedString, accent: u32) -> impl IntoElement 
             .rounded(px(8.))
             .bg(color(theme::ELEVATED))
             .border_1()
-            .border_color(color(theme::BORDER_STRONG))
+            .border_color(color(theme::BORDER_SUBTLE))
             .shadow_lg()
             .text_size(theme::UI_SMALL)
             .line_height(px(17.))
@@ -319,7 +327,11 @@ pub fn menu_item(id: impl Into<ElementId>, label: impl IntoElement, highlighted:
         .cursor_pointer()
         .text_color(color(theme::TEXT))
         .when(highlighted, |d| {
-            d.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT))
+            d.bg(color(theme::HOVER_STRONG))
+                .border_l_2()
+                .border_color(color(theme::ACCENT))
+                .pl(px(6.))
+                .text_color(color(theme::TEXT_BRIGHT))
         })
         .active(|s| s.bg(color(theme::SELECTED)))
         .child(div().flex_1().min_w_0().ellipsis().child(label))

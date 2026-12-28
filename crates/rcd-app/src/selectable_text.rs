@@ -5,14 +5,15 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity,
+    actions, div, point, prelude::*, px, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Element, ElementId, Entity,
     FocusHandle, Focusable, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, SharedString, Size, Style, TextAlign, TextRun, TextStyle, Window, WrappedLine,
 };
 
-use crate::text_field::{clamp_boundary, index_for_point, line_range_at, selection_rects, word_range_at};
+use crate::text_field::{clamp_boundary, index_for_point, line_range_at, selection_quads, selection_rects, word_range_at};
 use crate::theme::{self, color};
 
 actions!(selectable_text, [CopySelection, SelectAllBlock, ClearSelection]);
@@ -215,11 +216,13 @@ pub fn selection_key(parts: impl Hash) -> u64 {
     h.finish()
 }
 
+pub type Highlights = Rc<[(Range<usize>, HighlightStyle)]>;
+
 /// A read-only text element with full mouse selection, double/triple-click, and highlighting.
 pub struct SelectableText {
     id: u64,
     text: SharedString,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    highlights: Highlights,
     selection: Entity<TextSelection>,
     wrap: bool,
 }
@@ -229,14 +232,14 @@ impl SelectableText {
         Self {
             id,
             text: text.into(),
-            highlights: Vec::new(),
+            highlights: Rc::default(),
             selection,
             wrap: true,
         }
     }
 
-    pub fn with_highlights(mut self, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
-        self.highlights = highlights;
+    pub fn with_highlights(mut self, highlights: impl Into<Highlights>) -> Self {
+        self.highlights = highlights.into();
         self
     }
 
@@ -348,10 +351,9 @@ impl Element for SelectableText {
 
         let sel = self.selection.read(cx);
         let selections = if sel.active_id == Some(self.id) && !sel.range.is_empty() {
-            let sel_color = color(theme::SELECTION_BG).opacity(0.8);
             selection_rects(&lines, bounds, state.line_height, sel.range.clone(), Pixels::ZERO)
                 .into_iter()
-                .map(|r| fill(r, sel_color))
+                .flat_map(selection_quads)
                 .collect()
         } else {
             Vec::new()
@@ -403,7 +405,7 @@ impl Element for SelectableText {
         let id = self.id;
         let text = self.text.clone();
         let text_len = text.len();
-        let lines_rc = std::rc::Rc::new(lines);
+        let lines_rc = Rc::new(lines);
 
         {
             let selection = self.selection.clone();
@@ -467,7 +469,7 @@ pub(crate) fn compute_runs(text: &str, default_style: &TextStyle, highlights: &[
             runs.push(default_style.clone().to_run(start - ix));
         }
         if end > start {
-            let mut style = default_style.clone().highlight(*hl);
+            let mut style = default_style.clone().highlight(search_style(*hl));
             // Markdown's inline `code` (marked by its chip background) is set in the code font.
             if hl.background_color == Some(color(theme::INLINE_CODE_BG)) {
                 style.font_family = theme::code_family();
@@ -480,4 +482,37 @@ pub(crate) fn compute_runs(text: &str, default_style: &TextStyle, highlights: &[
         runs.push(default_style.clone().to_run(text.len() - ix));
     }
     runs
+}
+
+fn search_style(mut style: HighlightStyle) -> HighlightStyle {
+    let Some(bg) = style.background_color else { return style };
+    let active = bg == color(theme::MATCH_ACTIVE_BG);
+    if active || bg == color(theme::MATCH_BG) {
+        style.color = Some(color(theme::TEXT_BRIGHT));
+        style.underline = Some(gpui::UnderlineStyle {
+            thickness: px(if active { 2. } else { 1. }),
+            color: Some(color(theme::YELLOW)),
+            wavy: false,
+        });
+    }
+    style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_override_syntax_and_mark_the_current_result() {
+        for (bg, thickness) in [(theme::MATCH_BG, 1.), (theme::MATCH_ACTIVE_BG, 2.)] {
+            let hl = HighlightStyle {
+                color: Some(color(theme::COMMENT)),
+                background_color: Some(color(bg)),
+                ..Default::default()
+            };
+            let style = search_style(hl);
+            assert_eq!(style.color, Some(color(theme::TEXT_BRIGHT)));
+            assert_eq!(style.underline.unwrap().thickness, px(thickness));
+        }
+    }
 }

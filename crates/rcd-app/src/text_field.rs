@@ -998,10 +998,9 @@ impl Element for TextFieldElement {
         }
 
         let selections = if !is_placeholder && !selected.is_empty() {
-            let sel_color = color(theme::SELECTION_BG).opacity(if focused { 0.85 } else { 0.45 });
             selection_rects(&lines, bounds, line_height, selected, scroll_x)
                 .into_iter()
-                .map(|r| fill(r, sel_color))
+                .flat_map(selection_quads)
                 .collect()
         } else {
             Vec::new()
@@ -1178,6 +1177,13 @@ fn build_runs(text: &str, font: gpui::Font, text_color: gpui::Hsla, marked: Opti
         });
     }
     runs
+}
+
+pub(crate) fn selection_quads(bounds: Bounds<Pixels>) -> [PaintQuad; 2] {
+    [
+        fill(bounds, color(theme::SELECTION_BG)),
+        gpui::outline(bounds, color(theme::ACCENT_HOVER), gpui::BorderStyle::Solid),
+    ]
 }
 
 pub(crate) fn clamp_boundary(text: &str, mut index: usize) -> usize {
