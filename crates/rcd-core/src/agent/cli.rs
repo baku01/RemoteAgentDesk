@@ -577,24 +577,16 @@ impl<'a> Pending<'a> {
     }
 }
 
-/// Only independent file reads may bypass an earlier action. Screen reads also update
-/// shared state (element numbers and the last screenshot).
+/// File reads next to each other run together; nothing starts before an earlier action ends, so
+/// a read sees what the calls before it did. Screen reads count as actions: they update shared
+/// state (element numbers and the last screenshot).
 async fn next_result(pending: &mut [Pending<'_>]) -> (usize, Outcome) {
     std::future::poll_fn(|cx| {
-        let mut action = false;
-        let mut running = 0;
-        for (index, task) in pending.iter_mut().enumerate() {
-            if !matches!(task.call.name.as_str(), "read" | "list" | "grep" | "glob" | "xlsx_read") {
-                if action {
-                    continue;
-                }
-                action = true;
-            }
+        for (index, task) in pending.iter_mut().enumerate().take(MAX_CONCURRENT) {
             if let Poll::Ready(outcome) = std::future::Future::poll(task.future.as_mut(), cx) {
                 return Poll::Ready((index, outcome));
             }
-            running += 1;
-            if running == MAX_CONCURRENT {
+            if !matches!(task.call.name.as_str(), "read" | "list" | "grep" | "glob" | "xlsx_read") {
                 break;
             }
         }

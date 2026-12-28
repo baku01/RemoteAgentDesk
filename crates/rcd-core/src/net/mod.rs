@@ -733,6 +733,8 @@ impl Inner {
         }
         let mut status = self.status.subscribe();
         let mut previous = None;
+        // Nonces the socket already answers to, but that the host cannot have read yet.
+        let mut unpublished = Vec::new();
         loop {
             let network = local_ips();
             let ready = status.wait_for(|s| s.ready_for_knock(&network, started));
@@ -754,9 +756,7 @@ impl Inner {
                 let Some(tx) = waiters.get(&initial).cloned() else { return };
                 waiters.insert(nonce, tx);
                 drop(waiters);
-                if found.send(Found::NewKnock(Unregister(self.clone(), nonce))).is_err() {
-                    return;
-                }
+                unpublished.push(Unregister(self.clone(), nonce));
             }
             let Ok(value) = knock.encode(&self.identity) else { return };
             let t = Instant::now();
@@ -770,6 +770,11 @@ impl Inner {
             );
             if found.is_closed() {
                 return;
+            }
+            if result.is_ok() {
+                for registration in unpublished.drain(..) {
+                    let _ = found.send(Found::NewKnock(registration));
+                }
             }
             tokio::select! {
                 _ = found.closed() => return,

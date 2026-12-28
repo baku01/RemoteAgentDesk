@@ -9,8 +9,9 @@
 //!   Recording; those are only checked here, and asked for from the card's button, since
 //!   most hosts never allow screen control.
 //! - Windows: an inbound firewall rule, so LAN discovery and direct connections reach the app.
-//!   Windows asks on its own the first time the app listens; if that was dismissed, the rule
-//!   can be added with an administrator (UAC) prompt.
+//!   Windows asks on its own the first time the app listens. The rule can also be added with an
+//!   administrator (UAC) prompt; if dismissing the first question left rules that block UDP to
+//!   this program, the same prompt removes those. A block from a policy is only reported.
 
 /// Something the user has to allow, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum Action {
     OpenSettings(&'static str),
     /// Adds the Windows firewall rule (asks for administrator rights).
     AllowFirewall,
+    /// The same, then removes the local rules that block UDP to this program.
+    UnblockFirewall,
     /// macOS: shows the Accessibility and Screen Recording prompts, which also list the app in
     /// those settings pages.
     AllowScreenControl,
@@ -36,6 +39,7 @@ impl Action {
         match self {
             Action::OpenSettings(_) => "Abrir Ajustes",
             Action::AllowFirewall => "Permitir no firewall",
+            Action::UnblockFirewall => "Remover bloqueio e permitir",
             Action::AllowScreenControl => "Permitir",
         }
     }
@@ -78,10 +82,10 @@ pub fn run(action: Action) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        Action::AllowFirewall => {
+        Action::AllowFirewall | Action::UnblockFirewall => {
             #[cfg(windows)]
             {
-                windows::allow_firewall()
+                windows::allow_firewall(action == Action::UnblockFirewall)
             }
             #[cfg(not(windows))]
             {
@@ -119,12 +123,15 @@ fn open_url(url: &str) -> std::io::Result<()> {
 }
 
 #[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// From best to worst: the worst network and port decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Firewall {
     Allowed,
     Missing,
-    Blocked,
     Unknown,
+    /// Only by local rules for this program, which we can remove.
+    BlockedLocally,
+    Blocked,
 }
 
 #[cfg(any(windows, test))]
@@ -165,6 +172,7 @@ fn inbound_on(snapshot: &str, network: &str, exe: &str, port: u16) -> Firewall {
     };
     let mut scoped_allow = false;
     let mut scoped_block = false;
+    let mut local_block = false;
     let plain = |s: &str| -> String { s.chars().map(|c| if c.is_ascii() { c.to_ascii_lowercase() } else { '?' }).collect() };
     let exe = plain(exe);
     for rule in snapshot.lines() {
@@ -189,9 +197,13 @@ fn inbound_on(snapshot: &str, network: &str, exe: &str, port: u16) -> Firewall {
             Some("Allow") if scoped => scoped_allow = true,
             Some("Allow") => allowed = true,
             Some("Block") if scoped => scoped_block = true,
+            Some("Block") if field(rule, "Own=") == Some("True") => local_block = true,
             Some("Block") => return Firewall::Blocked,
             _ => return Firewall::Unknown,
         }
+    }
+    if local_block {
+        return Firewall::BlockedLocally;
     }
     match (allowed, scoped_allow, scoped_block) {
         (true, _, true) | (false, true, _) => Firewall::Unknown,
@@ -203,19 +215,12 @@ fn inbound_on(snapshot: &str, network: &str, exe: &str, port: u16) -> Firewall {
 
 #[cfg(any(windows, test))]
 fn firewall_state(snapshot: &str, exe: &str, ports: &[u16]) -> Firewall {
-    let mut result = None;
-    for network in snapshot.lines().filter(|line| line.starts_with("Network=")) {
-        for &port in ports {
-            match inbound_on(snapshot, network, exe, port) {
-                Firewall::Blocked => return Firewall::Blocked,
-                Firewall::Unknown => result = Some(Firewall::Unknown),
-                Firewall::Missing if result != Some(Firewall::Unknown) => result = Some(Firewall::Missing),
-                state if result.is_none() => result = Some(state),
-                _ => {}
-            }
-        }
-    }
-    result.unwrap_or(Firewall::Unknown)
+    snapshot
+        .lines()
+        .filter(|line| line.starts_with("Network="))
+        .flat_map(|network| ports.iter().map(move |&port| inbound_on(snapshot, network, exe, port)))
+        .max()
+        .unwrap_or(Firewall::Unknown)
 }
 
 #[cfg(any(windows, test))]
@@ -380,6 +385,7 @@ pub(crate) fn host_ports(session: u16, discovery: Option<u16>) {
 
 #[cfg(windows)]
 mod windows {
+    use std::ffi::{OsStr, OsString};
     use std::os::windows::process::CommandExt as _;
     use std::process::Command;
 
@@ -418,6 +424,9 @@ foreach ($rule in $rules) {
     $service = $rule | Get-NetFirewallServiceFilter
     if (!$service) { exit 1 }
     if ($service.Service -ne 'Any') { continue }
+    $app = $rule | Get-NetFirewallApplicationFilter
+    if (!$app) { exit 1 }
+    $own = $rule.PolicyStoreSourceType -eq 'Local' -and $app.Program -eq $env:RCD_FIREWALL_EXE
     $address = $rule | Get-NetFirewallAddressFilter
     $aliases = ($rule | Get-NetFirewallInterfaceFilter).InterfaceAlias
     $type = ($rule | Get-NetFirewallInterfaceTypeFilter).InterfaceType
@@ -427,8 +436,8 @@ foreach ($rule in $rules) {
     foreach ($net in $networks) {
         if ($aliases -notcontains 'Any' -and $aliases -notcontains $net.InterfaceAlias) { continue }
         if ($noLocalRules -contains $net.InterfaceIndex -and $rule.PolicyStoreSourceType -eq 'Local') { continue }
-        $line = 'App=Current|Dir=In|Active=TRUE|Action={0}|Profile={1}|Index={2}|LPort={3}|Scoped={4}'
-        $line -f $rule.Action, $rule.Profile, $net.InterfaceIndex, ($ports.LocalPort -join ','), $scoped
+        $line = 'App=Current|Dir=In|Active=TRUE|Action={0}|Profile={1}|Index={2}|LPort={3}|Scoped={4}|Own={5}'
+        $line -f $rule.Action, $rule.Profile, $net.InterfaceIndex, ($ports.LocalPort -join ','), $scoped, $own
     }
 }
 ";
@@ -459,6 +468,14 @@ foreach ($rule in $rules) {
                     .into(),
                 action: Some(Action::AllowFirewall),
             },
+            Firewall::BlockedLocally => Issue {
+                title: "Uma regra do firewall do Windows bloqueia este aplicativo".into(),
+                detail: "O Windows cria essa regra quando o aviso dele é cancelado. Ao confirmar como administrador, você \
+                         permitirá a entrada de UDP para este aplicativo em todas as redes, inclusive públicas, e removerá \
+                         as regras locais que bloqueiam a entrada de UDP deste aplicativo. As outras regras não mudam."
+                    .into(),
+                action: Some(Action::UnblockFirewall),
+            },
             Firewall::Blocked => Issue {
                 title: "O firewall do Windows restringe a entrada de UDP".into(),
                 detail: "Verifique as regras de bloqueio do RemoteAgentDesk e a política da rede em uso. \
@@ -477,16 +494,14 @@ foreach ($rule in $rules) {
 
     // Starting directly preserves the Win32 cancellation code even when PowerShell wraps
     // the exception. No command interpreter expands the executable path.
-    const ADD_RULE: &str = r"
+    const ELEVATE: &str = r"
 $ErrorActionPreference = 'Stop'
-$argsLine = 'advfirewall firewall add rule name=RemoteAgentDesk dir=in action=allow enable=yes profile=any protocol=UDP program='
-$argsLine += '{0}{1}{0}' -f [char]34, $env:RCD_FIREWALL_EXE
 try {
     $start = [System.Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = Join-Path $env:SystemRoot 'System32\netsh.exe'
+    $start.FileName = Join-Path $env:SystemRoot $env:RCD_ELEVATE_PROGRAM
     $start.UseShellExecute = $true
     $start.WindowStyle = 'Hidden'
-    $start.Arguments = $argsLine
+    $start.Arguments = $env:RCD_ELEVATE_ARGUMENTS
     $start.Verb = 'RunAs'
     $process = [System.Diagnostics.Process]::Start($start)
     if (!$process) { exit -1 }
@@ -502,18 +517,117 @@ try {
 }
 ";
 
-    pub fn allow_firewall() -> std::io::Result<()> {
-        firewall_result(powershell(ADD_RULE)?.status()?.code())
+    // Runs elevated, after `$exe = '...';`. It removes only what blocks UDP now, and allows first,
+    // so a failure up to there changes nothing. Rules go one by one: the cmdlets take an empty
+    // selection for every rule there is. Only the system's modules are loaded, and there are no
+    // double quotes, since this is one argument.
+    const UNBLOCK: &str = r"
+$ErrorActionPreference = 'Stop';
+try {
+    $env:PSModulePath = Join-Path $PSHOME 'Modules';
+    $blocks = @();
+    foreach ($filter in @(Get-NetFirewallApplicationFilter -PolicyStore PersistentStore)) {
+        if ($filter.Program -ne $exe) { continue };
+        $rule = $filter | Get-NetFirewallRule -PolicyStore PersistentStore;
+        if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Block') { continue };
+        $protocol = ($rule | Get-NetFirewallPortFilter).Protocol;
+        if (!$protocol) { exit 1 };
+        if ($protocol -in 'Any', 'UDP', '17') { $blocks += $rule };
+    };
+    $allow = @{ DisplayName = 'RemoteAgentDesk'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP' };
+    New-NetFirewallRule @allow -Profile Any -Program $exe -ErrorAction Stop | Out-Null;
+    foreach ($rule in $blocks) { Remove-NetFirewallRule -InputObject $rule -ErrorAction Stop };
+    exit 0;
+} catch { exit 1 }
+";
+
+    fn elevated(script: &str, program: &str, arguments: &OsStr) -> std::io::Result<Option<i32>> {
+        let mut command = powershell(script)?;
+        command.env("RCD_ELEVATE_PROGRAM", program).env("RCD_ELEVATE_ARGUMENTS", arguments);
+        Ok(command.status()?.code())
     }
 
-    #[test]
-    fn powershell_propagates_the_child_exit_code_without_elevation() {
-        let script = ADD_RULE
-            .replace("netsh.exe", "cmd.exe")
-            .replace("$start.Verb = 'RunAs'", "$start.Arguments = '/d /c exit 7'");
-        assert!(!script.contains("netsh") && !script.contains("RunAs"));
-        let status = powershell(&script).unwrap().status().unwrap();
-        assert_eq!(status.code(), Some(7));
+    fn unblock_script(exe: &str) -> String {
+        let mut quoted = String::new();
+        for c in exe.chars() {
+            // PowerShell also ends a string at a typographic quote. Doubled, each is itself.
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                quoted.push(c);
+            }
+            quoted.push(c);
+        }
+        format!("$exe = '{quoted}';{}", UNBLOCK.replace('\n', " "))
+    }
+
+    pub fn allow_firewall(unblock: bool) -> std::io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let code = if unblock {
+            let script = unblock_script(&exe.to_string_lossy());
+            let arguments = format!("-NoProfile -NonInteractive -Command \"{script}\"");
+            elevated(ELEVATE, r"System32\WindowsPowerShell\v1.0\powershell.exe", arguments.as_ref())
+        } else {
+            let mut arguments = OsString::from(
+                "advfirewall firewall add rule name=RemoteAgentDesk dir=in action=allow enable=yes profile=any protocol=UDP program=\"",
+            );
+            arguments.push(&exe);
+            arguments.push("\"");
+            elevated(ELEVATE, r"System32\netsh.exe", &arguments)
+        };
+        firewall_result(code?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn powershell_propagates_the_child_exit_code_without_elevation() {
+            let script = ELEVATE.replace("$start.Verb = 'RunAs'", "");
+            assert!(!script.contains("RunAs"));
+            let code = elevated(&script, r"System32\cmd.exe", "/d /c exit 7".as_ref());
+            assert_eq!(code.unwrap(), Some(7));
+        }
+
+        /// The elevated script against stand-ins for the firewall cmdlets, which it finds first.
+        #[test]
+        fn unblocking_allows_first_and_removes_only_what_blocks_udp_to_this_program() {
+            const EXE: &str = r"C:\João’s 'app'\RemoteAgentDesk.exe";
+            const CMDLETS: &str = r"
+function rule($Program, $Name, $Protocol, $Enabled = 'True', $Direction = 'Inbound', $Action = 'Block') {
+    $rule = @{ Name = $Name; Protocol = $Protocol; Enabled = $Enabled; Direction = $Direction; Action = $Action }
+    [pscustomobject]@{ Program = $Program; Rule = [pscustomobject]$rule }
+}
+function Get-NetFirewallApplicationFilter {
+    rule $exe udp UDP
+    rule $exe.ToUpper() number '17'
+    rule $exe any Any
+    rule $exe tcp TCP
+    rule $exe disabled UDP False
+    rule $exe out UDP True Outbound
+    rule $exe allowed UDP True Inbound Allow
+    rule C:\other.exe other UDP
+    rule Any everyone UDP
+    if ($env:RCD_TEST_FAIL -eq 'protocol') { rule $exe unreadable }
+}
+function Get-NetFirewallRule { process { $_.Rule } }
+function Get-NetFirewallPortFilter { process { if ($_.Protocol) { [pscustomobject]@{ Protocol = $_.Protocol } } } }
+function New-NetFirewallRule($Program, $Action) {
+    if ($env:RCD_TEST_FAIL -eq 'new') { throw 'refused' }
+    [Console]::WriteLine('new ' + ($Program -eq $exe) + ' ' + $Action)
+}
+function Remove-NetFirewallRule($InputObject) { [Console]::WriteLine('remove ' + $InputObject.Name) }
+";
+            let done = "new True Allow\nremove udp\nremove number\nremove any\n";
+            for (fail, code, expected) in [("", 0, done), ("new", 1, ""), ("protocol", 1, "")] {
+                let script = format!("{CMDLETS}{}", unblock_script(EXE));
+                assert!(!script.contains('"'));
+                let out = powershell(&script).unwrap().env("RCD_TEST_FAIL", fail).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), expected, "{out:?}");
+                assert_eq!(out.status.code(), Some(code), "{out:?}");
+            }
+            // ShellExecute may cut longer arguments.
+            assert!(unblock_script(&"x".repeat(260)).len() < 2000);
+        }
     }
 }
 
@@ -541,6 +655,16 @@ mod tests {
         assert_eq!(state(format!("{public}{allow}{discovery}")), Firewall::Missing);
         assert_eq!(state(format!("{private}{public}{all}")), Firewall::Allowed);
         assert_eq!(state(format!("{private}{public}{all}{blocked}")), Firewall::Blocked);
+        // Ours to remove, unless something else blocks too.
+        let own = format!("Own=True|{blocked}");
+        assert_eq!(state(format!("{private}{public}{all}{own}")), Firewall::BlockedLocally);
+        assert_eq!(state(format!("{private}{public}{own}")), Firewall::BlockedLocally);
+        assert_eq!(state(format!("{private}{public}{all}{own}{blocked}")), Firewall::Blocked);
+        assert_eq!(state(format!("{private}{all}{own}")), Firewall::Allowed);
+        assert_eq!(
+            state(format!("{private}Network=Public|Mode=BlockAll\n{all}{own}")),
+            Firewall::Blocked
+        );
         assert_eq!(state(format!("{private}{public}Index=1|{all}")), Firewall::Missing);
         assert_eq!(state(format!("{private}Scoped=True|{all}")), Firewall::Unknown);
         assert_eq!(state(String::new()), Firewall::Unknown);

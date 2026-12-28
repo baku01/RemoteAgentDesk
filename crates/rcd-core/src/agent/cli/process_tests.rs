@@ -170,7 +170,8 @@ async fn driver() {
     let mut agent = Agent::new(config.clone(), &host);
     let turn = agent.run_turn("first", &[], &runner, &tx);
     tokio::time::timeout(Duration::from_secs(15), turn).await.unwrap().unwrap();
-    let order = ["first", "read", "list", "drop read", "drop first", "second"];
+    // The reads overlap; the last one waits for both writes before it.
+    let order = ["read", "list", "first", "drop read", "drop first", "second", "list"];
     assert_eq!(*runner.log.lock().unwrap(), order);
     let mut finished = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -179,7 +180,7 @@ async fn driver() {
         }
     }
     finished.sort();
-    let expected = [("a", false), ("b", true), ("c", false), ("d", true)];
+    let expected = [("a", false), ("b", true), ("c", false), ("d", true), ("e", true)];
     assert_eq!(finished, expected.map(|(id, ok)| (id.to_string(), ok)));
     let entries = history::transcript(agent.messages());
     for (id, ok) in finished {
@@ -414,10 +415,11 @@ fn fake_cli() {
         return;
     }
     let calls = [
-        ("a", "write", json!({ "path": "first", "content": "" })),
-        ("b", "write", json!({ "path": "second", "content": "" })),
         ("c", "read", json!({ "path": "slow" })),
         ("d", "list", json!({})),
+        ("a", "write", json!({ "path": "first", "content": "" })),
+        ("b", "write", json!({ "path": "second", "content": "" })),
+        ("e", "list", json!({})),
     ];
     let mut blocks = Vec::new();
     for (id, name, input) in &calls {
@@ -431,16 +433,17 @@ fn fake_cli() {
                 "params": { "name": name, "arguments": input, "_meta": { "claudecode/toolUseId": id } } }),
         );
     }
-    mcp("ping", json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }));
+    mcp("ping", json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" }));
     let mut replies = [read(), read()];
     replies.sort_by_key(|r| r["response"]["request_id"].as_str().unwrap().to_string());
-    check_reply(&replies[0], "d", 3);
-    check_reply(&replies[1], "ping", 4);
-    let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 2 } });
+    check_reply(&replies[0], "d", 1);
+    check_reply(&replies[1], "ping", 7);
+    let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 0 } });
     mcp("stop", cancel);
     assert_eq!(read()["response"]["request_id"], "stop");
     send(json!({ "type": "control_cancel_request", "request_id": "a" }));
-    check_reply(&read(), "b", 1);
+    check_reply(&read(), "b", 3);
+    check_reply(&read(), "e", 4);
     send(json!({ "type": "result", "session_id": "old" }));
     mcp("idle", json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" }));
     check_reply(&read(), "idle", 5);

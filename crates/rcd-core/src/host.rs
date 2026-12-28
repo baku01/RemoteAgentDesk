@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use futures_util::{Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::net::{self, Node, PathKind};
 use crate::protocol::{read_frame, write_frame, HostInfo, Message, PROTOCOL_VERSION};
@@ -384,7 +384,7 @@ async fn session(
         allowed: screen_allowed.clone(),
         calls: HashMap::new(),
     };
-    let mut tasks = tokio::task::JoinSet::<(u64, tools::Reply)>::new();
+    let mut tasks = tokio::task::JoinSet::<tools::Reply>::new();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (terminal, terminal_rx) = mpsc::channel(PTY_WINDOW / PTY_CHUNK);
     let credits = pty_credit.then(|| Arc::new(Semaphore::new(PTY_WINDOW / PTY_CHUNK)));
@@ -415,7 +415,7 @@ async fn session(
                     let screen = screen.clone();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let task = tasks.spawn(tools::CANCELLED.scope(cancelled.clone(), async move {
-                        let reply = if op.is_screen() {
+                        if op.is_screen() {
                             let outcome = match crate::access::check(&op, access, &root) {
                                 Err(refusal) => Outcome::err(refusal),
                                 Ok(()) => match screen {
@@ -426,8 +426,7 @@ async fn session(
                             outcome.into()
                         } else {
                             tools::execute_request(op, &root, access).await
-                        };
-                        (id, reply)
+                        }
                     }));
                     running.calls.insert(id, Call { task, cancelled, activity_id, summary });
                 }
@@ -478,25 +477,20 @@ async fn session(
                 None => break "o controlador desconectou".to_string(),
                 Some(Err(e)) => break format!("conexão perdida: {e:#}"),
             },
-            Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => match result {
-                Ok((task_id, (id, reply))) => {
-                    if running.calls.get(&id).is_some_and(|call| call.task.id() == task_id) {
-                        let outcome = reply.outcome;
-                        let call = running.calls.remove(&id).unwrap();
-                        let state = if outcome.ok { ActivityState::Done } else { ActivityState::Failed };
-                        activity(call.activity_id, call.summary.clone(), state);
-                        let _ = out_tx.send(Message::Response {
-                            id,
-                            ok: outcome.ok,
-                            output: outcome.output,
-                            image: outcome.image,
-                            version: reply.version,
-                            unchanged: reply.unchanged,
-                        });
-                    }
+            Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                if let Some((id, call, reply)) = running.finish(result) {
+                    let outcome = reply.outcome;
+                    let state = if outcome.ok { ActivityState::Done } else { ActivityState::Failed };
+                    activity(call.activity_id, call.summary.clone(), state);
+                    let _ = out_tx.send(Message::Response {
+                        id,
+                        ok: outcome.ok,
+                        output: outcome.output,
+                        image: outcome.image,
+                        version: reply.version,
+                        unchanged: reply.unchanged,
+                    });
                 }
-                Err(e) if e.is_cancelled() => {}
-                Err(e) => break format!("falha na operação: {e}"),
             },
             _ = out_tx.closed() => break "conexão perdida ao enviar dados".into(),
             stream = conn.accept_bi(), if accepting => match stream {
@@ -557,6 +551,19 @@ struct SessionWork {
     calls: HashMap<u64, Call>,
 }
 
+impl SessionWork {
+    /// The call a task ran, with its reply: an error if the task panicked, which must not end the
+    /// session. `None` for a cancelled call, which nobody waits for any more.
+    fn finish(&mut self, result: Result<(tokio::task::Id, tools::Reply), JoinError>) -> Option<(u64, Call, tools::Reply)> {
+        let (task, reply) = match result {
+            Ok(done) => done,
+            Err(e) => (e.id(), Outcome::err(format!("the operation failed: {e}")).into()),
+        };
+        let id = *self.calls.iter().find(|(_, call)| call.task.id() == task)?.0;
+        Some((id, self.calls.remove(&id)?, reply))
+    }
+}
+
 impl Drop for SessionWork {
     fn drop(&mut self) {
         self.allowed.store(false, Ordering::SeqCst);
@@ -572,21 +579,35 @@ fn frames<R: AsyncRead + Unpin>(reader: R) -> impl Stream<Item = Result<Message>
     })
 }
 
+/// Sends the session's messages, control ones first. Terminal output already waiting goes out in
+/// one frame of up to `PTY_CHUNK`: a credit pays for a frame, and shells print in small pieces.
 async fn write_messages(
     mut wr: impl AsyncWrite + Unpin,
     mut control: mpsc::UnboundedReceiver<Message>,
     mut terminal: mpsc::Receiver<Message>,
     credits: Option<Arc<Semaphore>>,
 ) {
+    // Received but not sent: it waits for a credit, or did not fit in the frame before it.
+    let mut held = None;
     loop {
         let next = async {
-            let permit = match &credits {
-                Some(c) => Some(c.acquire().await.expect("credits stay open")),
-                None => None,
-            };
-            let msg = terminal.recv().await?;
-            if let (Message::PtyOutput { .. }, Some(permit)) = (&msg, permit) {
-                permit.forget();
+            if held.is_none() {
+                held = Some(terminal.recv().await?);
+            }
+            if let (Some(Message::PtyOutput { .. }), Some(credits)) = (&held, &credits) {
+                credits.acquire().await.expect("credits stay open").forget();
+            }
+            let mut msg = held.take()?;
+            if let Message::PtyOutput { data } = &mut msg {
+                while let Ok(more) = terminal.try_recv() {
+                    match more {
+                        Message::PtyOutput { data: more } if data.len() + more.len() <= PTY_CHUNK => data.extend(more),
+                        other => {
+                            held = Some(other);
+                            break;
+                        }
+                    }
+                }
             }
             Some(msg)
         };
@@ -700,6 +721,70 @@ mod tests {
         .await
         .unwrap();
         assert!(terminal.is_closed());
+    }
+
+    #[tokio::test]
+    async fn waiting_output_shares_a_frame_and_a_credit() {
+        for credits in [None, Some(Arc::new(Semaphore::new(3)))] {
+            let (wr, mut rd) = tokio::io::duplex(4 * PTY_CHUNK);
+            let (control, messages) = mpsc::unbounded_channel();
+            let (terminal, output) = mpsc::channel(PTY_WINDOW / PTY_CHUNK);
+            let out = |byte: u8, len: usize| Message::PtyOutput { data: vec![byte; len] };
+            let half = PTY_CHUNK / 2;
+            let exit = Message::PtyExit { code: Some(0) };
+            for msg in [out(1, half), out(1, half), out(2, 5), exit.clone(), out(3, 1), out(3, 2)] {
+                terminal.try_send(msg).unwrap();
+            }
+            let task = tokio::spawn(write_messages(wr, messages, output, credits.clone()));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                // In order, never over the limit, and never across a shell's exit.
+                for expected in [out(1, PTY_CHUNK), out(2, 5), exit, out(3, 3)] {
+                    assert_eq!(read_frame(&mut rd).await.unwrap(), Some(expected));
+                }
+                drop(control);
+                task.await.unwrap();
+            })
+            .await
+            .unwrap();
+            assert!(credits.is_none_or(|c| c.available_permits() == 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_answers_its_own_call_and_no_other() {
+        let mut tasks = tokio::task::JoinSet::<tools::Reply>::new();
+        let mut work = SessionWork {
+            allowed: Arc::new(AtomicBool::new(true)),
+            calls: HashMap::new(),
+        };
+        for id in 1..=3 {
+            let task = tasks.spawn(async move {
+                match id {
+                    1 => panic!("broken file"),
+                    2 => Outcome::ok("fine").into(),
+                    _ => std::future::pending().await,
+                }
+            });
+            let call = Call {
+                task,
+                cancelled: Arc::default(),
+                activity_id: id,
+                summary: "test".into(),
+            };
+            work.calls.insert(id, call);
+        }
+        drop(work.calls.remove(&3)); // cancelled
+        let mut answers = HashMap::new();
+        while let Some(result) = tasks.join_next_with_id().await {
+            if let Some((id, call, reply)) = work.finish(result) {
+                assert_eq!(call.activity_id, id);
+                answers.insert(id, reply.outcome);
+            }
+        }
+        assert_eq!(answers.len(), 2);
+        assert!(!answers[&1].ok && answers[&1].output.contains("broken file"));
+        assert_eq!(answers[&2], Outcome::ok("fine"));
+        assert!(work.calls.is_empty() && work.allowed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
