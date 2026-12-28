@@ -22,7 +22,7 @@ use rcd_core::identity::{self, recent_hosts, Identity};
 use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
 use rcd_core::protocol::{Access, HostInfo, Image, Op, DEFAULT_PORT, DISCOVERY_PORT};
 use rcd_core::tools::{Outcome, Reply};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::codex::{sentence, CodexLogin};
 use crate::editor::{EditorCloseFind, EditorCloseTab, EditorFind, FindState, Tab};
@@ -79,7 +79,8 @@ const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
 /// How long a toast stays on screen.
 const TOAST_TIME: Duration = Duration::from_millis(2100);
-/// How long quitting waits for a conversation being saved.
+/// How long quitting waits for the turn under way to stop and be saved. The Codex CLI's processes
+/// have a limit of their own after that (see `codex::quit`).
 const SAVE_WAIT: Duration = Duration::from_secs(3);
 /// Enter and Space decide nothing, and Tab chooses nothing, this soon after a request shows up or a
 /// key is typed: they were probably meant for the field the person was typing in.
@@ -207,6 +208,8 @@ pub struct Remote {
     pub turn_usage: Usage,
     pub turn_requests: u32,
     pub conversation_usage: Usage,
+    /// How many prompts were sent: the number of the last one.
+    prompts: u64,
     /// The last prompt, until its turn is saved.
     draft: Option<Draft>,
     /// The saved conversation this one is (see `history`), once its first turn ended.
@@ -225,6 +228,8 @@ impl Remote {
 
 /// What was in the composer, for when it is not sent after all (see `Update::Unsent`).
 struct Draft {
+    /// See `Remote::prompts`.
+    prompt: u64,
     /// Where the thread shows it.
     item: usize,
     text: String,
@@ -232,6 +237,12 @@ struct Draft {
 }
 
 impl Draft {
+    /// Takes the one of this prompt. A newer one stays: it can be sent while the turn before it is
+    /// still being saved.
+    fn take(draft: &mut Option<Self>, prompt: u64) -> Option<Self> {
+        draft.take_if(|draft| draft.prompt == prompt)
+    }
+
     /// Marks it in the thread. What it had goes back to the composer, if that is `free`.
     fn give_back(self, thread: &mut Thread, free: bool) -> Option<(String, Vec<Attachment>)> {
         thread.update(self.item, |item| {
@@ -252,6 +263,8 @@ fn holds_check(checked: Backend, running: bool, service: Option<Backend>) -> boo
 enum AgentCommand {
     Prompt {
         conversation: Generation,
+        /// See `Remote::prompts`.
+        prompt: u64,
         text: String,
         /// Attached to the prompt, ready for the API (see `rcd_core::images`).
         images: Vec<Image>,
@@ -279,11 +292,11 @@ enum Update {
     Agent(Generation, AgentEvent),
     TurnDone(Generation, Option<String>),
     Restored(Generation),
-    /// The conversation with this title was saved after a turn, or could not be. Boxed: the
-    /// largest variant.
-    Saved(Generation, String, Box<Result<SessionMeta, String>>),
-    /// The prompt was not sent, so the conversation is still with this service, if with any.
-    Unsent(Generation, Option<Backend>),
+    /// The conversation with this title was saved after the turn of this prompt, or could not be.
+    /// Boxed: the largest variant.
+    Saved(Generation, u64, String, Box<Result<SessionMeta, String>>),
+    /// This prompt was not sent, so the conversation is still with this service, if with any.
+    Unsent(Generation, u64, Option<Backend>),
 }
 
 pub struct Workspace {
@@ -548,7 +561,7 @@ impl Workspace {
         // Every way out of the app passes here, some after the window and this entity are gone.
         let saves = this.saves.clone();
         App::on_app_quit(cx, move |_| {
-            saves.wait(SAVE_WAIT);
+            saves.quit(SAVE_WAIT);
             rcd_core::agent::codex::quit();
             async {}
         })
@@ -645,17 +658,17 @@ impl Workspace {
                 }
                 self.check_if_held(cx);
             }
-            Update::Saved(id, title, result) => {
+            Update::Saved(id, prompt, title, result) => {
                 if let Some(remote) = self.remote_mut().filter(|_| current(id)) {
-                    remote.draft = None;
+                    Draft::take(&mut remote.draft, prompt);
                 }
                 self.on_saved(&title, *result, current(id), cx);
             }
-            Update::Unsent(id, service) if current(id) => {
-                if let Some(remote) = self.remote_mut() {
+            Update::Unsent(id, prompt, service) if current(id) => {
+                if let Some(remote) = self.remote_mut().filter(|remote| remote.prompts == prompt) {
                     remote.service = service;
                 }
-                self.give_back(cx);
+                self.give_back(prompt, cx);
                 // Something changed since the last check, such as the login.
                 self.check_service(cx);
             }
@@ -748,8 +761,7 @@ impl Workspace {
             // Searched for again: it may have been installed or updated since.
             config.target = Target::Codex(None);
         }
-        let turn = self.remote().map(|remote| (remote.running && !remote.restoring, remote.service));
-        self.check_after_turn = turn.is_some_and(|(running, service)| holds_check(config.backend, running, service));
+        self.check_after_turn = self.turn_holds_check(config.backend);
         if self.check_after_turn {
             cx.notify();
             return;
@@ -818,6 +830,12 @@ impl Workspace {
         self.check_service(cx);
     }
 
+    /// See `holds_check`.
+    pub(crate) fn turn_holds_check(&self, checked: Backend) -> bool {
+        let turn = self.remote().map(|remote| (remote.running && !remote.restoring, remote.service));
+        turn.is_some_and(|(running, service)| holds_check(checked, running, service))
+    }
+
     /// No turn is running anymore: checks now, if a check was waiting for that.
     fn check_if_held(&mut self, cx: &mut Context<Self>) {
         if self.check_after_turn {
@@ -825,19 +843,22 @@ impl Workspace {
         }
     }
 
-    /// A sign-in to a service ended. The conversation goes on with the account in use now.
+    /// A sign-in to a service ended. The next prompt goes with the account in use now; the turn under
+    /// way, if any, ends with its own.
     pub(crate) fn login_ended(&self) {
         if let Some(remote) = self.remote() {
             let _ = remote.agent.send(AgentCommand::Renew);
         }
     }
 
-    /// The last prompt was not sent: see `Draft`.
-    fn give_back(&mut self, cx: &mut Context<Self>) {
+    /// This prompt was not sent: see `Draft`.
+    fn give_back(&mut self, prompt: u64, cx: &mut Context<Self>) {
         let written = !self.composer.read(cx).text().trim().is_empty();
         let free = !written && self.attachments.is_empty() && self.attaching == 0;
         let Some(remote) = self.remote_mut() else { return };
-        let Some(draft) = remote.draft.take() else { return };
+        let Some(draft) = Draft::take(&mut remote.draft, prompt) else {
+            return;
+        };
         if let Some((text, attachments)) = draft.give_back(&mut remote.thread, free) {
             self.attachments = attachments;
             self.composer.update(cx, |f, cx| f.set_text(text, cx));
@@ -1054,10 +1075,11 @@ impl Workspace {
 
     pub fn restart_for_update(&mut self, cx: &mut Context<Self>) {
         // Before the new process starts, which reads the saved conversations.
-        self.saves.wait(SAVE_WAIT);
+        self.saves.quit(SAVE_WAIT);
         match rcd_core::update::restart() {
             Ok(()) => cx.quit(),
             Err(e) => {
+                self.saves.stay();
                 self.update = UpdateState::Failed(format!("reinício: {e:#}"));
                 cx.notify();
             }
@@ -1518,6 +1540,7 @@ impl Workspace {
             turn_usage: Usage::default(),
             turn_requests: 0,
             conversation_usage: Usage::default(),
+            prompts: 0,
             draft: None,
             session_id: None,
             transfers: Vec::new(),
@@ -1700,6 +1723,8 @@ impl Workspace {
         let Some(remote) = self.remote_mut() else { return };
         remote.author = author;
         remote.service = Some(config.backend);
+        remote.prompts += 1;
+        let prompt = remote.prompts;
         let item = remote.thread.len();
         remote.thread.push(ThreadItem::User {
             text: text.clone(),
@@ -1712,11 +1737,13 @@ impl Workspace {
         remote.turn_requests = 0;
         let _ = remote.agent.send(AgentCommand::Prompt {
             conversation,
+            prompt,
             text: text.clone(),
             images: attachments.iter().map(|a| a.image.clone()).collect(),
             config: Box::new(config),
         });
         remote.draft = Some(Draft {
+            prompt,
             item,
             text: text.clone(),
             attachments,
@@ -2115,13 +2142,14 @@ fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next
     SessionEvent::PtyOutput(data)
 }
 
-/// Counts the conversations being saved, so that quitting can wait for them.
+/// Counts the turns until each is saved, so that quitting can stop them and wait for that.
 #[derive(Clone, Default)]
 struct Saves {
     state: Arc<(Mutex<usize>, Condvar)>,
+    quitting: watch::Sender<bool>,
 }
 
-/// One save under way; it ends when this drops.
+/// One turn, or its save, under way; it ends when this drops.
 struct Saving(Saves);
 
 impl Saves {
@@ -2132,6 +2160,27 @@ impl Saves {
 
     fn pending(&self) -> bool {
         *self.state.0.lock().unwrap() > 0
+    }
+
+    /// Stops every turn, and blocks until they are saved, for `limit` at most. Whether they all were.
+    /// No other starts, until `stay`.
+    fn quit(&self, limit: Duration) -> bool {
+        self.quitting.send_replace(true);
+        self.wait(limit)
+    }
+
+    /// The app goes on after all.
+    fn stay(&self) {
+        self.quitting.send_replace(false);
+    }
+
+    fn leaving(&self) -> bool {
+        *self.quitting.borrow()
+    }
+
+    /// Returns only when the app quits.
+    async fn until_quit(&self) {
+        let _ = self.quitting.subscribe().wait_for(|quitting| *quitting).await;
     }
 
     /// Blocks until every save ends, for `limit` at most. Whether they all did.
@@ -2148,6 +2197,30 @@ impl Drop for Saving {
         *count.lock().unwrap() -= 1;
         ended.notify_all();
     }
+}
+
+/// Follows a turn until it ends, or until the user or quitting the app stops it, which drops it.
+/// Returns why it did not end well, if so, and whether the conversation starts over.
+async fn follow(
+    turn: impl std::future::Future<Output = anyhow::Result<()>>,
+    commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+    saves: &Saves,
+) -> (Option<String>, bool) {
+    let stopped = async {
+        loop {
+            match commands.recv().await {
+                Some(AgentCommand::Cancel) | None => return false,
+                Some(AgentCommand::Reset) => return true,
+                Some(_) => {}
+            }
+        }
+    };
+    let reset = tokio::select! {
+        result = turn => return (result.err().map(|e| format!("{e:#}")), false),
+        reset = stopped => reset,
+        _ = saves.until_quit() => false,
+    };
+    (Some("Interrompido.".into()), reset)
 }
 
 /// Runs the conversations of one remote session, and saves after every turn, whatever way the
@@ -2170,10 +2243,18 @@ async fn agent_loop(
             AgentCommand::Cancel => {}
             AgentCommand::Prompt {
                 conversation,
+                prompt,
                 text,
                 images,
                 config,
             } => {
+                // From here on, so that quitting waits for what the turn did to be saved.
+                let saving = saves.begin();
+                if saves.leaving() {
+                    let _ = updates.send(Update::TurnDone(conversation, Some("Interrompido.".into())));
+                    let _ = updates.send(Update::Unsent(conversation, prompt, chat.backend()));
+                    continue;
+                }
                 let started = match chat.prepare(*config, &text, images.len()) {
                     Ok(notice) => {
                         let spent = chat.meta().map(|meta| meta.usage).unwrap_or_default();
@@ -2199,26 +2280,10 @@ async fn agent_loop(
                         usage
                     })
                 };
-                let mut reset_after = false;
-                let error = tokio::select! {
-                    result = chat.run_turn(&text, &images, &session, &tx) => result.err().map(|e| format!("{e:#}")),
-                    _ = async {
-                        loop {
-                            match commands.recv().await {
-                                Some(AgentCommand::Cancel) | None => break,
-                                Some(AgentCommand::Reset) => {
-                                    reset_after = true;
-                                    break;
-                                }
-                                Some(_) => {}
-                            }
-                        }
-                    } => Some("Interrompido.".to_string()),
-                };
+                let turn = chat.run_turn(&text, &images, &session, &tx);
+                let (error, reset_after) = follow(turn, &mut commands, &saves).await;
                 drop(tx);
                 let usage = forward.await.unwrap_or_default();
-                // Before the turn looks finished: whoever quits right then waits for this save.
-                let saving = saves.begin();
                 let completed = error.is_none();
                 // Let the UI finish the turn now. Keep saves ordered before the next command.
                 let closed = updates.send(Update::TurnDone(conversation, error)).is_err();
@@ -2231,9 +2296,9 @@ async fn agent_loop(
                 let _ = updates.send(match saved {
                     Some(saved) => {
                         let title = chat.meta().map(|meta| meta.title.clone()).unwrap_or_default();
-                        Update::Saved(conversation, title, Box::new(saved))
+                        Update::Saved(conversation, prompt, title, Box::new(saved))
                     }
-                    None => Update::Unsent(conversation, chat.backend()),
+                    None => Update::Unsent(conversation, prompt, chat.backend()),
                 });
                 if reset_after {
                     chat.clear();
@@ -2841,6 +2906,54 @@ mod tests {
     }
 
     #[test]
+    fn quitting_stops_the_turn_and_waits_for_its_save() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let saves = Saves::default();
+        let (_commands, mut received) = mpsc::unbounded_channel();
+        let (started, running) = std::sync::mpsc::channel();
+        let turns = saves.clone();
+        let turn = runtime.spawn(async move {
+            let saving = turns.begin();
+            let turn = async move {
+                started.send(()).unwrap();
+                std::future::pending().await
+            };
+            let ended = follow(turn, &mut received, &turns).await;
+            // The save.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(saving);
+            ended
+        });
+        running.recv().unwrap();
+        assert!(!saves.wait(Duration::from_millis(1)), "waiting alone stops nothing");
+        assert!(saves.quit(Duration::from_secs(30)));
+        assert!(saves.leaving());
+        assert_eq!(runtime.block_on(turn).unwrap(), (Some("Interrompido.".into()), false));
+        saves.stay();
+        assert!(!saves.leaving());
+    }
+
+    #[test]
+    fn a_turn_ends_by_itself_or_by_the_user() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let saves = Saves::default();
+        let stopped = Some("Interrompido.".to_string());
+        for (command, reset) in [(AgentCommand::Cancel, false), (AgentCommand::Reset, true)] {
+            let (commands, mut received) = mpsc::unbounded_channel();
+            // Signing in stops nothing.
+            for command in [AgentCommand::Renew, command] {
+                assert!(commands.send(command).is_ok());
+            }
+            let ended = runtime.block_on(follow(std::future::pending(), &mut received, &saves));
+            assert_eq!(ended, (stopped.clone(), reset));
+        }
+        let (_commands, mut received) = mpsc::unbounded_channel();
+        let failed = std::future::ready(Err(anyhow::anyhow!("sem rede")));
+        let ended = runtime.block_on(follow(failed, &mut received, &saves));
+        assert_eq!(ended, (Some("sem rede".into()), false));
+    }
+
+    #[test]
     fn a_prompt_that_was_not_sent_goes_back_to_an_empty_composer() {
         let image = Image {
             media_type: "image/png".into(),
@@ -2864,11 +2977,15 @@ mod tests {
             }
             let text = "falta entrar na conta".to_string();
             thread.push(ThreadItem::Notice { text, error: true });
-            let draft = Draft {
+            let mut draft = Some(Draft {
+                prompt: 2,
                 item: 1,
                 text: "agora".into(),
                 attachments: vec![attachment.clone()],
-            };
+            });
+            // The turn before it was saved only now.
+            assert!(Draft::take(&mut draft, 1).is_none());
+            let draft = Draft::take(&mut draft, 2).unwrap();
             let back = draft.give_back(&mut thread, free);
             let back = back.map(|(text, attachments)| (text, attachments[0].name.clone()));
             assert_eq!(back, free.then(|| ("agora".into(), "tela.png".into())));

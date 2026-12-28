@@ -54,6 +54,7 @@ impl Fake {
             reply: Duration::from_secs(30),
             interrupt: Duration::from_secs(10),
             exit: Duration::from_secs(10),
+            refused: Duration::from_secs(10),
             tool: Duration::from_secs(30),
         };
         let fake = Self { dir, codex };
@@ -93,11 +94,22 @@ impl Fake {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), closed).await.expect("still running");
+        tokio::time::timeout(Duration::from_secs(60), closed).await.expect("still running");
+    }
+
+    /// Waits for it to have a descendant.
+    pub async fn beating(&self) {
+        let beating = async {
+            while !self.dir.path().join(BEAT).exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), beating).await.expect("never started");
     }
 
     /// Waits for the descendant it started to be gone.
     pub async fn quiet(&self) {
+        self.beating().await;
         let beats = || std::fs::metadata(self.dir.path().join(BEAT)).unwrap().len();
         let quiet = async {
             loop {

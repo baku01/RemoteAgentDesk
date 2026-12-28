@@ -32,6 +32,8 @@ struct Host {
     log: Mutex<Vec<String>>,
     /// Something that never ends has started.
     stuck: Notify,
+    /// Ends what is held.
+    release: Notify,
     screen_revoked: bool,
 }
 
@@ -54,7 +56,7 @@ impl Drop for Stuck<'_> {
 }
 
 impl ToolRunner for Host {
-    /// Listing `stuck` never ends; reading gives a picture.
+    /// Listing `stuck` never ends, and `held` when told to; reading gives a picture.
     fn run(&self, op: Op) -> BoxFuture<'_, anyhow::Result<Outcome>> {
         Box::pin(async move {
             self.note(op.summary());
@@ -64,6 +66,10 @@ impl ToolRunner for Host {
                     let _guard = Stuck(self);
                     self.stuck.notify_one();
                     std::future::pending::<()>().await;
+                }
+                Op::List { path } if path == "held" => {
+                    self.stuck.notify_one();
+                    self.release.notified().await;
                 }
                 Op::Read { .. } => outcome.image = Some(png()),
                 _ => {}
@@ -153,6 +159,20 @@ impl Session {
             ended = turn => panic!("it ended by itself: {ended:?}"),
             _ = self.host.stuck.notified() => {}
         }
+    }
+
+    /// A turn during which someone signs in as `user`, in another process, while a tool is held.
+    async fn send_and_sign_in(&mut self, text: &str, user: &str, turns: Vec<Vec<Value>>) -> anyhow::Result<()> {
+        let (fake, host) = (&self.fake, &self.host);
+        let signing_in = async {
+            host.stuck.notified().await;
+            sign_in(fake, user, turns).await;
+            host.release.notify_one();
+        };
+        let prompt = prompt(text);
+        let turn = self.conversation.run_turn(prompt, &mut self.messages, host, &self.events);
+        let both = async { tokio::join!(turn, signing_in).0 };
+        tokio::time::timeout(Duration::from_secs(60), both).await.expect("it never ended")
     }
 
     /// Stops the turn once the fake was asked this so many times, before anything is sent.
@@ -440,6 +460,21 @@ async fn calls_that_are_not_ours_are_refused() {
 }
 
 #[tokio::test]
+async fn asking_to_act_here_leaves_it_little_time() {
+    // It hears nothing more, nor quits.
+    let params = json!({ "threadId": "thread-1", "turnId": "turn-1", "itemId": "x" });
+    let request = json!({ "send": { "id": "rpc-1", "method": "execCommandApproval", "params": params } });
+    let steps = vec![json!({ "beat": true }), request, json!({ "hang": true })];
+    let mut fake = Fake::new(json!({ "turn/start": [turn(steps)] }));
+    // Longer than `quiet` waits.
+    fake.codex.limits.exit = Limits::default().exit;
+    fake.codex.limits.refused = Limits::default().refused;
+    let mut session = Session::with(fake);
+    assert_eq!(session.refused("olá").await, breach("execCommandApproval"));
+    session.fake.quiet().await;
+}
+
+#[tokio::test]
 async fn its_own_tools_get_it_killed() {
     for kind in ["commandExecution", "fileChange", "mcpToolCall", "webSearch", "collabAgentToolCall"] {
         // Even in a thread that is not ours.
@@ -630,7 +665,26 @@ fn account_updated(mode: Value) -> Value {
 }
 
 #[tokio::test]
-async fn an_account_that_changes_during_a_turn_ends_it() {
+async fn signing_in_does_not_stop_the_turn_under_way() {
+    let mut session = Session::new(json!({
+        "turn/start": [turn(vec![list("rpc-1", "call-1", "held")])],
+        "reply:rpc-1": [[list("rpc-2", "call-2", "b")]],
+        "reply:rpc-2": [[done("turn-1")]],
+    }));
+    let next = vec![saying("turn-1", "Olá.")];
+    session.send_and_sign_in("um", "bia", next).await.unwrap();
+    assert_eq!(session.host.log(), ["list held", "list b"]);
+    assert!(session.notices().is_empty());
+    assert_eq!(session.fake.received("thread/start").len(), 1);
+
+    session.send(prompt("dois")).await.unwrap();
+    assert_eq!(session.notices(), ["A conversa continua na conta bia@example.com."]);
+    assert_eq!(session.fake.received("thread/start").len(), 2);
+}
+
+/// Unlike a sign-in in the app, which is in another process.
+#[tokio::test]
+async fn a_turn_ends_if_its_own_process_changes_account() {
     let usual = json!({ "result": usual("account/read") });
     let accounts = json!([[usual], [account("bia")]]);
     let steps = |mode: Value| turn(vec![account_updated(mode), list("rpc-1", "call-1", "a")]);
