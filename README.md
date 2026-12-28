@@ -170,7 +170,8 @@ disponível, o app mostra o motivo e não envia nada a outro.
 
 Trocar de serviço no meio de uma conversa a continua em uma **cópia**, sem perguntar. O novo serviço
 recebe o texto anterior, sem as imagens, e a conversa original fica salva como estava. Entre o Claude
-Code CLI e a API da Anthropic também é assim.
+Code CLI e a API da Anthropic a cópia guarda todas as mensagens: a API recebe todas, com as imagens, e
+o CLI recebe em texto só a parte mais recente, o que o app avisa.
 
 **Claude Code CLI** (padrão) usa o `claude` instalado no seu computador, com o login ou provedor
 configurado no CLI. A integração segue a do Claude Agent SDK e do T3 Code:
@@ -183,7 +184,9 @@ configurado no CLI. A integração segue a do Claude Agent SDK e do T3 Code:
   CLAUDE.md e as skills do seu computador. Tudo isso descreve a sua máquina, não a remota.
 - **Streaming:** texto, raciocínio e consumo chegam à thread enquanto o modelo escreve.
 - **Sessão:** o CLI guarda a conversa numa sessão própria. O ID dessa sessão é salvo com a
-  conversa, então **Retomar** continua de onde parou.
+  conversa, então **Retomar** continua de onde parou. Uma conversa de versão anterior continua numa
+  ramificação (`--fork-session`), e a sessão original fica como estava. Até a primeira resposta
+  completa ali, vai junto o texto recente da conversa, que pode ter mensagens que a sessão não tem.
 - **Parar** encerra o processo. A próxima mensagem tenta continuar a mesma sessão (`--resume`).
 
 O CLI deixa de herdar `ANTHROPIC_API_KEY`, `ANTHROPIC_PROFILE`, `CLAUDE_CODE_OAUTH_TOKEN`,
@@ -227,7 +230,8 @@ conta nos limites do plano da conta, não numa chave de API.
 - **Cobrança:** por token, na conta da chave, separada da assinatura do ChatGPT. O app mostra os
   tokens, não o preço. Cada pedido leva a conversa inteira, então conversas longas gastam mais, e em
   alguns modelos um pedido com mais de 272 mil tokens de entrada tem preço maior. Os resultados de
-  ferramentas têm o mesmo corte de 50 mil unidades, mas as imagens antigas não são removidas.
+  ferramentas têm o mesmo corte de 50 mil unidades. Quando as imagens de ferramentas passam de 100 ou
+  de 24 MB, as mais antigas viram uma nota, num lote só, e ficam até 25 ou 8 MB.
 - **Chave:** cole-a na tela inicial. Ela fica no cofre do sistema (app Chaves no macOS, Gerenciador
   de Credenciais no Windows), nunca num arquivo do app. Se o cofre não estiver disponível, a chave
   vale só até fechar o app, e a tela inicial avisa. Sem chave salva, vale `OPENAI_API_KEY`.
@@ -330,7 +334,11 @@ Toda conversa é salva ao fim de cada turno, mesmo interrompido ou com erro, em
 tokens) e `snapshot-<revisão>.json` (as mensagens, com as imagens, e o estado próprio do serviço). Os
 arquivos são gravados ao lado e renomeados por cima, com permissão só do seu usuário. Conversas de
 versões anteriores (`messages.json`) continuam abrindo. Ao continuar uma delas, o app grava uma
-conversa nova e mantém a antiga.
+conversa nova e mantém a antiga. Uma conversa grande demais para o arquivo (256 MB) é salva sem as
+imagens de ferramentas mais antigas.
+
+Se você voltar para uma versão anterior do app, as conversas salvas no formato novo não abrem nela.
+Nada se perde: elas voltam ao atualizar. A chave da Anthropic continua valendo nas duas.
 
 Na tela inicial, **Conversas salvas** lista as mais recentes. Clicar abre a conversa para leitura,
 sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, a IA continua de onde

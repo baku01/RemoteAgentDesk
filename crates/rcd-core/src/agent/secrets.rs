@@ -155,6 +155,11 @@ impl OpenAiKey {
         self.failure
     }
 
+    /// There is no key here, but the store may have one by now: it was locked, or refused.
+    pub fn is_missing(&self) -> bool {
+        self.key.is_none()
+    }
+
     /// The key to use and where it comes from. `OPENAI_API_KEY` is for when there is no other.
     pub fn in_use(&self) -> Result<Option<(Secret, KeySource)>, VaultError> {
         self.resolve(|name| std::env::var(name).ok())

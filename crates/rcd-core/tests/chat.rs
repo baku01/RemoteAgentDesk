@@ -391,6 +391,20 @@ async fn an_old_conversation_goes_on_with_the_service_in_use() {
     assert_eq!(body["messages"][1], old.messages[1]);
     assert_eq!(chat.meta().unwrap().turns, old.index.meta.turns + 1);
 
+    // With the CLI too, from its own session, which stays with the old one.
+    let mut chat = reopened(old.clone());
+    let cli = chosen(Backend::ClaudeCode, &OpenAiKey::default());
+    assert_eq!(chat.prepare(cli.clone(), "continue", 0).unwrap(), None);
+    let meta = chat.save(root.path(), &Usage::default(), false).await.unwrap().unwrap();
+    let forked = snapshot::open_in(root.path(), &meta.id).unwrap();
+    assert_eq!(forked.index.meta.cli_session, old.index.meta.cli_session);
+    assert!(forked.index.fork_session && meta.cli_session.is_some());
+    // Without a session, the user is told what does not go.
+    let mut lost = old.clone();
+    lost.index.meta.cli_session = None;
+    let told = reopened(lost).prepare(cli, "continue", 0).unwrap().unwrap();
+    assert!(told.contains("em texto") && told.contains("sem imagens"), "{told}");
+
     // With another it is a copy, as any other conversation.
     let (url, mut requests) = fake_api(vec![openai_answer(json!([message("Olá.")]))]).await;
     let mut chat = reopened(old);
@@ -405,6 +419,39 @@ async fn an_old_conversation_goes_on_with_the_service_in_use() {
 
     assert!(host.ops.lock().unwrap().is_empty());
     assert_eq!(files(&root.path().join(LEGACY)), before);
+}
+
+#[tokio::test]
+async fn between_the_claude_services_every_message_goes() {
+    let root = legacy();
+    let old = snapshot::open_in(root.path(), LEGACY).unwrap();
+    let messages = old.messages.clone();
+    let mut api = old.upgrade(Backend::Anthropic, None).unwrap();
+    snapshot::save_in(root.path(), &mut api.index, &messages, &Native::Anthropic).unwrap();
+    let before = files(&root.path().join(&api.index.meta.id));
+
+    // The CLI only takes text, and the user is told so. The app still has it all.
+    let mut chat = reopened(api.clone());
+    let config = chosen(Backend::ClaudeCode, &OpenAiKey::default());
+    let told = chat.prepare(config, "e agora?", 0).unwrap().unwrap();
+    assert!(told.contains("cópia no Claude Code CLI") && told.contains("sem imagens"), "{told}");
+    chat.save(root.path(), &Usage::default(), false).await.unwrap().unwrap();
+    let cli = snapshot::open_in(root.path(), &id(&chat)).unwrap();
+    assert_eq!((&cli.messages, &cli.native), (&messages, &Some(Native::ClaudeCode)));
+    assert_eq!(cli.index.parent_id.as_ref(), Some(&api.index.meta.id));
+
+    // And the API gets it all, the images included.
+    let (url, mut requests) = fake_api(vec![anthropic_answer("Continuo.")]).await;
+    let config = at(&url, chosen(Backend::Anthropic, &OpenAiKey::default()));
+    let mut chat = reopened(cli.clone());
+    let told = turn(&mut chat, config, "e você?", &Host::default(), root.path()).await.unwrap();
+    assert!(told.ends_with("na API da Anthropic, com todas as mensagens anteriores."), "{told}");
+    let (_, body) = requests.recv().await.unwrap();
+    assert_eq!(body["messages"][0]["content"][0], messages[0]["content"][0], "the user's image");
+    assert_eq!(body["messages"][1], messages[1]);
+    assert_eq!(chat.meta().unwrap().turns, cli.index.meta.turns + 1);
+    assert_ne!(id(&chat), cli.index.meta.id);
+    assert_eq!(files(&root.path().join(&api.index.meta.id)), before);
 }
 
 #[tokio::test]
@@ -439,6 +486,7 @@ async fn the_model_is_told_of_a_part_that_was_lost() {
 
     let saved = snapshot::open_in(root.path(), &id(&chat)).unwrap();
     assert!(saved.recovered);
+    let mut copied = reopened(saved.clone());
     let mut chat = reopened(saved);
     turn(&mut chat, config, "terceiro", &host, root.path()).await;
     let bodies: Vec<Value> = std::iter::from_fn(|| requests.try_recv().ok()).map(|(_, body)| body).collect();
@@ -457,6 +505,56 @@ async fn the_model_is_told_of_a_part_that_was_lost() {
     let said = |text: &str| Entry::Assistant(text.into());
     let expected = [user("primeiro"), said("um"), user("terceiro"), said("três")];
     assert_eq!(transcript(&saved.messages), expected);
+
+    // The gap is there for another service too.
+    let (url, mut requests) = fake_api(vec![anthropic_answer("quatro")]).await;
+    let config = at(&url, chosen(Backend::Anthropic, &OpenAiKey::default()));
+    turn(&mut copied, config, "terceiro", &host, root.path()).await.unwrap();
+    let (_, body) = requests.recv().await.unwrap();
+    let sent = body["messages"].to_string();
+    assert!(sent.contains("could not read the last saved part"), "{sent}");
+    assert!(sent.contains("primeiro"), "{sent}");
+}
+
+#[tokio::test]
+async fn every_service_is_told_once_of_a_part_that_was_lost() {
+    let replies = ["um", "dois", "três", "cinco"].map(|text| openai_answer(json!([message(text)])));
+    let (openai_url, mut openai_requests) = fake_api(replies.to_vec()).await;
+    let replies = ["quatro", "seis", "sete"].map(anthropic_answer);
+    let (anthropic_url, mut anthropic_requests) = fake_api(replies.to_vec()).await;
+    let openai = at(&openai_url, chosen(Backend::OpenAi, &with_key()));
+    let anthropic = at(&anthropic_url, chosen(Backend::Anthropic, &OpenAiKey::default()));
+    let root = tempfile::tempdir().unwrap();
+    let host = Host::default();
+    let mut chat = Chat::new(info());
+    turn(&mut chat, openai.clone(), "primeiro", &host, root.path()).await;
+    turn(&mut chat, openai.clone(), "segundo", &host, root.path()).await;
+    std::fs::write(root.path().join(id(&chat)).join("snapshot-2.json"), "{").unwrap();
+
+    // The gap is an old one by the time the service changes, and changes back.
+    let mut chat = reopened(snapshot::open_in(root.path(), &id(&chat)).unwrap());
+    turn(&mut chat, openai.clone(), "terceiro", &host, root.path()).await;
+    turn(&mut chat, anthropic.clone(), "quarto", &host, root.path()).await.unwrap();
+    turn(&mut chat, openai, "quinto", &host, root.path()).await.unwrap();
+    // So it is in another run of the app.
+    let mut chat = reopened(snapshot::open_in(root.path(), &id(&chat)).unwrap());
+    turn(&mut chat, anthropic.clone(), "sexto", &host, root.path()).await.unwrap();
+
+    // Among the Claude services the note goes with the messages, and is not repeated.
+    let config = chosen(Backend::ClaudeCode, &OpenAiKey::default());
+    chat.prepare(config, "e agora?", 0).unwrap().unwrap();
+    chat.save(root.path(), &Usage::default(), false).await.unwrap().unwrap();
+    turn(&mut chat, anthropic, "sétimo", &host, root.path()).await.unwrap();
+
+    let told = |body: &Value| body.to_string().matches("could not read the last saved part").count();
+    let openai: Vec<usize> = std::iter::from_fn(|| openai_requests.try_recv().ok())
+        .map(|(_, body)| told(&body["input"]))
+        .collect();
+    assert_eq!(openai, [0, 0, 1, 1]);
+    let anthropic: Vec<usize> = std::iter::from_fn(|| anthropic_requests.try_recv().ok())
+        .map(|(_, body)| told(&body["messages"]))
+        .collect();
+    assert_eq!(anthropic, [1, 1, 1]);
 }
 
 #[tokio::test]
@@ -504,6 +602,8 @@ async fn without_the_store_a_key_lasts_until_the_app_closes() {
 
     // What cannot be a key is refused, not kept.
     assert_eq!(OpenAiKey::save(&vault, "two words"), Err(VaultError::InvalidKey));
+    // Only a key that is not here is worth looking for again.
+    assert!(OpenAiKey::read(&vault).is_missing() && !key.is_missing());
     // Out of the app even when the store does not answer.
     assert_eq!(OpenAiKey::remove(&vault).failure(), Some(VaultError::Unavailable(-25291)));
     let vault = FakeVault::default();

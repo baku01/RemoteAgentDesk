@@ -58,6 +58,23 @@ fn with_model(mut models: Vec<ModelInfo>, id: &str) -> Vec<ModelInfo> {
     models
 }
 
+/// Told when a saved conversation is taken up again, before anything is sent.
+fn restored_notice(saved: &Conversation, backend: Backend, host: &HostInfo) -> String {
+    let mut text = format!("Conversa retomada: {}", saved.index.meta.title);
+    if saved.recovered {
+        text.push_str(". A última parte salva não pôde ser lida: ela continua do trecho anterior.");
+    }
+    match saved.resume(backend, host) {
+        Resume::Copy { clean: true } => text
+            .push_str(". A pasta de trabalho do computador remoto mudou: a próxima mensagem começa uma conversa nova, sem este histórico."),
+        Resume::Copy { clean: false } => {
+            text.push_str(&format!(". A próxima mensagem continua n{}, em uma cópia.", backend.service()));
+        }
+        Resume::Continue { .. } | Resume::Reconstruct { .. } | Resume::ConfirmLegacy => {}
+    }
+    text
+}
+
 const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
 /// How long a toast stays on screen.
@@ -791,6 +808,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The same, when the user asks for it: an OpenAI key that is not at hand is looked for in the
+    /// store again. The automatic checks do not, since the system may ask something each time.
+    pub fn recheck_service(&mut self, cx: &mut Context<Self>) {
+        let openai = self.agent_config().backend == Backend::OpenAi;
+        if openai && !self.vault_busy && self.openai_key.as_ref().is_some_and(OpenAiKey::is_missing) {
+            self.openai_key = None;
+        }
+        self.check_service(cx);
+    }
+
     /// No turn is running anymore: checks now, if a check was waiting for that.
     fn check_if_held(&mut self, cx: &mut Context<Self>) {
         if self.check_after_turn {
@@ -896,8 +923,11 @@ impl Workspace {
                 match result {
                     Ok(Ok(key)) => {
                         if let Some((done, failed)) = feedback {
-                            this.editing_api_key = false;
-                            this.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+                            // The field may be for the Anthropic key by now.
+                            if this.agent_config().backend == Backend::OpenAi {
+                                this.editing_api_key = false;
+                                this.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+                            }
                             match key.failure() {
                                 Some(e) => this.show_toast(format!("{failed}: {e}"), theme::YELLOW, cx),
                                 None => this.show_toast(done, theme::GREEN, cx),
@@ -1515,14 +1545,8 @@ impl Workspace {
         let conversation = self.conversation;
         let backend = self.agent_config().backend;
         let Some(remote) = self.remote_mut() else { return };
+        let text = restored_notice(&saved, backend, &remote.info);
         let meta = &saved.index.meta;
-        let mut text = format!("Conversa retomada: {}", meta.title);
-        if saved.recovered {
-            text.push_str(". A última parte salva não pôde ser lida: ela continua do trecho anterior.");
-        }
-        if let Resume::Copy { clean: false } = saved.resume(backend, &remote.info) {
-            text.push_str(&format!(". A próxima mensagem continua n{}, em uma cópia.", backend.service()));
-        }
         let service = saved.index.backend.unwrap_or(Backend::ClaudeCode);
         let usage = meta.usage;
         let id = meta.id.clone();
@@ -1746,7 +1770,6 @@ impl Workspace {
         let mut refresh_tree = false;
         let Some(remote) = self.remote_mut() else { return };
         match ev {
-            AgentEvent::Notice(text) => remote.thread.push(ThreadItem::Notice { text, error: false }),
             AgentEvent::ThinkingStarted => {
                 remote.thread.push(ThreadItem::Thinking {
                     text: String::new(),
@@ -1830,6 +1853,7 @@ impl Workspace {
                     expanded: false,
                 });
             }
+            AgentEvent::Notice(text) => remote.thread.push(ThreadItem::Notice { text, error: false }),
             AgentEvent::Usage(usage) => {
                 remote.turn_usage.add(&usage);
                 remote.conversation_usage.add(&usage);
@@ -2653,7 +2677,39 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use rcd_core::history::snapshot::{Index, Native};
+
     use super::*;
+
+    #[test]
+    fn a_restored_conversation_says_where_the_next_prompt_goes() {
+        let host = HostInfo {
+            id: "123456789".into(),
+            name: "pc".into(),
+            os: "Windows".into(),
+            root: "C:\\work".into(),
+            shell: "powershell".into(),
+            screen: false,
+        };
+        let saved = Conversation {
+            index: Index::new(SessionMeta::new(&host, "oi", 0, "m"), Backend::Anthropic, None),
+            messages: Vec::new(),
+            native: Some(Native::Anthropic),
+            recovered: false,
+        };
+        assert_eq!(restored_notice(&saved, Backend::Anthropic, &host), "Conversa retomada: oi");
+        let copied = restored_notice(&saved, Backend::OpenAi, &host);
+        assert!(copied.ends_with("continua na API da OpenAI, em uma cópia."), "{copied}");
+        // Another folder: nothing goes along, with any service.
+        let moved = HostInfo {
+            root: "D:\\outra".into(),
+            ..host
+        };
+        for backend in [Backend::Anthropic, Backend::OpenAi] {
+            let new = restored_notice(&saved, backend, &moved);
+            assert!(new.ends_with("começa uma conversa nova, sem este histórico."), "{new}");
+        }
+    }
 
     #[test]
     fn old_replies_and_close_events_expire_even_for_the_same_host_and_root() {

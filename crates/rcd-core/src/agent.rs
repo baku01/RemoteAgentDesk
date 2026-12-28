@@ -41,6 +41,8 @@ mod round;
 pub mod secrets;
 mod service;
 
+pub(crate) use cli::SENT_AS_TEXT;
+pub(crate) use earlier::has_note;
 pub use service::{AgentConfig, Backend, ClaudeSettings, Target};
 
 pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
@@ -52,8 +54,6 @@ const INTERRUPTED: &str = "[Request interrupted by user for tool use]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
-    /// Something the user should know, that is not part of the conversation.
-    Notice(String),
     TextDelta(String),
     /// The model started a thinking block (or the summary of one).
     ThinkingStarted,
@@ -75,6 +75,8 @@ pub enum AgentEvent {
     },
     /// Tokens of one request (one per tool round), as the API reported them.
     Usage(Usage),
+    /// What the user should know of how the conversation went on, in one line.
+    Notice(String),
 }
 
 /// What one request cost, in the API's terms. Input is split three ways: `input` at full price,
@@ -191,6 +193,8 @@ pub struct Agent {
     cli: Option<cli::Process>,
     /// `Backend::ClaudeCode`: the CLI's session holding this conversation.
     cli_session: Option<String>,
+    /// `cli_session` is another conversation's, to go on from in a fork (`Index::fork_session`).
+    fork_session: bool,
     /// `Backend::CodexCli`: its side of the conversation, once a prompt was meant for it.
     codex: Option<codex::Conversation>,
     /// `Backend::CodexCli`: the account of a saved conversation, until `codex` takes it.
@@ -198,7 +202,7 @@ pub struct Agent {
     /// `Backend::OpenAi`: the conversation, once a prompt was sent with this key.
     openai: Option<openai::Conversation>,
     /// `Backend::OpenAi`: the items the next `openai` starts from.
-    items: Vec<Value>,
+    items: Arc<Vec<Value>>,
 }
 
 impl Agent {
@@ -211,10 +215,11 @@ impl Agent {
             messages: Arc::default(),
             cli: None,
             cli_session: None,
+            fork_session: false,
             codex: None,
             account: None,
             openai: None,
-            items: Vec::new(),
+            items: Arc::default(),
         }
     }
 
@@ -231,7 +236,7 @@ impl Agent {
         if config.target != self.config.target {
             // Another key: the next prompt makes another client.
             if let Some(openai) = self.openai.take() {
-                self.items = openai.items().to_vec();
+                self.items = openai.shared_items();
             }
         }
         self.config = config;
@@ -289,9 +294,10 @@ impl Agent {
         self.messages = Arc::default();
         self.cli = None;
         self.cli_session = None;
+        self.fork_session = false;
         self.forget_thread();
         self.openai = None;
-        self.items = Vec::new();
+        self.items = Arc::default();
     }
 
     /// The Codex CLI's thread knows a conversation that is no longer this one.
@@ -305,14 +311,34 @@ impl Agent {
     /// The conversation so far, to save or to copy to another service: in the terms
     /// `history::transcript` reads, and in the service's own.
     pub fn conversation(&self) -> (Arc<Vec<Value>>, Native) {
+        let native = self.native();
+        let messages = match &native {
+            Native::OpenAi { input } => Arc::new(openai::messages(input)),
+            _ => self.shared_messages(),
+        };
+        (messages, native)
+    }
+
+    /// The conversation in the service's own terms, shared as in `shared_messages`.
+    pub fn native(&self) -> Native {
         match self.config.backend {
-            Backend::ClaudeCode => (self.shared_messages(), Native::ClaudeCode),
-            Backend::Anthropic => (self.shared_messages(), Native::Anthropic),
-            Backend::CodexCli => (self.shared_messages(), Native::CodexCli),
+            Backend::ClaudeCode => Native::ClaudeCode,
+            Backend::Anthropic => Native::Anthropic,
+            Backend::CodexCli => Native::CodexCli,
             Backend::OpenAi => {
-                let items = self.openai.as_ref().map_or(self.items.as_slice(), openai::Conversation::items);
-                (Arc::new(openai::messages(items)), Native::OpenAi { input: items.to_vec() })
+                let started = self.openai.as_ref().map(openai::Conversation::shared_items);
+                Native::OpenAi {
+                    input: started.unwrap_or_else(|| self.items.clone()),
+                }
             }
+        }
+    }
+
+    /// How many messages `conversation` gives.
+    pub fn message_count(&self) -> usize {
+        match self.native() {
+            Native::OpenAi { input } => openai::message_count(&input),
+            _ => self.messages.len(),
         }
     }
 
@@ -325,12 +351,13 @@ impl Agent {
         self.clear_history();
         if let Some(Native::OpenAi { input }) = conversation.native {
             self.items = input;
-            self.items.extend(note.map(openai::note));
+            Arc::make_mut(&mut self.items).extend(note.map(openai::note));
             return Ok(());
         }
         self.messages = Arc::new(conversation.messages);
         if self.config.backend == Backend::ClaudeCode {
             self.cli_session = conversation.index.meta.cli_session;
+            self.fork_session = conversation.index.fork_session;
         }
         self.account = conversation.index.account;
         if let Some(note) = note {
@@ -363,6 +390,7 @@ impl Agent {
         self.messages = Arc::new(messages);
         self.cli = None;
         self.cli_session = None;
+        self.fork_session = false;
         self.forget_thread();
     }
 
@@ -372,12 +400,18 @@ impl Agent {
         self.cli_session.as_deref()
     }
 
+    /// Whether `cli_session` is still that of the conversation this one was made from.
+    pub fn forks_session(&self) -> bool {
+        self.fork_session
+    }
+
     /// After `restore`: the conversation's CLI session, if it had one.
     pub fn set_cli_session(&mut self, session: Option<String>) {
         if self.cli_session != session {
             self.cli = None;
         }
         self.cli_session = session;
+        self.fork_session = false;
     }
 
     /// One user prompt, with the images attached to it, through every tool round, until the
@@ -978,7 +1012,7 @@ mod tests {
                 recovered: true,
             };
             let other = Conversation {
-                native: Some(Native::OpenAi { input: Vec::new() }),
+                native: Some(Native::OpenAi { input: Arc::default() }),
                 ..saved.clone()
             };
             assert!(agent.resume(other, None).is_err());

@@ -1,6 +1,7 @@
 //! Conversations saved per service: old ones, interrupted writes, resuming and copying.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rcd_core::agent::{Backend, Usage};
 use rcd_core::history::snapshot::{self, Conversation, Index, ModelUse, Native, Resume, SCHEMA_VERSION};
@@ -64,7 +65,7 @@ fn native(backend: Backend) -> Native {
         Backend::Anthropic => Native::Anthropic,
         Backend::CodexCli => Native::CodexCli,
         Backend::OpenAi => Native::OpenAi {
-            input: vec![json!({ "role": "user", "content": "oi" })],
+            input: Arc::new(vec![json!({ "role": "user", "content": "oi" })]),
         },
     }
 }
@@ -100,9 +101,22 @@ fn old_conversations_open_and_continue_in_a_new_one() {
     }
 
     let messages = old.messages.clone();
+    let session = old.index.meta.cli_session.clone();
+    assert!(session.is_some());
+    // The API gets the messages, and has no use for the session.
+    let api = old.clone().upgrade(Backend::Anthropic, None).unwrap();
+    assert_eq!((&api.index.meta.cli_session, api.index.fork_session), (&None, false));
+    assert!(!api.index.reconstructed && api.messages == messages);
+    // Without a session the CLI gets text.
+    let text = simple.upgrade(Backend::ClaudeCode, None).unwrap();
+    assert_eq!((&text.index.meta.cli_session, text.index.fork_session), (&None, false));
+    assert!(text.index.reconstructed);
+
     let mut new = old.upgrade(Backend::ClaudeCode, Some("high".into())).unwrap();
     assert_eq!((new.index.parent_id.as_deref(), new.index.revision), (Some(COMPLETE), 0));
-    assert_eq!(new.index.meta.cli_session, None);
+    // With it, it goes on from there, in a fork: the old conversation still has its own.
+    assert_eq!((&new.index.meta.cli_session, new.index.fork_session), (&session, true));
+    assert!(!new.index.reconstructed);
     assert_eq!(new.index.meta.usage, Usage::default());
     assert_eq!(new.messages, messages, "nothing said is lost");
     snapshot::save_in(root.path(), &mut new.index, &new.messages, &Native::ClaudeCode).unwrap();
@@ -171,6 +185,32 @@ fn each_conversation_keeps_the_service_that_made_it() {
 }
 
 #[test]
+fn the_claude_services_share_the_messages() {
+    let root = copied("legacy");
+    let old = snapshot::open_in(root.path(), COMPLETE).unwrap();
+    let messages = old.messages.clone();
+    let mut api = old.upgrade(Backend::Anthropic, None).unwrap();
+    snapshot::save_in(root.path(), &mut api.index, &api.messages, &Native::Anthropic).unwrap();
+
+    // Images, calls and signatures included, there and back.
+    let cli = api.clone().upgrade(Backend::ClaudeCode, None).unwrap();
+    assert_eq!((&cli.messages, &cli.native), (&messages, &Some(Native::ClaudeCode)));
+    assert_eq!(cli.index.parent_id.as_ref(), Some(&api.index.meta.id));
+    assert_eq!((&cli.index.meta.cli_session, cli.index.reconstructed), (&None, true));
+    let back = cli.clone().upgrade(Backend::Anthropic, None).unwrap();
+    assert_eq!((&back.messages, &back.native), (&messages, &Some(Native::Anthropic)));
+    assert_eq!(back.index.parent_id.as_ref(), Some(&cli.index.meta.id));
+    assert!(!back.index.reconstructed);
+
+    // No other service has them.
+    assert!(api.keeps_messages_in(Backend::ClaudeCode) && !api.keeps_messages_in(Backend::OpenAi));
+    let index = new_index(Backend::OpenAi);
+    let openai = index.copy(&host(), Backend::OpenAi, "m", None, &[], false);
+    assert!(!openai.keeps_messages_in(Backend::Anthropic));
+    assert!(openai.upgrade(Backend::Anthropic, None).is_err());
+}
+
+#[test]
 fn a_write_cut_short_is_never_a_conversation() {
     let root = tempfile::tempdir().unwrap();
     let mut index = new_index(Backend::Anthropic);
@@ -228,7 +268,7 @@ fn a_damaged_save_falls_back_to_the_one_before() {
     for bad in [&good[..good.len() / 2], &previous[..]] {
         std::fs::write(&last, bad).unwrap();
         let opened = snapshot::open_in(root.path(), &id).unwrap();
-        assert!(opened.recovered);
+        assert!(opened.recovered && opened.index.lost_part);
         assert_eq!(opened.messages, said("um"));
         let Resume::Continue { note: Some(note) } = opened.resume(Backend::Anthropic, &host()) else {
             panic!("the model is not told of the gap");
@@ -361,6 +401,7 @@ fn another_service_gets_a_text_copy() {
 fn a_copy_takes_only_what_was_chosen() {
     let mut index = new_index(Backend::Anthropic);
     index.meta.cli_session = Some("session".into());
+    index.lost_part = true;
     let other = HostInfo {
         id: "987654321".into(),
         name: "mac".into(),
@@ -376,7 +417,7 @@ fn a_copy_takes_only_what_was_chosen() {
         Entry::Assistant("Visto.".into()),
     ];
     let content = |copy: &Conversation| match copy.native.clone() {
-        Some(Native::OpenAi { input }) => (copy.messages.clone(), input),
+        Some(Native::OpenAi { input }) => (copy.messages.clone(), input.to_vec()),
         native => panic!("{native:?}"),
     };
 
@@ -386,7 +427,7 @@ fn a_copy_takes_only_what_was_chosen() {
     assert_eq!((meta.host_id.as_str(), meta.host_name.as_str()), ("987654321", "mac"));
     assert_eq!((meta.host_os.as_str(), meta.root.as_str()), ("macOS", "/work"));
     assert_eq!(meta.cli_session, None);
-    assert!(!clean.index.reconstructed);
+    assert!(!clean.index.reconstructed && !clean.index.lost_part, "nothing came along");
     assert_eq!(content(&clean), (vec![], vec![]));
 
     let (messages, input) = content(&index.copy(&other, Backend::OpenAi, "m", None, &entries, true));

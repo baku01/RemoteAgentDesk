@@ -667,7 +667,7 @@ impl Workspace {
                     .child(
                         icon_button("recheck-claude", Icon::Refresh, false)
                             .tooltip(tooltip(recheck))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_service(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.recheck_service(cx))),
                     ),
             )
             .child(

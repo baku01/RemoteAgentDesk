@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::agent::{Agent, AgentConfig, AgentEvent, Backend, ToolRunner, Usage};
+use crate::agent::{has_note, Agent, AgentConfig, AgentEvent, Backend, ToolRunner, Usage, SENT_AS_TEXT};
 use crate::history::snapshot::{self, Conversation, Index, Resume};
 use crate::history::{now, title_from, transcript, SessionMeta};
 use crate::protocol::{HostInfo, Image};
@@ -87,14 +87,22 @@ impl Chat {
         self.left = None;
         self.before = self.index.clone();
         if let Some(current) = self.leave(config.backend) {
+            let lost = current.index.lost_part.then_some(snapshot::LOST_PART);
             self.left = (config.backend == Backend::CodexCli).then(|| current.clone());
             let (next, note) = match current.resume(config.backend, &self.host) {
                 Resume::Continue { note } | Resume::Reconstruct { note } => (current, note),
-                Resume::ConfirmLegacy => (current.upgrade(config.backend, config.effort.clone())?, None),
-                Resume::Copy { clean } => {
+                Resume::Copy { clean } if clean || !current.keeps_messages_in(config.backend) => {
                     let (copy, told) = self.copy(&current, &config, clean, title_from(prompt, images));
                     notice = Some(told);
-                    (copy, None)
+                    (copy, lost.filter(|_| !clean))
+                }
+                Resume::ConfirmLegacy | Resume::Copy { .. } => {
+                    let legacy = current.index.schema_version < snapshot::SCHEMA_VERSION;
+                    // Whole messages have the note already, unless the gap is a new one.
+                    let noted = !current.recovered && current.messages.iter().any(has_note);
+                    let next = current.upgrade(config.backend, config.effort.clone())?;
+                    notice = told_of_upgrade(&next.index, config.backend, legacy);
+                    (next, lost.filter(|_| !noted))
                 }
             };
             let index = next.index.clone();
@@ -116,7 +124,7 @@ impl Chat {
             let meta = SessionMeta::new(&self.host, prompt, images, &model);
             Index::new(meta, backend, effort.clone())
         });
-        index.answered_by(agent.conversation().0.len(), backend, &model);
+        index.answered_by(agent.message_count(), backend, &model);
         index.meta.model = model;
         index.effort = effort;
         Ok(notice)
@@ -184,8 +192,7 @@ impl Chat {
         let (Some(agent), Some(index)) = (&self.agent, &mut self.index) else {
             return Ok(None);
         };
-        let (messages, native) = agent.conversation();
-        if messages.is_empty() {
+        if agent.message_count() == 0 {
             return Ok(None);
         }
         if index.meta.model.is_empty() {
@@ -195,11 +202,13 @@ impl Chat {
                 author.model.clone_from(&index.meta.model);
             }
         }
+        let (messages, native) = (agent.shared_messages(), agent.native());
         index.meta.turns += 1;
         index.meta.usage.add(usage);
         index.meta.updated_at = now();
         index.meta.cli_session = agent.cli_session().map(String::from);
         index.account = agent.account().cloned();
+        index.fork_session = agent.forks_session();
         index.interrupted = !completed;
         // Off the async threads: a conversation with images is megabytes of JSON.
         let (mut next, root) = (index.clone(), root.to_path_buf());
@@ -220,5 +229,22 @@ impl Chat {
         } else {
             self.index = self.before.take();
         }
+    }
+}
+
+/// What the user is told of a `Conversation::upgrade`. One from an earlier version simply goes
+/// on, unless something stayed behind.
+fn told_of_upgrade(next: &Index, backend: Backend, legacy: bool) -> Option<String> {
+    let service = backend.service();
+    match (legacy, next.reconstructed) {
+        (true, true) => Some(SENT_AS_TEXT.into()),
+        (true, false) => None,
+        (false, true) => Some(format!(
+            "A conversa continua em uma cópia n{service}, que recebe em texto só a parte mais recente: sem imagens e com resultados \
+             longos cortados."
+        )),
+        (false, false) => Some(format!(
+            "A conversa continua em uma cópia n{service}, com todas as mensagens anteriores."
+        )),
     }
 }

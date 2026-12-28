@@ -1,5 +1,6 @@
 //! The conversation in the terms `history::transcript` reads: the Messages API's. Only to show it
-//! and to copy it to another service as text; this one continues from its own items.
+//! and to copy it to another service as text; this one continues from its own items, the only
+//! ones that are saved.
 
 use serde_json::{json, Value};
 
@@ -7,8 +8,30 @@ use super::round::{arguments, FAILED, INTERRUPTED};
 use crate::history::snapshot::UNKNOWN_EFFECT;
 
 /// One message for each item that has something to show. Encrypted reasoning stays behind.
-pub(in crate::agent) fn messages(items: &[Value]) -> Vec<Value> {
+pub(crate) fn messages(items: &[Value]) -> Vec<Value> {
     items.iter().filter_map(message).collect()
+}
+
+/// How many `messages` gives, without making them: they have copies of the images.
+pub(in crate::agent) fn message_count(items: &[Value]) -> usize {
+    let shown = |item: &&Value| match item["type"].as_str().unwrap_or("message") {
+        "message" => {
+            let content = &item["content"];
+            let has_content = content.is_string() || content.as_array().is_some_and(|parts| parts.iter().any(is_shown));
+            has_content && matches!(item["role"].as_str(), Some("user" | "assistant"))
+        }
+        kind => matches!(kind, "reasoning" | "function_call" | "function_call_output"),
+    };
+    items.iter().filter(shown).count()
+}
+
+/// Whether `blocks` has something for this part.
+fn is_shown(part: &Value) -> bool {
+    match part["type"].as_str() {
+        Some("input_text" | "output_text" | "refusal") => true,
+        Some("input_image") => part["image_url"].as_str().and_then(data_url).is_some(),
+        _ => false,
+    }
 }
 
 fn message(item: &Value) -> Option<Value> {
@@ -68,8 +91,13 @@ fn blocks(content: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// The media type and the base64 data.
+fn data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?.split_once(";base64,")
+}
+
 fn image(url: &str) -> Option<Value> {
-    let (media_type, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let (media_type, data) = data_url(url)?;
     Some(json!({ "type": "image", "source": { "type": "base64", "media_type": media_type, "data": data } }))
 }
 
@@ -104,8 +132,13 @@ mod tests {
             output("c", json!(INTERRUPTED)),
             json!({ "type": "message", "role": "assistant", "content": [{ "type": "refusal", "refusal": "Não posso." }] }),
             json!({ "type": "reasoning", "encrypted_content": "CIPHER", "summary": [] }),
+            json!({ "type": "message", "role": "user", "content": [] }),
+            json!({ "type": "message", "role": "user", "content": [{ "type": "input_image", "image_url": "https://x" }] }),
+            json!({ "type": "other" }),
         ];
         let messages = messages(&items);
+        // Neither the note nor the three with nothing to show.
+        assert_eq!((message_count(&items), messages.len()), (13, 13));
         assert!(!json!(messages).to_string().contains("CIPHER"));
 
         let image = || Image {

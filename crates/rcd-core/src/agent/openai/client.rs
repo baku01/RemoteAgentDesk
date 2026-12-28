@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context as _, Result};
 use reqwest::header::HeaderMap;
 use reqwest::{Response, Url};
+use serde::Serialize;
 use serde_json::Value;
 
 pub const API_URL: &str = "https://api.openai.com";
@@ -72,7 +73,7 @@ impl Client {
 
     /// Posts `body`, or gets. Only an explicit "not now" is repeated: after a timeout or another
     /// server error the request may have run, and been charged.
-    pub(super) async fn send(&self, url: Url, body: Option<&Value>) -> Result<Response> {
+    pub(super) async fn send<B: Serialize + Sync>(&self, url: Url, body: Option<&B>) -> Result<Response> {
         let mut attempt = 0;
         loop {
             let request = match body {
@@ -146,6 +147,11 @@ impl Refusal {
     /// Whether the request was invalid because of this parameter.
     pub fn is_about(&self, param: &str) -> bool {
         self.status == 400 && self.param == param
+    }
+
+    /// Whether it had reasoning encrypted for another account, which the API cannot read.
+    pub fn is_unreadable_reasoning(&self) -> bool {
+        self.status == 400 && self.code == "invalid_encrypted_content"
     }
 }
 

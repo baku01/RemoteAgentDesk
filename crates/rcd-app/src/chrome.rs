@@ -373,7 +373,7 @@ impl Workspace {
                 if codex && this.codex_signed_out() {
                     this.sign_in_to_codex(cx);
                 } else {
-                    this.check_service(cx);
+                    this.recheck_service(cx);
                 }
             }))
     }
