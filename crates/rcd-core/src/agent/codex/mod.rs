@@ -154,7 +154,10 @@ pub enum Refusal {
     NotIsolated,
     /// It tried to act on this machine, or outside our tools: what it tried. Or it is a newer
     /// `version`, which says something else by that.
-    Breach { what: String, version: String },
+    Breach {
+        what: String,
+        version: String,
+    },
 }
 
 impl std::fmt::Display for Refusal {
