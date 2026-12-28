@@ -149,7 +149,8 @@ pub enum Refusal {
     /// It did not take the `CODEX_HOME` it was given.
     WrongHome,
     SignedOut,
-    /// During a turn. Between turns, a conversation just goes on with the new account.
+    /// The turn's own process says so, in the middle of it. Signing in to another account in the app
+    /// does not end a turn: it stays with its account, and the next one goes with the new one.
     AccountChanged,
     NotIsolated,
     /// It tried to act on this machine, or outside our tools: what it tried. Or it is a newer
@@ -206,6 +207,8 @@ pub struct Limits {
     /// For the process to quit once its stdin is closed, in the background. It may be renewing the
     /// login: killed before saving it, it would need another one.
     pub exit: Duration,
+    /// Instead of `exit`, when it asked to act outside our tools: enough to hear the refusal.
+    pub refused: Duration,
     /// For a tool.
     pub tool: Duration,
 }
@@ -216,6 +219,7 @@ impl Default for Limits {
             reply: Duration::from_secs(30),
             interrupt: Duration::from_secs(5),
             exit: Duration::from_secs(30),
+            refused: Duration::from_secs(2),
             // The host allows commands up to ten minutes. Leave room for the round trip.
             tool: Duration::from_secs(630),
         }

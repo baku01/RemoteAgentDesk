@@ -88,7 +88,8 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         this.codex_login = CodexLogin::Idle;
-                        this.show_toast("Conta ChatGPT conectada", theme::GREEN, cx);
+                        let answering = this.turn_holds_check(Backend::CodexCli);
+                        this.show_toast(connected(answering), theme::GREEN, cx);
                     }
                     Err(e) => this.codex_login = CodexLogin::Failed(sentence(&format!("{e:#}"))),
                 }
@@ -157,6 +158,15 @@ impl Workspace {
         body.children(reason.map(hint))
             .when(can_sign_in, |d| d.child(row.child(sign_in("Entrar com o ChatGPT", true))))
             .into_any_element()
+    }
+}
+
+/// What the user is told when a sign-in works. The turn under way is not stopped for it.
+fn connected(answering: bool) -> &'static str {
+    if answering {
+        "Conta ChatGPT conectada. A resposta em andamento termina na conta anterior."
+    } else {
+        "Conta ChatGPT conectada"
     }
 }
 
@@ -230,6 +240,12 @@ mod tests {
             assert!(text.contains(said), "{text}");
             assert_eq!(signing_in_helps(refusal.as_ref()), helps, "{text}");
         }
+    }
+
+    #[test]
+    fn an_answer_under_way_stays_with_the_account_before() {
+        assert!(connected(true).contains("termina na conta anterior"));
+        assert!(!connected(false).contains("anterior"));
     }
 
     #[test]

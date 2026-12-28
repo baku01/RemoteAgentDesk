@@ -14,12 +14,16 @@ use super::transport::{redact, Connection, Incoming};
 use super::Refusal;
 use crate::agent::AgentConfig;
 
-/// How many logins ended in each `CODEX_HOME`. A process keeps the account it started with, even
-/// after another one signs in to a new account.
+/// How many logins may have been saved in each `CODEX_HOME`. A process keeps the account it started
+/// with, even after another one signs in to a new account.
 static LOGINS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn logins(home: &Path) -> u64 {
     LOGINS.lock().unwrap().get(home).copied().unwrap_or_default()
+}
+
+fn count_login(home: &Path) {
+    *LOGINS.lock().unwrap().entry(home.to_path_buf()).or_default() += 1;
 }
 
 /// Tells one account from another without saying whose it is, for saved conversations.
@@ -156,7 +160,8 @@ impl Login {
                         let error = redact(params["error"].as_str().unwrap_or("sem detalhes"));
                         bail!("o login no ChatGPT não foi concluído: {error}");
                     }
-                    self.done();
+                    self.completed = true;
+                    count_login(&self.home);
                 }
                 Incoming::Request { id, method, .. } => self.conn.refuse(id, &method)?,
                 _ => {}
@@ -165,22 +170,13 @@ impl Login {
         signed_in(&mut self.conn).await
     }
 
-    fn done(&mut self) {
-        if !self.completed {
-            self.completed = true;
-            *LOGINS.lock().unwrap().entry(self.home.clone()).or_default() += 1;
-        }
-    }
-
-    /// Gives it up, and waits for the process to be gone. The user may have been faster: then the
-    /// new account is the one in use.
+    /// Gives it up, and waits for the process to be gone. It counts as a login anyway: the CLI saves
+    /// the new account before the browser shows the last page, and until then still answers that the
+    /// login was canceled.
     pub async fn cancel(mut self) -> Result<()> {
         let answer = self.conn.request("account/login/cancel", json!({ "loginId": self.id })).await;
-        let canceled = matches!(&answer, Ok(answer) if answer["status"] == "canceled");
-        if !canceled {
-            self.done();
-        }
         self.conn.close().await;
+        count_login(&self.home);
         answer.map(|_| ())
     }
 }

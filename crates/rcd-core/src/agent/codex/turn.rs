@@ -471,10 +471,11 @@ async fn interrupt(mut conn: Connection, thread: String, start: u64, mut turn: O
                     Err(_) => return Ok(false),
                 },
                 Incoming::Notification { method, params } if native(&method, &params["item"]).is_some() => return Ok(true),
-                Incoming::Request { id, method, .. } => {
-                    // Already being stopped, whatever it asked.
-                    let _ = conn.refuse(id, &method);
+                // One of our tools: it had not heard yet that the turn was being stopped.
+                Incoming::Request { id, method, .. } if method == "item/tool/call" => {
+                    let _ = conn.turn_down(id, &method);
                 }
+                Incoming::Request { id, method, .. } => conn.refuse(id, &method)?,
                 Incoming::Notification { method, params } if params["threadId"] == thread.as_str() => match method.as_str() {
                     "turn/started" => turn = turn.or_else(|| params["turn"]["id"].as_str().map(String::from)),
                     "turn/completed" => return Ok(false),
@@ -721,7 +722,9 @@ impl Turn<'_> {
         Ok(false)
     }
 
-    /// The login changed. No other tool runs until it is known to be the same account.
+    /// This very process says that its login changed. No other tool runs until it is known to be the
+    /// same account. Signing in to another one happens in another process, and is not heard here:
+    /// the turn ends with the account it started with.
     fn on_account(&mut self, params: &Value) -> Result<()> {
         if params["authMode"] != "chatgpt" {
             return Err(Refusal::SignedOut.into());

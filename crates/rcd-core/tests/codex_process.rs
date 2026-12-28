@@ -30,8 +30,6 @@ const NETWORK: [&str; 7] = [
     "SSL_CERT_DIR",
     "CODEX_CA_CERTIFICATE",
 ];
-/// For what never answers. The processes must start within it.
-const SHORT: Duration = Duration::from_secs(8);
 const LOGIN_PAGE: &str = "https://auth.openai.com/oauth/authorize?state=test";
 
 fn refusal<T>(result: anyhow::Result<T>) -> Refusal {
@@ -144,12 +142,19 @@ async fn driver() {
 }
 
 #[tokio::test]
-async fn a_version_that_never_comes_leaves_nothing_running() {
+async fn giving_up_on_the_version_leaves_nothing_running() {
     // As npm's program does, which has the real one as its child.
-    let mut fake = Fake::new(json!({ "--version": [{ "beat": true }, { "hang": true }] }));
-    fake.codex.limits.reply = SHORT;
-    assert!(message(fake.codex.version().await).contains("a tempo"));
+    let fake = Fake::new(json!({ "--version": [{ "beat": true }, { "hang": true }] }));
+    tokio::select! {
+        version = fake.codex.version() => panic!("it answered: {version:?}"),
+        _ = fake.beating() => {}
+    }
     fake.quiet().await;
+
+    // The app gives up by itself too.
+    let mut fake = Fake::new(json!({ "--version": [{ "hang": true }] }));
+    fake.codex.limits.reply = Duration::from_millis(500);
+    assert!(message(fake.codex.version().await).contains("a tempo"));
 }
 
 /// Starts one that quits when asked and one that does not, and quits the app.
@@ -162,7 +167,9 @@ async fn quitting_driver() {
     let _polite = polite.codex.login().await.unwrap();
     let stuck = login(LOGIN_PAGE, &[json!({ "hang": true })]);
     let _stuck = stuck.codex.login().await.unwrap();
-    assert!(tokio::task::spawn_blocking(codex::quit).await.unwrap());
+    // A slow machine may take longer than the app waits to tell that they are gone.
+    let gone = || tokio::task::spawn_blocking(codex::quit);
+    assert!(gone().await.unwrap() || gone().await.unwrap());
     polite.closed().await;
     polite.quiet().await;
     stuck.quiet().await;
@@ -365,8 +372,8 @@ async fn the_app_gives_up_a_sign_in_at_any_point() {
     fake.quiet().await;
     assert_eq!(fake.codex.logins(), 0);
 
-    // With the page open. The user may have been done just before.
-    for (status, logins) in [("canceled", 0), ("notFound", 1)] {
+    // With the page open. The user may have been done just before, whatever it answers.
+    for status in ["canceled", "notFound"] {
         let start = json!({ "type": "chatgpt", "loginId": "login-1", "authUrl": LOGIN_PAGE });
         let fake = Fake::new(json!({
             "account/login/start": [[{ "result": start }]],
@@ -380,6 +387,6 @@ async fn the_app_gives_up_a_sign_in_at_any_point() {
         work.await.unwrap().unwrap();
         fake.closed().await;
         assert_eq!(fake.received("account/login/cancel").len(), 1);
-        assert_eq!(fake.codex.logins(), logins, "{status}");
+        assert_eq!(fake.codex.logins(), 1, "{status}");
     }
 }

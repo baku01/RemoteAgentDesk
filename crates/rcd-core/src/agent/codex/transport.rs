@@ -98,8 +98,8 @@ pub(super) struct Connection {
     input: UnboundedSender<Value>,
     frames: UnboundedReceiver<Value>,
     stderr: StderrTail,
-    /// For `supervise`: used, it kills the process; dropped, it lets the process quit.
-    hold: Option<oneshot::Sender<()>>,
+    /// For `supervise`: how long the process has to quit; dropped, `Limits::exit`.
+    hold: Option<oneshot::Sender<Duration>>,
     ended: Ended,
     last_id: u64,
     lost: bool,
@@ -123,13 +123,13 @@ async fn end(ended: &mut Ended) -> Option<ExitStatus> {
 async fn supervise(
     mut child: Child,
     mut tree: CommandTree,
-    hold: oneshot::Receiver<()>,
+    hold: oneshot::Receiver<Duration>,
     ended: watch::Sender<Option<ExitStatus>>,
     exit: Duration,
 ) {
     let leave = tokio::select! {
         _ = child.wait() => None,
-        kill = hold => kill.err().map(|_| exit),
+        limit = hold => Some(limit.unwrap_or(exit)),
         _ = quitting() => Some(LAST_CHANCE),
     };
     if let Some(limit) = leave {
@@ -273,9 +273,18 @@ impl Connection {
         answer.map_err(|_| anyhow!("o Codex CLI não respondeu a {method} a tempo"))?
     }
 
-    /// Turns down a request of the app-server's, in the terms of each one. Fails if it was about
-    /// acting: with our tools alone it has no reason to ask, so the thread is not isolated.
-    pub fn refuse(&self, id: Value, method: &str) -> Result<()> {
+    /// Turns down a request of the app-server's. Fails if it was about acting: with our tools alone
+    /// it has no reason to ask, so the thread is not isolated, and the process has little time left.
+    pub fn refuse(&mut self, id: Value, method: &str) -> Result<()> {
+        if self.turn_down(id, method)? {
+            self.end_in(self.limits.refused);
+            return Err(self.breach(method));
+        }
+        Ok(())
+    }
+
+    /// The refusal alone, in the terms of each request. Returns whether it was about acting.
+    pub fn turn_down(&self, id: Value, method: &str) -> Result<bool> {
         let refusal = match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => json!({ "decision": "cancel" }),
             "item/permissions/requestApproval" => json!({ "permissions": {}, "scope": "turn" }),
@@ -289,11 +298,7 @@ impl Connection {
         } else {
             self.reply(id, refusal)?;
         }
-        let acts = method.starts_with("item/") || method.starts_with("mcpServer/") || method.ends_with("Approval");
-        if acts {
-            return Err(self.breach(method));
-        }
-        Ok(())
+        Ok(method.starts_with("item/") || method.starts_with("mcpServer/") || method.ends_with("Approval"))
     }
 
     /// It did `what`, or tried to, which an isolated thread cannot.
@@ -304,9 +309,14 @@ impl Connection {
 
     /// Kills it now, with its children: it may be doing something to this machine.
     pub fn kill(&mut self) {
+        self.end_in(Duration::ZERO);
+    }
+
+    /// Kills it after `limit`, unless it quits first. It is no longer to be used.
+    fn end_in(&mut self, limit: Duration) {
         self.lost = true;
         if let Some(hold) = self.hold.take() {
-            let _ = hold.send(());
+            let _ = hold.send(limit);
         }
     }
 
