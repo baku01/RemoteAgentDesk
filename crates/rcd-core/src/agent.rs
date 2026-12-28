@@ -12,6 +12,7 @@
 //!   thinking summary is requested explicitly.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -23,7 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::controller::RemoteSession;
 use crate::protocol::{HostInfo, Image, Op};
-use crate::tools::{self, Outcome};
+use crate::tools::Outcome;
 
 pub mod cli;
 pub mod models;
@@ -311,7 +312,7 @@ pub struct Agent {
     client: reqwest::Client,
     system: String,
     tools: Value,
-    messages: Vec<Value>,
+    messages: Arc<Vec<Value>>,
     /// `Backend::ClaudeCode`: the running CLI, between turns.
     cli: Option<cli::Process>,
     /// `Backend::ClaudeCode`: the CLI's session holding this conversation.
@@ -325,7 +326,7 @@ impl Agent {
             config,
             client: reqwest::Client::new(),
             tools: tool_definitions(host.screen),
-            messages: Vec::new(),
+            messages: Arc::default(),
             cli: None,
             cli_session: None,
         }
@@ -344,7 +345,7 @@ impl Agent {
 
     /// Starts a fresh conversation on the same remote host.
     pub fn clear_history(&mut self) {
-        self.messages.clear();
+        self.messages = Arc::default();
         self.cli = None;
         self.cli_session = None;
     }
@@ -354,10 +355,20 @@ impl Agent {
         &self.messages
     }
 
+    /// Share a snapshot with a blocking writer. Finish the save before the next mutation
+    /// so the agent retains sole ownership and can keep appending in place.
+    pub fn shared_messages(&self) -> Arc<Vec<Value>> {
+        self.messages.clone()
+    }
+
+    fn messages_mut(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(&mut self.messages)
+    }
+
     /// Continues a saved conversation (see `history`). A tool round cut short when it was saved
     /// is answered as interrupted before the next prompt.
     pub fn restore(&mut self, messages: Vec<Value>) {
-        self.messages = messages;
+        self.messages = Arc::new(messages);
         self.cli = None;
         self.cli_session = None;
     }
@@ -391,6 +402,7 @@ impl Agent {
         if self.config.backend == Backend::ClaudeCode {
             return self.run_turn_cli(prompt, images, runner, events).await;
         }
+        self.set_cli_session(None);
         self.close_dangling_tool_calls();
         self.push_user_blocks(prompt_blocks(prompt, images));
         loop {
@@ -408,7 +420,7 @@ impl Agent {
                 })
                 .collect();
             if !content.is_empty() {
-                self.messages.push(json!({ "role": "assistant", "content": content }));
+                self.messages_mut().push(json!({ "role": "assistant", "content": content }));
             }
             if stop_reason != "tool_use" || calls.is_empty() {
                 return Ok(());
@@ -426,7 +438,7 @@ impl Agent {
                 } else {
                     run_tool(&name, &input, runner).await
                 };
-                let output = tools::truncate_middle(&outcome.output, self.config.max_result_chars());
+                let output = limit_result(outcome.output, self.config.max_result_chars());
                 let _ = events.send(AgentEvent::ToolFinished {
                     id: id.clone(),
                     ok: outcome.ok,
@@ -470,23 +482,30 @@ impl Agent {
         }
         let excess = images.len().saturating_sub(KEEP_SCREENSHOTS);
         for &(m, r, p) in &images[..excess - excess % PRUNE_BATCH] {
-            self.messages[m]["content"][r]["content"][p] = json!({ "type": "text", "text": PRUNED_SCREENSHOT });
+            self.messages_mut()[m]["content"][r]["content"][p] = json!({ "type": "text", "text": PRUNED_SCREENSHOT });
         }
     }
 
     /// After a cancelled tool round the history ends with `tool_use` blocks that have no
     /// results, which no Messages endpoint accepts; answer them as interrupted.
     fn close_dangling_tool_calls(&mut self) {
-        let Some(last) = self.messages.last() else { return };
-        if last["role"] != "assistant" {
-            return;
-        }
+        // Concurrent tools may have returned only some of the results before cancellation.
+        let (last, answered): (&Value, &[Value]) = match self.messages.as_slice() {
+            [.., last] if last["role"] == "assistant" => (last, &[]),
+            [.., last, user] if last["role"] == "assistant" && user["role"] == "user" => {
+                let Some(blocks) = user["content"].as_array() else { return };
+                (last, blocks.as_slice())
+            }
+            _ => return,
+        };
         let ids: Vec<String> = last["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|b| b["type"] == "tool_use")
-            .filter_map(|b| b["id"].as_str().map(String::from))
+            .filter_map(|b| b["id"].as_str())
+            .filter(|id| !answered.iter().any(|r| r["tool_use_id"] == *id))
+            .map(String::from)
             .collect();
         if ids.is_empty() {
             return;
@@ -502,7 +521,7 @@ impl Agent {
     /// Appends to the trailing user message if there is one (a prompt after a cancelled
     /// request), so roles keep alternating.
     fn push_user_blocks(&mut self, blocks: Vec<Value>) {
-        if let Some(last) = self.messages.last_mut() {
+        if let Some(last) = self.messages_mut().last_mut() {
             if last["role"] == "user" {
                 if let Some(content) = last["content"].as_array_mut() {
                     content.extend(blocks);
@@ -510,7 +529,7 @@ impl Agent {
                 }
             }
         }
-        self.messages.push(json!({ "role": "user", "content": blocks }));
+        self.messages_mut().push(json!({ "role": "user", "content": blocks }));
     }
 
     fn request_body(&self) -> Value {
@@ -520,7 +539,7 @@ impl Agent {
             "stream": true,
             "system": self.system,
             "tools": self.tools,
-            "messages": self.messages,
+            "messages": self.messages(),
         });
         let model = self.config.model.as_str();
         if let Some(effort) = self.config.effort.as_ref().filter(|_| effort_supported(model)) {
@@ -658,6 +677,31 @@ async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome
     }
 }
 
+/// Budget in UTF-16 units for JS clients, but report omitted Unicode scalar values.
+fn limit_result(text: String, limit: usize) -> String {
+    if text.len() <= limit || text.encode_utf16().count() <= limit {
+        return text;
+    }
+    let marker = |n: usize| format!("\n\n[... {n} characters omitted ...]\n\n");
+    let reserved = marker(text.len()).len();
+    if reserved > limit {
+        return "…".repeat(limit.min(1));
+    }
+    let half = (limit - reserved) / 2;
+    let fits = || {
+        let mut used = 0;
+        move |c: &char| {
+            used += c.len_utf16();
+            used <= half
+        }
+    };
+    let head: usize = text.chars().take_while(fits()).map(char::len_utf8).sum();
+    let tail: usize = text.chars().rev().take_while(fits()).map(char::len_utf8).sum();
+    let end = text.len() - tail;
+    let omitted = text[head..end].chars().count();
+    format!("{}{}{}", &text[..head], marker(omitted), &text[end..])
+}
+
 /// Accumulates one streamed assistant message.
 #[derive(Default)]
 struct StreamedTurn {
@@ -772,8 +816,10 @@ impl StreamedTurn {
 }
 
 fn append(block: &mut Value, field: &str, text: &str) {
-    let current = block[field].as_str().unwrap_or_default().to_string();
-    block[field] = Value::String(current + text);
+    match &mut block[field] {
+        Value::String(current) => current.push_str(text),
+        other => *other = Value::String(text.to_string()),
+    }
 }
 
 /// Splits a byte stream into server-sent events. Bytes are buffered until a blank line, so a
@@ -1218,7 +1264,7 @@ mod tests {
         let mut first = agent(Backend::Anthropic);
         first.push_user_blocks(prompt_blocks("oi", &[]));
         first
-            .messages
+            .messages_mut()
             .push(json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] }));
         let saved = first.messages().to_vec();
 
@@ -1233,9 +1279,9 @@ mod tests {
     fn screenshot_round(agent: &mut Agent, n: usize) {
         let id = format!("toolu_{n}");
         agent
-            .messages
+            .messages_mut()
             .push(json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": "screenshot", "input": {} }] }));
-        agent.messages.push(
+        agent.messages_mut().push(
             json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": [
             { "type": "text", "text": "Screenshot" },
             { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": format!("img{n}") } },
@@ -1280,6 +1326,41 @@ mod tests {
         }
         cli.prune_old_screenshots();
         assert_eq!(images(&cli).len(), 12);
+    }
+
+    #[test]
+    fn interrupted_parallel_calls_keep_completed_results() {
+        let mut agent = agent(Backend::Anthropic);
+        agent.restore(vec![
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "slow", "name": "list" },
+                { "type": "tool_use", "id": "fast", "name": "list" }
+            ] }),
+            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "fast", "content": "ok" }] }),
+        ]);
+        agent.close_dangling_tool_calls();
+        agent.close_dangling_tool_calls();
+        let results = agent.messages()[1]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["content"], "ok");
+        assert_eq!(results[1]["tool_use_id"], "slow");
+        assert_eq!(results[1]["is_error"], true);
+    }
+
+    #[test]
+    fn saving_shares_the_history_until_the_writer_finishes() {
+        let mut agent = agent(Backend::Anthropic);
+        for n in 0..8 {
+            screenshot_round(&mut agent, n);
+        }
+        let snapshot = agent.shared_messages();
+        assert_eq!(snapshot.as_ptr(), agent.messages().as_ptr());
+        let data = snapshot[11]["content"][1]["source"]["data"].as_str().unwrap().as_ptr();
+        drop(snapshot);
+        agent.prune_old_screenshots();
+        assert_eq!(images(&agent), ["img5", "img6", "img7"]);
+        let retained = agent.messages()[11]["content"][1]["source"]["data"].as_str().unwrap();
+        assert_eq!(retained.as_ptr(), data);
     }
 
     #[test]
@@ -1353,6 +1434,25 @@ mod tests {
                 ("content_block_delta".to_string(), "{\"text\":\"olá\"}".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn deltas_reuse_the_block_buffer() {
+        for field in ["text", "thinking"] {
+            let mut block = json!({});
+            append(&mut block, field, "início");
+            let mut value = block[field].as_str().unwrap().to_string();
+            let delta = "á🦀\n";
+            value.reserve(delta.len() * 5000);
+            let address = value.as_ptr();
+            block[field] = Value::String(value);
+            for _ in 0..5000 {
+                append(&mut block, field, delta);
+            }
+            let result = block[field].as_str().unwrap();
+            assert_eq!(result.as_ptr(), address);
+            assert_eq!(result, format!("início{}", delta.repeat(5000)));
+        }
     }
 
     #[test]

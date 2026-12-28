@@ -9,6 +9,7 @@
 //! Saved after every turn, by writing a new file and renaming it over the old one, so a crash
 //! never leaves half a file. Only this user can read them: they hold whatever was said and read.
 
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -122,8 +123,8 @@ pub fn save_in(root: &Path, meta: &SessionMeta, messages: &[Value]) -> Result<()
     create_private_dir(root)?;
     create_private_dir(&folder)?;
     // Messages first: a listed conversation always has them.
-    write_private(&folder.join(MESSAGES_FILE), &serde_json::to_vec(messages)?)?;
-    write_private(&folder.join(META_FILE), &serde_json::to_vec_pretty(meta)?)?;
+    write_private(&folder.join(MESSAGES_FILE), |out| serde_json::to_writer(out, messages))?;
+    write_private(&folder.join(META_FILE), |out| serde_json::to_writer_pretty(out, meta))?;
     Ok(())
 }
 
@@ -180,7 +181,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Through a temporary file renamed over `path`: readers see the old file or the new one.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_private(path: &Path, write: impl FnOnce(&mut BufWriter<std::fs::File>) -> serde_json::Result<()>) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -189,10 +190,18 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp).with_context(|| format!("gravando {}", tmp.display()))?;
-    std::io::Write::write_all(&mut file, bytes).with_context(|| format!("gravando {}", tmp.display()))?;
-    file.sync_all().ok();
-    drop(file);
+    let file = options.open(&tmp).with_context(|| format!("gravando {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut out = BufWriter::with_capacity(64 * 1024, file);
+    let context = || format!("gravando {}", tmp.display());
+    write(&mut out).with_context(context)?;
+    out.flush().with_context(context)?;
+    out.get_ref().sync_all().with_context(context)?;
+    drop(out);
     std::fs::rename(&tmp, path).with_context(|| format!("gravando {}", path.display()))?;
     Ok(())
 }
@@ -388,6 +397,29 @@ mod tests {
         delete_in(root.path(), &older.id).unwrap();
         delete_in(root.path(), &older.id).unwrap();
         assert_eq!(list_in(root.path()).len(), 1);
+    }
+
+    #[test]
+    fn streamed_save_keeps_the_old_format_and_publishes_only_complete_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut meta = SessionMeta::new(&host(), "oi", 0, "m");
+        let mut messages = Vec::new();
+        let path = root.path().join(&meta.id).join(MESSAGES_FILE);
+        for n in 1..=100 {
+            messages.push(json!({ "role": "user", "content": "á".repeat(1024) }));
+            if n == 50 || n == 100 {
+                meta.turns = n;
+                save_in(root.path(), &meta, &messages).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), serde_json::to_vec(&messages).unwrap());
+                assert_eq!(load_in(root.path(), &meta.id).unwrap().1, messages);
+            }
+        }
+        let failed = write_private(&path, |out| {
+            serde_json::to_writer(out, &messages[..50])?;
+            serde_json::from_str::<()>("incomplete")
+        });
+        assert!(failed.is_err());
+        assert_eq!(load_in(root.path(), &meta.id).unwrap().1, messages);
     }
 
     #[test]

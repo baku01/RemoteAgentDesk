@@ -22,25 +22,30 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context as _, Result};
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use super::{prompt_blocks, run_tool, todo, Agent, AgentEvent, StreamedTurn, Usage};
+use super::{limit_result, prompt_blocks, run_tool, todo, Agent, AgentEvent, StreamedTurn, ToolRunner, Usage};
 use crate::history::{self, Entry};
 use crate::protocol::Image;
-use crate::tools;
+use crate::tools::{self, Outcome};
+
+mod mcp;
+
+use mcp::{Call, Incoming};
 
 /// The in-process MCP server that carries our tools; the CLI names them `mcp__rcd__<tool>`.
 /// Keep those names in sync with saved conversations and the CLI allowlist.
 const SERVER: &str = "rcd";
 const TOOL_PREFIX: &str = "mcp__rcd__";
-/// The CLI's MCP results are limited to about 25,000 tokens; larger ones go to a file Claude
-/// could only open with the built-in tools it does not have here.
+/// Above this character limit the CLI may give the model a local file instead of the result.
 pub(super) const MAX_RESULT_CHARS: usize = 50_000;
 /// Of the CLI's stderr, kept for error messages.
 const STDERR_TAIL: usize = 4096;
@@ -49,7 +54,12 @@ const EARLIER_MAX_CHARS: usize = 60_000;
 const ENTRYPOINT: &str = "remote-agent-desk";
 /// Variables of an enclosing Claude Code session (when the app is started from one) that would
 /// make the CLI think it is nested, or change how it runs.
-const INHERITED: [&str; 7] = [
+const INHERITED: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_PROFILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_MESSAGING_SOCKET",
@@ -58,6 +68,16 @@ const INHERITED: [&str; 7] = [
     "NODE_OPTIONS",
     "DEBUG",
 ];
+
+fn custom_gateway() -> bool {
+    std::env::var("ANTHROPIC_BASE_URL")
+        .ok()
+        .and_then(|url| reqwest::Url::parse(&url).ok())
+        .is_some_and(|url| {
+            let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+            matches!(url.scheme(), "http" | "https") && !host.is_empty() && host != "api.anthropic.com"
+        })
+}
 
 // -------------------------------------------------------------------------------------------
 // Finding the executable
@@ -93,6 +113,10 @@ impl Executable {
         }
         for key in INHERITED {
             c.env_remove(key);
+        }
+        // A custom gateway may require its own bearer token and routing headers.
+        if !custom_gateway() {
+            c.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_CUSTOM_HEADERS");
         }
         c.env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT);
         // The app has no console; without this the CLI would open a console window.
@@ -244,11 +268,9 @@ pub(super) async fn models() -> Result<Value> {
     let init = json!({ "type": "control_request", "request_id": "models", "request": { "subtype": "initialize" } });
     write_line(&mut stdin, &init).await?;
     while let Some(mut frame) = frames.recv().await {
-        if frame["type"] == "control_response" {
+        if frame["type"] == "control_response" && frame["response"]["request_id"] == "models" {
             let response = &mut frame["response"];
-            if let Some(error) = response["error"].as_str() {
-                return Err(anyhow!("o Claude Code CLI recusou o pedido: {error}"));
-            }
+            check_init(response)?;
             return Ok(response["response"]["models"].take());
         }
     }
@@ -258,6 +280,10 @@ pub(super) async fn models() -> Result<Value> {
 /// `claude --version` (e.g. `2.1.345`), if the CLI is installed and runs.
 pub async fn version() -> Option<String> {
     let exe = tokio::task::spawn_blocking(locate).await.ok().flatten()?;
+    version_of(&exe).await
+}
+
+async fn version_of(exe: &Executable) -> Option<String> {
     let mut cmd = exe.command();
     cmd.arg("--version")
         .stdin(Stdio::null())
@@ -280,15 +306,15 @@ pub async fn version() -> Option<String> {
 /// A running `claude -p` and its conversation.
 pub(super) struct Process {
     child: Child,
-    stdin: ChildStdin,
-    frames: UnboundedReceiver<Value>,
+    input: UnboundedSender<Value>,
+    frames: UnboundedReceiver<Incoming>,
     stderr: Arc<Mutex<String>>,
     model: String,
     effort: Option<String>,
 }
 
 impl Process {
-    async fn spawn(system: &str, model: String, effort: Option<String>, session: &Session) -> Result<Self> {
+    async fn spawn(system: &str, model: String, effort: Option<String>, session: &Session, tools: &Value) -> Result<Self> {
         let exe = installed().await?;
         let dir = workdir()?;
         let mut cmd = exe.command();
@@ -305,7 +331,7 @@ impl Process {
         let stdout = child.stdout.take().context("sem stdout")?;
         let mut stderr_pipe = child.stderr.take().context("sem stderr")?;
 
-        let (tx, frames) = mpsc::unbounded_channel();
+        let (tx, lines) = mpsc::unbounded_channel();
         tokio::spawn(read_frames(stdout, tx));
         let stderr = Arc::new(Mutex::new(String::new()));
         let sink = stderr.clone();
@@ -329,9 +355,12 @@ impl Process {
             "request": { "subtype": "initialize", "sdkMcpServers": [SERVER], "systemPrompt": system },
         });
         write_line(&mut stdin, &init).await?;
+        let (input, outgoing) = mpsc::unbounded_channel();
+        let (tx, frames) = mpsc::unbounded_channel();
+        tokio::spawn(mcp::serve(stdin, lines, outgoing, tx, mcp_tools(tools)));
         Ok(Self {
             child,
-            stdin,
+            input,
             frames,
             stderr,
             model,
@@ -340,11 +369,16 @@ impl Process {
     }
 
     fn matches(&self, model: &str, effort: Option<&str>) -> bool {
-        self.model == model && self.effort.as_deref() == effort
+        self.model == model && self.effort.as_deref() == effort && !self.frames.is_closed()
     }
 
-    async fn send(&mut self, value: &Value) -> Result<()> {
-        write_line(&mut self.stdin, value).await
+    async fn recv(&mut self) -> Option<Incoming> {
+        tokio::select! {
+            biased;
+            frame = self.frames.recv() => frame,
+            // Drain the final result, even if another process inherited the stdout pipe.
+            _ = self.child.wait() => tokio::time::timeout(Duration::from_secs(1), self.frames.recv()).await.ok().flatten(),
+        }
     }
 
     /// Why the process ended: its exit code and the end of its stderr.
@@ -376,6 +410,14 @@ impl Process {
         let start = (start..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(0);
         tail[start..].to_string()
     }
+}
+
+fn check_init(response: &Value) -> Result<()> {
+    if response["subtype"] != "success" || !response["error"].is_null() {
+        let error = response["error"].as_str().unwrap_or("resposta inválida");
+        return Err(anyhow!("o Claude Code CLI recusou a inicialização: {error}"));
+    }
+    Ok(())
 }
 
 /// A new session under this ID, or an existing one to continue.
@@ -427,12 +469,17 @@ fn workdir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
+const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+
+async fn write_line(stdin: &mut (impl AsyncWrite + Unpin), value: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
-    stdin.write_all(&line).await.context("o Claude Code CLI parou de ler a entrada")?;
-    stdin.flush().await.context("o Claude Code CLI parou de ler a entrada")?;
-    Ok(())
+    let write = async {
+        stdin.write_all(&line).await?;
+        stdin.flush().await
+    };
+    let error = "o Claude Code CLI parou de ler a entrada";
+    tokio::time::timeout(WRITE_TIMEOUT, write).await.context(error)?.context(error)
 }
 
 /// One JSON object per line; anything else (a stray log line) is skipped. The channel closes
@@ -492,42 +539,106 @@ impl std::error::Error for NoConversation {}
 // -------------------------------------------------------------------------------------------
 // Turns
 
+// The host allows commands up to ten minutes. Leave room for the round trip.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(630);
+const MAX_CONCURRENT: usize = 4;
+
+struct Pending<'a> {
+    call: Call,
+    future: BoxFuture<'a, Outcome>,
+}
+
+impl<'a> Pending<'a> {
+    fn new(mut call: Call, runner: &'a dyn ToolRunner, events: &UnboundedSender<AgentEvent>, timeout: Duration) -> Self {
+        let input = call.input.take();
+        let name = call.name.clone();
+        let _ = events.send(AgentEvent::ToolStarted {
+            id: call.tool_id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        });
+        let future = Box::pin(async move {
+            if name == "todo" {
+                return todo(&input);
+            }
+            tokio::time::timeout(timeout, run_tool(&name, &input, runner))
+                .await
+                .unwrap_or_else(|_| Outcome::err("A ferramenta excedeu o tempo máximo de execução."))
+        });
+        Self { call, future }
+    }
+
+    fn cancelled_by(&self, cancel: &Incoming) -> bool {
+        match cancel {
+            Incoming::CancelControl(id) => self.call.control_id == *id,
+            Incoming::CancelRpc(id) => self.call.rpc_id == *id,
+            _ => false,
+        }
+    }
+}
+
+/// Only independent file reads may bypass an earlier action. Screen reads also update
+/// shared state (element numbers and the last screenshot).
+async fn next_result(pending: &mut [Pending<'_>]) -> (usize, Outcome) {
+    std::future::poll_fn(|cx| {
+        let mut action = false;
+        let mut running = 0;
+        for (index, task) in pending.iter_mut().enumerate() {
+            if !matches!(task.call.name.as_str(), "read" | "list" | "grep" | "glob" | "xlsx_read") {
+                if action {
+                    continue;
+                }
+                action = true;
+            }
+            if let Poll::Ready(outcome) = std::future::Future::poll(task.future.as_mut(), cx) {
+                return Poll::Ready((index, outcome));
+            }
+            running += 1;
+            if running == MAX_CONCURRENT {
+                break;
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 impl Agent {
     pub(super) async fn run_turn_cli(
         &mut self,
         prompt: &str,
         images: &[Image],
-        runner: &dyn super::ToolRunner,
+        runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
         self.close_dangling_tool_calls();
         let before = self.messages.len();
+        // Appending may merge the new prompt into a previous, interrupted user message.
+        let mut earlier = if self.cli_session.is_none() || self.messages.last().is_some_and(|m| m["role"] == "user") {
+            earlier_conversation(&self.messages)
+        } else {
+            None
+        };
         self.push_user_blocks(prompt_blocks(prompt, images));
         let mut retried = false;
         loop {
-            // A conversation that the CLI does not have (it began on another backend, or its
-            // session is gone) goes to a new session with the earlier part as context.
-            let earlier = if self.cli_session.is_none() {
-                earlier_conversation(&self.messages[..before])
-            } else {
-                None
-            };
-            let message = user_message(prompt, images, earlier.as_deref());
-            match self.cli_turn(&message, runner, events).await {
+            let context = earlier.as_deref().filter(|_| self.cli_session.is_none());
+            let message = user_message(prompt, images, context);
+            match self.cli_turn(message, runner, events).await {
                 Err(e) if !retried && e.is::<NoConversation>() => {
                     retried = true;
-                    self.cli = None;
-                    self.cli_session = None;
+                    self.set_cli_session(None);
+                    if earlier.is_none() {
+                        earlier = earlier_conversation(&self.messages[..before]);
+                    }
                 }
                 result => return result,
             }
         }
     }
 
-    /// One prompt through the CLI, until its `result`. The process is taken out while the turn
-    /// runs: if the turn is cancelled (the future dropped), it is killed with it, and the next
-    /// turn continues the session in a new one.
-    async fn cli_turn(&mut self, message: &Value, runner: &dyn super::ToolRunner, events: &UnboundedSender<AgentEvent>) -> Result<()> {
+    /// Dropping this future kills the CLI and drops every in-flight remote call with it.
+    async fn cli_turn(&mut self, message: Value, runner: &dyn ToolRunner, events: &UnboundedSender<AgentEvent>) -> Result<()> {
         let model = self.config.model.clone();
         let effort = self.config.effort.clone();
         let mut process = match self.cli.take() {
@@ -537,50 +648,75 @@ impl Agent {
                     Some(id) => Session::Resume(id.clone()),
                     None => Session::New(new_session_id()),
                 };
-                let p = Process::spawn(&self.system, model, effort, &session).await?;
+                let p = Process::spawn(&self.system, model, effort, &session, &self.tools).await?;
                 let (Session::New(id) | Session::Resume(id)) = session;
                 self.cli_session = Some(id);
                 p
             }
         };
-        process.send(message).await?;
         let mut state = TurnState::default();
+        let mut pending: Vec<Pending<'_>> = Vec::new();
+        // Even if the writer has already stopped, drain its initialization error.
+        let _ = process.input.send(message);
         loop {
-            let Some(frame) = process.frames.recv().await else {
-                let error = process.exit_error().await;
-                if process.stderr_tail().contains("No conversation found") {
-                    return Err(NoConversation.into());
+            let item = tokio::select! {
+                biased;
+                frame = process.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+                (index, outcome) = next_result(&mut pending) => {
+                    let call = pending.remove(index).call;
+                    let result = self.finish_tool(&mut state, &call.tool_id, outcome, events);
+                    let _ = process.input.send(call.reply(result));
+                    continue;
                 }
-                return Err(error);
             };
-            if let Some(done) = self.on_frame(&mut process, &mut state, frame, runner, events).await? {
-                return match done {
-                    Ok(()) => {
-                        self.cli = Some(process);
-                        Ok(())
+            match item {
+                Incoming::Call(call) => pending.push(Pending::new(call, runner, events, TOOL_TIMEOUT)),
+                Incoming::Failed(error) => {
+                    if error.to_string().contains("No conversation found") {
+                        return Err(NoConversation.into());
                     }
-                    Err(e) => {
-                        // The CLI writes why to stderr just before the result.
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        if process.stderr_tail().contains("No conversation found") {
-                            return Err(NoConversation.into());
+                    return Err(error);
+                }
+                Incoming::Frame(frame) => {
+                    if frame["type"] == "result" {
+                        for task in pending.drain(..) {
+                            self.finish_tool(&mut state, &task.call.tool_id, Outcome::err(super::INTERRUPTED), events);
                         }
-                        Err(e)
                     }
-                };
+                    if let Some(done) = self.on_frame(&mut state, frame, events)? {
+                        if let Err(error) = done {
+                            // The CLI writes why to stderr just before the result.
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            if process.stderr_tail().contains("No conversation found") {
+                                return Err(NoConversation.into());
+                            }
+                            return Err(error);
+                        }
+                        self.cli = Some(process);
+                        return Ok(());
+                    }
+                }
+                cancel => {
+                    if let Some(index) = pending.iter().position(|task| task.cancelled_by(&cancel)) {
+                        let call = pending.remove(index).call;
+                        self.finish_tool(&mut state, &call.tool_id, Outcome::err(super::INTERRUPTED), events);
+                    }
+                }
             }
         }
+        drop(pending);
+        let error = process.exit_error().await;
+        if process.stderr_tail().contains("No conversation found") {
+            return Err(NoConversation.into());
+        }
+        Err(error)
     }
 
     /// Handles one line from the CLI; `Some` when the turn ended.
-    async fn on_frame(
-        &mut self,
-        process: &mut Process,
-        state: &mut TurnState,
-        frame: Value,
-        runner: &dyn super::ToolRunner,
-        events: &UnboundedSender<AgentEvent>,
-    ) -> Result<Option<Result<()>>> {
+    fn on_frame(&mut self, state: &mut TurnState, frame: Value, events: &UnboundedSender<AgentEvent>) -> Result<Option<Result<()>>> {
         match frame["type"].as_str().unwrap_or_default() {
             "stream_event" => {
                 // Subagents' streams would carry a parent; there are none without built-ins.
@@ -646,10 +782,6 @@ impl Agent {
                     self.cli_session = Some(id.to_string());
                 }
             }
-            "control_request" => {
-                let reply = self.on_control(state, &frame, runner, events).await;
-                process.send(&reply).await?;
-            }
             "result" => {
                 if let Some(id) = frame["session_id"].as_str().filter(|s| !s.is_empty()) {
                     self.cli_session = Some(id.to_string());
@@ -664,106 +796,16 @@ impl Agent {
                 }
                 return Ok(Some(Ok(())));
             }
-            // keep_alive, rate_limit_event, user (our own tool results echoed),
-            // control_response, control_cancel_request, command_lifecycle...
+            // keep_alive, rate_limit_event, user (our own tool results echoed), command_lifecycle...
             _ => {}
         }
         Ok(None)
     }
 
-    /// Answers a control request from the CLI.
-    async fn on_control(
-        &mut self,
-        state: &mut TurnState,
-        frame: &Value,
-        runner: &dyn super::ToolRunner,
-        events: &UnboundedSender<AgentEvent>,
-    ) -> Value {
-        let request_id = frame["request_id"].clone();
-        let request = &frame["request"];
-        let success = |response: Value| json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request_id, "response": response } });
-        match request["subtype"].as_str().unwrap_or_default() {
-            "mcp_message" if request["server_name"] == SERVER => {
-                let message = &request["message"];
-                let response = self.on_mcp(state, message, runner, events).await;
-                success(json!({ "mcp_response": response }))
-            }
-            // Only ours are allowed, and they are pre-approved; anything else is refused.
-            "can_use_tool" => {
-                let name = request["tool_name"].as_str().unwrap_or_default();
-                if name.starts_with(TOOL_PREFIX) {
-                    success(json!({ "behavior": "allow", "updatedInput": request["input"] }))
-                } else {
-                    success(json!({ "behavior": "deny", "message": "Only the RemoteAgentDesk tools are available." }))
-                }
-            }
-            other => json!({
-                "type": "control_response",
-                "response": { "subtype": "error", "request_id": request_id, "error": format!("unsupported request: {other}") },
-            }),
-        }
-    }
-
-    /// Our MCP server's side of a JSON-RPC message.
-    async fn on_mcp(
-        &mut self,
-        state: &mut TurnState,
-        message: &Value,
-        runner: &dyn super::ToolRunner,
-        events: &UnboundedSender<AgentEvent>,
-    ) -> Value {
-        let id = message["id"].clone();
-        let method = message["method"].as_str().unwrap_or_default();
-        // Notifications have no ID and want no answer, but the control request does.
-        if id.is_null() {
-            return json!({ "jsonrpc": "2.0", "id": 0, "result": {} });
-        }
-        let result = match method {
-            "initialize" => json!({
-                "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": SERVER, "version": env!("CARGO_PKG_VERSION") },
-            }),
-            "tools/list" => json!({ "tools": mcp_tools(&self.tools) }),
-            "tools/call" => self.call_tool(state, &message["params"], runner, events).await,
-            "ping" => json!({}),
-            _ => {
-                return json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {method}") } });
-            }
-        };
-        json!({ "jsonrpc": "2.0", "id": id, "result": result })
-    }
-
-    async fn call_tool(
-        &mut self,
-        state: &mut TurnState,
-        params: &Value,
-        runner: &dyn super::ToolRunner,
-        events: &UnboundedSender<AgentEvent>,
-    ) -> Value {
-        let name = params["name"].as_str().unwrap_or_default().to_string();
-        let input = if params["arguments"].is_object() {
-            params["arguments"].clone()
-        } else {
-            json!({})
-        };
-        let id = params["_meta"]["claudecode/toolUseId"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| format!("rcd_{:016x}", rand::random::<u64>()));
-        let _ = events.send(AgentEvent::ToolStarted {
-            id: id.clone(),
-            name: name.clone(),
-            input: input.clone(),
-        });
-        let outcome = if name == "todo" {
-            todo(&input)
-        } else {
-            run_tool(&name, &input, runner).await
-        };
-        let output = tools::truncate_middle(&outcome.output, MAX_RESULT_CHARS);
+    fn finish_tool(&mut self, state: &mut TurnState, id: &str, outcome: Outcome, events: &UnboundedSender<AgentEvent>) -> Value {
+        let output = limit_result(outcome.output, MAX_RESULT_CHARS);
         let _ = events.send(AgentEvent::ToolFinished {
-            id: id.clone(),
+            id: id.to_string(),
             ok: outcome.ok,
             output: output.clone(),
             image: outcome.image.clone(),
@@ -815,7 +857,7 @@ impl Agent {
         if content.is_empty() {
             return;
         }
-        if let Some(last) = self.messages.last_mut() {
+        if let Some(last) = self.messages_mut().last_mut() {
             if last["role"] == "assistant" {
                 if let Some(blocks) = last["content"].as_array_mut() {
                     blocks.extend(content);
@@ -823,7 +865,7 @@ impl Agent {
                 }
             }
         }
-        self.messages.push(json!({ "role": "assistant", "content": content }));
+        self.messages_mut().push(json!({ "role": "assistant", "content": content }));
     }
 }
 
@@ -939,6 +981,9 @@ fn result_error(frame: &Value, assistant_error: Option<&str>) -> anyhow::Error {
         _ => anyhow!("o Claude Code respondeu com erro: {message}"),
     }
 }
+
+#[cfg(test)]
+mod process_tests;
 
 #[cfg(test)]
 mod tests {
