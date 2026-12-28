@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::history::snapshot::LOST_PART;
+use crate::history::snapshot::{ACTION_CHARS, LOST_PART};
 use crate::history::{self, Entry};
 use crate::tools;
 
@@ -30,11 +30,11 @@ pub(super) fn earlier_conversation(messages: &[Value]) -> Option<String> {
                     Some(r) => format!(
                         "{}: {}",
                         if r.ok { "ok" } else { "error" },
-                        tools::truncate_middle(r.output.trim(), 400)
+                        tools::truncate_middle(r.output.trim(), ACTION_CHARS)
                     ),
                     None => "interrupted".into(),
                 };
-                lines.push(format!("Tool {name} {input} -> {outcome}"));
+                lines.push(format!("Tool {name} {} -> {outcome}", brief(&input)));
             }
         }
     }
@@ -51,6 +51,24 @@ pub(super) fn earlier_conversation(messages: &[Value]) -> Option<String> {
         "<earlier_conversation>\nThis conversation began before this session. What was said and done so far, \
          for context (the remote computer may have changed since):\n\n{text}\n</earlier_conversation>"
     ))
+}
+
+/// The input of an action with each long field cut on its own, so that the short ones, such as the
+/// path of a file, are there wherever they come.
+fn brief(input: &Value) -> String {
+    let Some(fields) = input.as_object() else {
+        return cut(input).to_string();
+    };
+    let fields: Value = fields.iter().map(|(name, value)| (name.as_str(), cut(value))).collect();
+    fields.to_string()
+}
+
+fn cut(value: &Value) -> Value {
+    let text = value.as_str().map_or_else(|| value.to_string(), String::from);
+    if text.chars().count() <= ACTION_CHARS {
+        return value.clone();
+    }
+    tools::truncate_middle(&text, ACTION_CHARS).into()
 }
 
 /// Whether this user message carries the note of `Agent::resume`, which `earlier_conversation`
@@ -88,6 +106,35 @@ mod tests {
         let text = earlier_conversation(&[message("início".into()), message(long), message("fim".into())]).unwrap();
         assert!(text.contains("\n\n[…]á") && !text.contains("início"));
         assert!(text.ends_with("User: fim\n</earlier_conversation>"));
+    }
+
+    #[test]
+    fn a_large_action_leaves_room_for_the_rest() {
+        let long = "x".repeat(80_000);
+        for input in [
+            json!({ "content": long, "path": "notas/plano.txt" }),
+            json!({ "old_string": long, "path": "notas/plano.txt", "new_string": long }),
+            json!({ "path": "notas/plano.txt", "edits": [{ "text": long }] }),
+        ] {
+            let mut messages: Vec<Value> = (0..5)
+                .map(|n| json!({ "role": "user", "content": [{ "type": "text", "text": format!("pedido {n}.") }] }))
+                .collect();
+            let call = json!({ "type": "tool_use", "id": "t1", "name": "write", "input": input });
+            let result = json!({ "type": "tool_result", "tool_use_id": "t1", "content": "gravado" });
+            messages.push(json!({ "role": "assistant", "content": [call] }));
+            messages.push(json!({ "role": "user", "content": [result] }));
+            let text = earlier_conversation(&messages).unwrap();
+            for n in 0..5 {
+                assert!(text.contains(&format!("User: pedido {n}.")), "{n} not in {text}");
+            }
+            let action = &text[text.find("Tool write {").unwrap()..];
+            assert!(action.contains(r#""path":"notas/plano.txt""#), "{action}");
+            assert!(action.contains("characters omitted ...]"), "{action}");
+            assert!(action.contains("} -> ok: gravado"), "{action}");
+            assert!(action.len() < 2000, "{action}");
+        }
+        // What a model sent that is not even an object.
+        assert!(brief(&json!(long)).len() < 1000);
     }
 
     #[test]

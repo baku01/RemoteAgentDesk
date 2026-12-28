@@ -35,7 +35,7 @@ const TOO_LARGE: &str = "a conversa é grande demais para ser salva ou aberta";
 /// In the place of each image that a snapshot leaves out.
 const IMAGE_LEFT_OUT: &str = "[Older image left out: the conversation was too large to be saved with it.]";
 /// How much of a call's input and of its output goes into a copy.
-const ACTION_CHARS: usize = 400;
+pub(crate) const ACTION_CHARS: usize = 400;
 
 /// Answers a call whose result was never saved.
 pub(crate) const UNKNOWN_EFFECT: &str = "[Interrupted: the result of this call was not saved. It may or may not have taken effect on the \
