@@ -18,6 +18,16 @@ const DRIVER: &str = "RCD_TEST_CODEX_DRIVER";
 const PROGRAM: &str = "RCD_CODEX_PATH";
 const SECRET: &str = "synthetic-secret";
 const MARKER: &str = "rcd-path-marker";
+/// What it needs in a corporate network.
+const NETWORK: [&str; 7] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CODEX_CA_CERTIFICATE",
+];
 const LOGIN_PAGE: &str = "https://auth.openai.com/oauth/authorize?state=test";
 
 fn refusal<T>(result: anyhow::Result<T>) -> Refusal {
@@ -26,6 +36,16 @@ fn refusal<T>(result: anyhow::Result<T>) -> Refusal {
 
 fn message<T>(result: anyhow::Result<T>) -> String {
     format!("{:#}", result.err().expect("it should fail"))
+}
+
+/// Synthetic values for `NETWORK`, and for the names in lower case that only Unix tells apart.
+fn network() -> Vec<(String, String)> {
+    let mut names = NETWORK.map(String::from).to_vec();
+    if cfg!(unix) {
+        names.extend(NETWORK[..4].iter().map(|name| name.to_lowercase()));
+    }
+    let value = |name: &String| format!("http://ana:senha@network.invalid/{name}");
+    names.iter().map(|name| (name.clone(), value(name))).collect()
 }
 
 /// How many times the app-server was started.
@@ -46,6 +66,7 @@ fn it_gets_only_what_it_needs_from_the_environment() {
             .env(PROGRAM, program)
             .env("RCD_CONFIG_DIR", dir.path())
             .env("PATH", &path)
+            .envs(network())
             .env("SHELL", "/bin/sh");
         for key in [
             "OPENAI_API_KEY",
@@ -57,7 +78,6 @@ fn it_gets_only_what_it_needs_from_the_environment() {
             "CLAUDE_CODE_OAUTH_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
             "GITHUB_TOKEN",
-            "HTTPS_PROXY",
         ] {
             command.env(key, SECRET);
         }
@@ -95,6 +115,9 @@ async fn driver() {
             searches |= key.eq_ignore_ascii_case("PATH") && value.contains(MARKER);
         }
         assert!(searches, "the adjusted PATH");
+        for (key, value) in network() {
+            assert_eq!(start["env"][&key], value, "{key}");
+        }
         assert_eq!(Path::new(start["env"]["CODEX_HOME"].as_str().unwrap()), home);
     }
     let server = json!(["app-server", "--stdio", "--forced-login-method", "chatgpt", "--strict-config"]);
@@ -154,10 +177,12 @@ async fn only_a_chatgpt_login_will_do() {
 
 #[tokio::test]
 async fn its_exit_is_explained_without_secrets() {
-    let fake = Fake::new(json!({ "account/read": [[{ "fail": "bad config, key sk-synthetic" }]] }));
+    let said = "bad config, key sk-synthetic, proxy http://ana:senha@proxy.invalid:8080";
+    let fake = Fake::new(json!({ "account/read": [[{ "fail": said }]] }));
     let error = message(fake.codex.account().await);
     assert!(error.contains("código 3") && error.contains("bad config"), "{error}");
-    assert!(!error.contains("sk-synthetic"), "{error}");
+    assert!(!error.contains("sk-synthetic") && !error.contains("senha"), "{error}");
+    assert!(error.contains("proxy.invalid:8080"), "{error}");
 }
 
 #[tokio::test]

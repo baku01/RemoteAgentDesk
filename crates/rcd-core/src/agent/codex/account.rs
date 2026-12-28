@@ -4,7 +4,7 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use super::transport::{Connection, Incoming};
+use super::transport::{redact, Connection, Incoming};
 use super::Refusal;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl Login {
                         continue;
                     }
                     if params["success"] != true {
-                        let error = params["error"].as_str().unwrap_or("sem detalhes");
+                        let error = redact(params["error"].as_str().unwrap_or("sem detalhes"));
                         bail!("o login no ChatGPT não foi concluído: {error}");
                     }
                     self.completed = true;

@@ -48,8 +48,10 @@ const MINIMUM: (u64, u64, u64) = (0, 180, 0);
 
 const ARGUMENTS: [&str; 5] = ["app-server", "--stdio", "--forced-login-method", "chatgpt", "--strict-config"];
 
-/// All it gets of this app's environment, besides `PATH` and `CODEX_HOME`: no keys, addresses or
-/// settings of any service, its own included (`OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN`...).
+/// All it gets of this app's environment, besides `PATH` and `CODEX_HOME`: what any program needs,
+/// and the proxy and certificates of a corporate network, in the names it reads as of 0.180.0. No
+/// keys, addresses or settings of any service, its own included (`OPENAI_API_KEY`,
+/// `CODEX_ACCESS_TOKEN`...). A proxy's address may have a password: see `transport::redact`.
 const INHERITED: &[&str] = if cfg!(windows) {
     &[
         "SystemRoot",
@@ -72,9 +74,35 @@ const INHERITED: &[&str] = if cfg!(windows) {
         "ProgramFiles(x86)",
         "TEMP",
         "TMP",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CODEX_CA_CERTIFICATE",
     ]
 } else {
-    &["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"]
+    &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CODEX_CA_CERTIFICATE",
+    ]
 };
 
 static CODEX: Program = Program {
@@ -235,8 +263,11 @@ impl Codex {
             .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
             .and_then(|(_, value)| value.map(OsStr::to_os_string));
         cmd.env_clear();
+        // An app opened from the Dock or Finder does not get what the user's shell profile sets.
+        let login = crate::tools::login_environment().unwrap_or_default();
+        let from_login = |key: &str| login.iter().find(|(name, _)| name == key).map(|(_, value)| value.into());
         for key in INHERITED {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = std::env::var_os(key).or_else(|| from_login(key)) {
                 cmd.env(key, value);
             }
         }

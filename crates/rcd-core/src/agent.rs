@@ -27,6 +27,7 @@ mod anthropic;
 mod cli;
 pub mod codex;
 mod dispatch;
+mod earlier;
 pub mod models;
 pub mod openai;
 mod process;

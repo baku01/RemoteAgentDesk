@@ -37,7 +37,7 @@ impl Incoming {
                 let result = if error.is_null() {
                     Ok(frame["result"].take())
                 } else {
-                    Err(error["message"].as_str().unwrap_or("erro sem descrição").to_string())
+                    Err(redact(error["message"].as_str().unwrap_or("erro sem descrição")))
                 };
                 Some(Self::Reply { id, result })
             }
@@ -214,17 +214,28 @@ impl Connection {
     }
 }
 
-/// Without the words that look like an API key or a login token.
-fn redact(text: &str) -> String {
-    text.split_inclusive(char::is_whitespace)
-        .map(|word| {
-            if ["sk-", "eyJ", "_token"].iter().any(|mark| word.contains(mark)) {
-                "[…] "
-            } else {
-                word
-            }
-        })
-        .collect()
+/// For showing what the CLI says: without the words that look like an API key or a login token, and
+/// without the user and password of an address, such as the proxy's.
+pub(super) fn redact(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for (index, word) in text.split_inclusive(char::is_whitespace).enumerate() {
+        let mut parts = word.split(|c: char| !c.is_alphanumeric() && c != '-');
+        if word.contains("_token") || parts.any(|part| part.starts_with("sk-") || part.starts_with("eyJ")) {
+            shown.push_str("[…] ");
+            continue;
+        }
+        let (before, rest) = word.split_at(word.rfind('@').unwrap_or(0));
+        let (scheme, user) = before.split_at(before.find("://").map_or(0, |at| at + 3));
+        // The address may have no scheme, or have lost it: the text can be the end of a longer one.
+        // `/@` alone is the path of an npm package.
+        let cut = index == 0 && !user.is_empty();
+        if cut || user.contains(':') || (!scheme.is_empty() && !user.ends_with('/')) {
+            shown.push_str(&format!("{scheme}[…]{rest}"));
+        } else {
+            shown.push_str(word);
+        }
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -249,5 +260,27 @@ mod tests {
     fn secrets_do_not_reach_the_error() {
         let text = redact("failed with sk-proj-abc and Bearer eyJhbGciOi.x\nrefresh_token=zzz here");
         assert_eq!(text, "failed with […] and Bearer […] […] here");
+        assert_eq!(redact("a task-based error"), "a task-based error");
+    }
+
+    #[test]
+    fn a_proxy_password_does_not_reach_the_error() {
+        for (said, shown) in [
+            ("proxy http://ana:senha@host:8080 failed\n", "proxy http://[…]@host:8080 failed\n"),
+            ("in Some(\"socks5://ana:s@n/h:a@10.0.0.1\")", "in Some(\"socks5://[…]@10.0.0.1\")"),
+            ("HTTPS_PROXY=http://token@proxy.example", "HTTPS_PROXY=http://[…]@proxy.example"),
+            ("invalid ana:senha@proxy.example", "invalid […]@proxy.example"),
+            ("nha@proxy.example failed", "[…]@proxy.example failed"),
+        ] {
+            assert_eq!(redact(said), shown);
+        }
+        for harmless in [
+            "at file:///usr/lib/node_modules/@openai/codex/bin/codex.js:1",
+            "@openai/codex is missing",
+            "signed in as ana@example.com",
+            "GET https://chatgpt.com/backend-api failed",
+        ] {
+            assert_eq!(redact(harmless), harmless);
+        }
     }
 }

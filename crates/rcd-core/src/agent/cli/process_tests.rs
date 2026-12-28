@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use super::*;
 use crate::agent::dispatch::limit_result;
 use crate::agent::{AgentConfig, Backend, ClaudeSettings, Target};
-use crate::history::SessionMeta;
+use crate::history::{self, Entry, SessionMeta};
 use crate::protocol::{HostInfo, Op};
 
 const DRIVER: &str = "RCD_TEST_CLI_DRIVER";

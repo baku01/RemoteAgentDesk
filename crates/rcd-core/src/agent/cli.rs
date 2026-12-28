@@ -33,11 +33,11 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::anthropic::{adaptive_thinking, effort_supported, StreamedTurn};
 use super::dispatch::{self, ToolCall};
+use super::earlier::earlier_conversation;
 use super::process::{self, read_frames, version_of, Executable, Program, StderrTail};
 use super::{prompt_blocks, system_prompt, tool_result, Agent, AgentEvent, ToolRunner, Usage, INTERRUPTED};
-use crate::history::{self, Entry};
 use crate::protocol::Image;
-use crate::tools::{self, Outcome};
+use crate::tools::Outcome;
 
 mod mcp;
 
@@ -49,8 +49,6 @@ const SERVER: &str = "rcd";
 const TOOL_PREFIX: &str = "mcp__rcd__";
 /// Above this character limit the CLI may give the model a local file instead of the result.
 pub(super) const MAX_RESULT_CHARS: usize = 50_000;
-/// A conversation from the other backends, given as context to a new CLI session.
-const EARLIER_MAX_CHARS: usize = 60_000;
 const ENTRYPOINT: &str = "remote-agent-desk";
 /// Variables of an enclosing Claude Code session (when the app is started from one) that would
 /// make the CLI think it is nested, or change how it runs.
@@ -678,49 +676,6 @@ fn user_message(prompt: &str, images: &[Image], earlier: Option<&str>) -> Value 
     })
 }
 
-/// A saved conversation as text, newest part kept, for a CLI session that starts mid-way.
-fn earlier_conversation(messages: &[Value]) -> Option<String> {
-    let mut lines = Vec::new();
-    for entry in history::transcript(messages) {
-        match entry {
-            Entry::User { text, images } => {
-                let pics = if images.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{} imagem(ns)]", images.len())
-                };
-                lines.push(format!("User:{pics} {}", text.trim()));
-            }
-            Entry::Assistant(text) => lines.push(format!("Assistant: {}", text.trim())),
-            Entry::Thinking(_) => {}
-            Entry::Tool { name, input, result, .. } => {
-                let outcome = match result {
-                    Some(r) => format!(
-                        "{}: {}",
-                        if r.ok { "ok" } else { "error" },
-                        tools::truncate_middle(r.output.trim(), 400)
-                    ),
-                    None => "interrupted".into(),
-                };
-                lines.push(format!("Tool {name} {input} -> {outcome}"));
-            }
-        }
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    let mut text = lines.join("\n\n");
-    if text.len() > EARLIER_MAX_CHARS {
-        let start = text.len() - EARLIER_MAX_CHARS;
-        let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-        text = format!("[…]{}", &text[start..]);
-    }
-    Some(format!(
-        "<earlier_conversation>\nThis conversation began before this session. What was said and done so far, \
-         for context (the remote computer may have changed since):\n\n{text}\n</earlier_conversation>"
-    ))
-}
-
 /// A `result` with `is_error`, in the user's terms.
 fn result_error(frame: &Value, assistant_error: Option<&str>) -> anyhow::Error {
     if frame["terminal_reason"] == "aborted_streaming" || frame["terminal_reason"] == "aborted_tools" {
@@ -800,22 +755,6 @@ mod tests {
         assert_eq!(e.to_string(), "Interrompido.");
         let e = result_error(&json!({ "is_error": true, "result": "x", "api_error_status": 429 }), None);
         assert!(e.to_string().starts_with("limite"));
-    }
-
-    #[test]
-    fn earlier_conversation_is_text() {
-        let messages = vec![
-            json!({ "role": "user", "content": [{ "type": "text", "text": "liste os arquivos" }] }),
-            json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "bash", "input": { "command": "ls" } }] }),
-            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "text", "text": "a.txt" }] }] }),
-            json!({ "role": "assistant", "content": [{ "type": "text", "text": "Há um arquivo." }] }),
-        ];
-        let text = earlier_conversation(&messages).unwrap();
-        assert!(text.contains("User: liste os arquivos"));
-        assert!(text.contains("Tool bash"));
-        assert!(text.contains("ok: a.txt"));
-        assert!(text.contains("Assistant: Há um arquivo."));
-        assert!(earlier_conversation(&[]).is_none());
     }
 
     #[test]

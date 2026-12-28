@@ -484,7 +484,7 @@ async fn stopping_interrupts_the_turn_and_starts_nothing_else() {
     let turns = session.fake.received("turn/start");
     let opening = turns[1]["input"][0]["text"].as_str().unwrap();
     assert!(opening.contains("User: olhe"), "{opening}");
-    assert!(opening.contains("interrupted, it may have taken effect"), "{opening}");
+    assert!(opening.contains(r#"Tool list {"path":"stuck"} -> interrupted"#), "{opening}");
     assert_eq!(turns[1]["input"][1]["text"], "continue");
 }
 

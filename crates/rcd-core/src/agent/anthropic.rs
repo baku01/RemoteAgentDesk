@@ -110,8 +110,8 @@ impl Agent {
             "stream": true,
             "system": system_prompt("Claude", &self.host),
             "tools": self.tools,
-            "messages": self.messages(),
         });
+        body["messages"] = replayable(self.messages()).into();
         let model = self.config.model.as_str();
         if let Some(effort) = self.config.effort.as_ref().filter(|_| effort_supported(model)) {
             body["output_config"] = json!({ "effort": effort });
@@ -196,6 +196,26 @@ impl Agent {
         }
         bail!("a resposta de {service} terminou antes do fim da mensagem")
     }
+}
+
+/// Thinking is only replayable with its signature.
+fn is_replayable(block: &Value) -> bool {
+    block["type"] != "thinking" || block["signature"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+/// The conversation as the API takes it. Every request goes through here, so thinking from another
+/// service, which has no signature, stays in the saved conversation and never gets to the API.
+fn replayable(messages: &[Value]) -> Vec<Value> {
+    let mut replayable = messages.to_vec();
+    replayable.retain_mut(|message| {
+        let Some(blocks) = message["content"].as_array_mut() else {
+            return true;
+        };
+        blocks.retain(is_replayable);
+        // The API refuses a message without content, and joins two of the same role.
+        !blocks.is_empty()
+    });
+    replayable
 }
 
 /// Accumulates one streamed assistant message.
@@ -299,8 +319,7 @@ impl StreamedTurn {
             .flatten()
             .filter(|b| match b["type"].as_str() {
                 Some("text") => !b["text"].as_str().unwrap_or_default().is_empty(),
-                // Thinking is only replayable with its signature.
-                Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                Some("thinking") => is_replayable(b),
                 // Encrypted thinking: the API wants it back untouched, like signed thinking.
                 Some("redacted_thinking") => true,
                 Some("tool_use") => true,
@@ -321,6 +340,8 @@ fn append(block: &mut Value, field: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentConfig, Target, DEFAULT_MODEL};
+    use crate::protocol::HostInfo;
 
     #[test]
     fn usage_comes_from_message_start_and_delta() {
@@ -348,6 +369,44 @@ mod tests {
         }
         assert!(!adaptive_thinking("claude-haiku-4-5-20251001") && !effort_supported("claude-haiku-4-5-20251001"));
         assert!(!adaptive_thinking("claude-opus-4-5-20251101") && effort_supported("claude-opus-4-5-20251101"));
+    }
+
+    #[test]
+    fn thinking_of_another_service_does_not_get_to_the_api() {
+        let host = HostInfo {
+            id: "123456789".into(),
+            name: "pc".into(),
+            os: "Windows".into(),
+            root: "C:\\".into(),
+            shell: "powershell".into(),
+            screen: false,
+        };
+        let config = AgentConfig {
+            backend: Backend::Anthropic,
+            target: Target::Http {
+                base_url: String::new(),
+                api_key: None,
+            },
+            model: DEFAULT_MODEL.into(),
+            effort: None,
+        };
+        let mut agent = Agent::new(config, &host);
+        let user = json!({ "role": "user", "content": [{ "type": "text", "text": "oi" }] });
+        let foreign = json!({ "type": "thinking", "thinking": "de outro serviço" });
+        let blank = json!({ "type": "thinking", "thinking": "", "signature": "" });
+        let signed = json!({ "type": "thinking", "thinking": "do Claude", "signature": "s" });
+        let hidden = json!({ "type": "redacted_thinking", "data": "x" });
+        let text = json!({ "type": "text", "text": "Olá." });
+        let saved = vec![
+            user.clone(),
+            json!({ "role": "assistant", "content": [foreign, text, blank, signed, hidden] }),
+            user.clone(),
+            json!({ "role": "assistant", "content": [foreign] }),
+        ];
+        agent.restore(saved.clone());
+        let sent = json!([user, { "role": "assistant", "content": [text, signed, hidden] }, user]);
+        assert_eq!(agent.request_body()["messages"], sent);
+        assert_eq!(agent.messages(), saved, "the conversation keeps it");
     }
 
     #[test]

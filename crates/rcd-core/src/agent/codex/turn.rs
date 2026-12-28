@@ -15,7 +15,7 @@ use super::context;
 use super::models::{self, Model};
 use super::output::{Output, Totals};
 use super::tools::{self, Tools};
-use super::transport::{Connection, Incoming};
+use super::transport::{redact, Connection, Incoming};
 use super::{Codex, Refusal};
 use crate::agent::dispatch::{self, ToolCall};
 use crate::agent::{prompt_blocks, tool_result, AgentEvent, ToolRunner, INTERRUPTED};
@@ -683,7 +683,7 @@ fn completed(turn: &Value) -> Result<bool> {
         bail!("o Codex CLI interrompeu o turno");
     }
     let error = &turn["error"];
-    let message = error["message"].as_str().unwrap_or("erro sem descrição");
+    let message = redact(error["message"].as_str().unwrap_or("erro sem descrição"));
     match error["codexErrorInfo"].as_str() {
         Some("unauthorized") => Err(Refusal::SignedOut.into()),
         Some("usageLimitExceeded") => bail!("o limite de uso da conta ChatGPT foi atingido: {message}"),
