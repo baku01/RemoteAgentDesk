@@ -120,7 +120,7 @@ impl Workspace {
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme::TEXT_BRIGHT))
-                            .child("RemoteClaudeDesk"),
+                            .child("RemoteAgentDesk"),
                     )
                     .child(
                         div()

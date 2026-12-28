@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
+# Installed updaters rely on this executable name inside Contents/MacOS.
 name = "remote-claude-desk"
 path = "src/main.rs"
 

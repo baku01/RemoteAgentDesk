@@ -36,6 +36,7 @@ use crate::protocol::Image;
 use crate::tools;
 
 /// The in-process MCP server that carries our tools; the CLI names them `mcp__rcd__<tool>`.
+/// Keep those names in sync with saved conversations and the CLI allowlist.
 const SERVER: &str = "rcd";
 const TOOL_PREFIX: &str = "mcp__rcd__";
 /// The CLI's MCP results are limited to about 25,000 tokens; larger ones go to a file Claude
@@ -45,7 +46,7 @@ pub(super) const MAX_RESULT_CHARS: usize = 50_000;
 const STDERR_TAIL: usize = 4096;
 /// A conversation from the other backends, given as context to a new CLI session.
 const EARLIER_MAX_CHARS: usize = 60_000;
-const ENTRYPOINT: &str = "remote-claude-desk";
+const ENTRYPOINT: &str = "remote-agent-desk";
 /// Variables of an enclosing Claude Code session (when the app is started from one) that would
 /// make the CLI think it is nested, or change how it runs.
 const INHERITED: [&str; 7] = [
@@ -358,7 +359,7 @@ impl Process {
         };
         if stderr.contains("unknown option") || stderr.contains("Unknown option") {
             return anyhow!(
-                "o Claude Code CLI instalado é antigo demais para o RemoteClaudeDesk: atualize-o com `claude update` ({stderr})"
+                "o Claude Code CLI instalado é antigo demais para o RemoteAgentDesk: atualize-o com `claude update` ({stderr})"
             );
         }
         if stderr.is_empty() {
@@ -693,7 +694,7 @@ impl Agent {
                 if name.starts_with(TOOL_PREFIX) {
                     success(json!({ "behavior": "allow", "updatedInput": request["input"] }))
                 } else {
-                    success(json!({ "behavior": "deny", "message": "Only the RemoteClaudeDesk tools are available." }))
+                    success(json!({ "behavior": "deny", "message": "Only the RemoteAgentDesk tools are available." }))
                 }
             }
             other => json!({

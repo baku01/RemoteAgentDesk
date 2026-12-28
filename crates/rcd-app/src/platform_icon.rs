@@ -165,4 +165,10 @@ mod macos {
         let _ = Command::new(lsregister).args(["-f", "-R"]).arg(bundle).status();
         let _ = Command::new("mdimport").arg(bundle).status();
     }
+
+    #[test]
+    fn bundle_keeps_the_permission_id_and_restart_target() {
+        assert!(INFO_PLIST_TEMPLATE.contains("<string>dev.remoteclaudedesk.app</string>"));
+        assert!(INFO_PLIST_TEMPLATE.contains("<string>remote-claude-desk</string>"));
+    }
 }

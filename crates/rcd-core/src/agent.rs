@@ -1,4 +1,4 @@
-//! The agent loop. RemoteClaudeDesk is the *harness*: Claude runs on this machine, and every
+//! The agent loop. RemoteAgentDesk is the *harness*: Claude runs on this machine, and every
 //! tool it calls is executed on the remote host through the accepted session.
 //!
 //! Claude runs one of two ways:
@@ -822,7 +822,7 @@ fn find_blank_line(buf: &[u8]) -> Option<(usize, usize)> {
 
 pub fn system_prompt(host: &HostInfo) -> String {
     format!(
-        "You are Claude, working through RemoteClaudeDesk. You run on the user's machine, but every tool you have \
+        "You are Claude, working through RemoteAgentDesk. You run on the user's machine, but every tool you have \
          acts on a REMOTE computer that its owner has allowed you to use:\n\n\
          - Remote computer: {name} (ID {id})\n\
          - Operating system: {os}\n\

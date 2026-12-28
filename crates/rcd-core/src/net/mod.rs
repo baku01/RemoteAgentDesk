@@ -808,7 +808,7 @@ impl Inner {
         if dht_works {
             format!(
                 "Nenhum computador com o ID {} foi encontrado, nem na rede local nem pela internet. Confira o ID e \
-                 se o RemoteClaudeDesk está aberto e com internet nele.",
+                 se o RemoteAgentDesk está aberto e com internet nele.",
                 identity::format_id(id)
             )
         } else {
@@ -824,7 +824,7 @@ impl Inner {
         let ours = self.nat();
         let Some(remote) = remote else {
             return "O computador foi encontrado na rede local, mas não respondeu. Verifique se o firewall de lá \
-                    permite o RemoteClaudeDesk (no Windows, em redes privadas)."
+                    permite o RemoteAgentDesk (no Windows, em redes privadas)."
                 .into();
         };
         let reason: String = match (ours, remote.nat) {

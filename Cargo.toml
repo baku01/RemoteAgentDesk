@@ -6,7 +6,7 @@ members = ["crates/rcd-core", "crates/rcd-app"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/baku01/RemoteClaudeDesk"
+repository = "https://github.com/baku01/RemoteAgentDesk"
 
 # Debug builds kept small, because `target/` grows by gigabytes otherwise:
 # - dependencies (GPUI is large) without debug info;

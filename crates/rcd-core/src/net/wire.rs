@@ -6,6 +6,7 @@
 
 pub const PROBE: u8 = 1;
 pub const ACK: u8 = 2;
+// Older peers discard probes without this exact prefix.
 const MAGIC: [u8; 4] = [0x3A, b'R', b'C', b'D'];
 pub const LEN: usize = 21;
 
@@ -39,6 +40,7 @@ mod tests {
     fn round_trip_and_separation() {
         let nonce = [5u8; 16];
         let probe = encode(PROBE, &nonce);
+        assert_eq!(&probe[..4], b":RCD");
         assert_eq!(decode(&probe), Some((PROBE, nonce)));
         assert!(is_side_channel(&probe));
         assert!(!super::super::stun::is_stun(&probe));

@@ -11,7 +11,8 @@ use anyhow::{anyhow, Context as _, Result};
 
 /// Renewed at half this.
 pub const LEASE: Duration = Duration::from_secs(3600);
-const DESCRIPTION: &str = "RemoteClaudeDesk";
+// UPnP display label only. We renew by port and let unused leases expire.
+const DESCRIPTION: &str = "RemoteAgentDesk";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {

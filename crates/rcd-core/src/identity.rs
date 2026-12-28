@@ -55,6 +55,7 @@ impl std::fmt::Debug for Identity {
 }
 
 /// The nine-digit ID of a public key: never starts with 0, so it reads like a phone number.
+/// Keep the original hash prefix so existing keys still give the same IDs.
 pub fn id_for_key(public_key: &[u8; 32]) -> String {
     let digest = Sha256::new().chain_update(b"rcd-id-v1").chain_update(public_key).finalize();
     let n = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
@@ -64,6 +65,7 @@ pub fn id_for_key(public_key: &[u8; 32]) -> String {
 /// Six digits both people read aloud before accepting ("482 913"). Each side computes it from
 /// the two keys of the connection as it sees them, so a machine in the middle, which has to use
 /// its own key towards each side, shows different codes on the two screens.
+/// The hash prefix must match on both versions during an upgrade.
 pub fn verification_code(host_key: &[u8; 32], controller_key: &[u8; 32]) -> String {
     let digest = Sha256::new()
         .chain_update(b"rcd-sas-v1")
@@ -82,6 +84,11 @@ pub fn config_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("RCD_CONFIG_DIR") {
         return Ok(PathBuf::from(dir));
     }
+    default_config_dir()
+}
+
+// Keep the original directory so upgrades find the device key, history and settings.
+fn default_config_dir() -> Result<PathBuf> {
     directories::ProjectDirs::from("dev", "RemoteClaudeDesk", "RemoteClaudeDesk")
         .map(|d| d.config_dir().to_path_buf())
         .context("no home directory to keep the device ID in")
@@ -344,6 +351,16 @@ pub fn os_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_reuse_the_original_config_dir() {
+        let suffix = match std::env::consts::OS {
+            "macos" => "Library/Application Support/dev.RemoteClaudeDesk.RemoteClaudeDesk",
+            "windows" => r"RemoteClaudeDesk\RemoteClaudeDesk\config",
+            _ => "remoteclaudedesk",
+        };
+        assert!(default_config_dir().unwrap().ends_with(suffix));
+    }
 
     #[test]
     fn ids() {

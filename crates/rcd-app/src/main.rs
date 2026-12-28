@@ -1,4 +1,4 @@
-//! RemoteClaudeDesk: access another computer by its ID, with that computer's user approving
+//! RemoteAgentDesk: access another computer by its ID, with that computer's user approving
 //! each connection, and let Claude (running here, through the Claude Code CLI or the Anthropic
 //! API) work on it.
 
@@ -31,7 +31,7 @@ use gpui::{
 
 use crate::workspace::{OpenTerminal, Workspace};
 
-actions!(remote_claude_desk, [Quit]);
+actions!(remote_agent_desk, [Quit]);
 
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -62,11 +62,11 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![
             Menu {
-                name: "RemoteClaudeDesk".into(),
+                name: "RemoteAgentDesk".into(),
                 items: vec![
                     MenuItem::os_submenu("Serviços", SystemMenuType::Services),
                     MenuItem::separator(),
-                    MenuItem::action("Sair do RemoteClaudeDesk", Quit),
+                    MenuItem::action("Sair do RemoteAgentDesk", Quit),
                 ],
             },
             Menu {
@@ -105,7 +105,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("RemoteClaudeDesk".into()),
+                    title: Some("RemoteAgentDesk".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(14.), px(12.))),
                 }),

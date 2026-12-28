@@ -1,4 +1,5 @@
-//! RemoteClaudeDesk core: everything except the window.
+//! RemoteAgentDesk core: everything except the window.
+//! Keep the `RCD_` environment variables so existing launchers and CI settings still work.
 //!
 //! - `host`: the machine being accessed (shows the ID, approves connections, runs tools).
 //! - `controller`: the machine running Claude Code (connects by ID, holds the session).

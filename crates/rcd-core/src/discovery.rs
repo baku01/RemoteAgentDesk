@@ -12,6 +12,7 @@ use tokio::net::UdpSocket;
 
 use crate::identity;
 
+// Older peers match these LAN prefixes byte for byte.
 const DISCOVER: &str = "RCD-DISCOVER ";
 const HERE: &str = "RCD-HERE ";
 
@@ -118,8 +119,8 @@ pub async fn discover(id: &str, discovery_port: u16, timeout: Duration) -> Resul
 }
 
 /// What to do when macOS blocks the local network for this app.
-pub const LOCAL_NETWORK_BLOCKED: &str = "O macOS está bloqueando a rede local para o RemoteClaudeDesk. Abra Ajustes do \
-     Sistema → Privacidade e Segurança → Rede Local, ative o RemoteClaudeDesk e tente de novo.";
+pub const LOCAL_NETWORK_BLOCKED: &str = "O macOS está bloqueando a rede local para o RemoteAgentDesk. Abra Ajustes do \
+     Sistema → Privacidade e Segurança → Rede Local, ative o RemoteAgentDesk e tente de novo.";
 
 #[cfg(test)]
 mod tests {
@@ -130,7 +131,7 @@ mod tests {
     fn answers_must_carry_the_ids_key() {
         let host = Identity::generate();
         let key = base64::engine::general_purpose::STANDARD.encode(host.public_key());
-        let good = format!("{HERE}{} 47800 {key}", host.id);
+        let good = format!("RCD-HERE {} 47800 {key}", host.id);
         assert_eq!(parse_here(&good, &host.id), Some((47800, host.public_key())));
 
         let other = Identity::generate();

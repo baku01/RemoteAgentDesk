@@ -7,11 +7,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>RemoteClaudeDesk</string>
+    <string>RemoteAgentDesk</string>
     <key>CFBundleDisplayName</key>
-    <string>RemoteClaudeDesk</string>
+    <string>RemoteAgentDesk</string>
+    <!-- macOS permissions depend on this identifier and the release certificate. -->
     <key>CFBundleIdentifier</key>
     <string>dev.remoteclaudedesk.app</string>
+    <!-- Older updaters restart the executable at its original path. -->
     <key>CFBundleExecutable</key>
     <string>remote-claude-desk</string>
     <key>CFBundleIconFile</key>
@@ -46,6 +48,6 @@
     <key>NSDownloadsFolderUsageDescription</key>
     <string>Quando você aceita um acesso remoto, o Claude lê e edita arquivos em Transferências.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>O RemoteClaudeDesk procura na rede local o computador com o ID digitado e recebe pedidos de conexão que você aprova.</string>
+    <string>O RemoteAgentDesk procura na rede local o computador com o ID digitado e recebe pedidos de conexão que você aprova.</string>
 </dict>
 </plist>

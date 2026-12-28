@@ -29,7 +29,7 @@ impl Workspace {
                     r.info.os.clone(),
                 ),
                 ConnectState::Connecting { .. } => ("Conectando…".into(), None, Some(theme::YELLOW), false, false, String::new()),
-                ConnectState::Idle { .. } => ("RemoteClaudeDesk".into(), None, None, false, false, String::new()),
+                ConnectState::Idle { .. } => ("RemoteAgentDesk".into(), None, None, false, false, String::new()),
             };
         let connected = self.remote().is_some();
         let access_badge = live.then_some(self.access).filter(|a| *a != Access::WorkspaceWrite);

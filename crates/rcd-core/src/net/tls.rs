@@ -16,6 +16,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use crate::identity::Identity;
 
+/// Both peers must advertise the same protocol, including across a product rename.
 pub const ALPN: &[u8] = b"rcd/2";
 /// Any name: the verifier checks the key, not a name.
 pub const SERVER_NAME: &str = "rcd";
