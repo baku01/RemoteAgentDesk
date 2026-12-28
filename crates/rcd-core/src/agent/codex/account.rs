@@ -150,7 +150,18 @@ impl Login {
     /// Waits for the user, for as long as the CLI does (ten minutes), and says who signed in.
     /// Dropping the future does not cancel the login: it can be called again, or `cancel`.
     pub async fn wait(&mut self) -> Result<Account> {
-        while !self.completed {
+        if !self.completed {
+            let ended = self.ended().await;
+            // Even if it failed: as in `cancel`, the new account may have been saved before that.
+            count_login(&self.home);
+            ended?;
+            self.completed = true;
+        }
+        signed_in(&mut self.conn).await
+    }
+
+    async fn ended(&mut self) -> Result<()> {
+        loop {
             match self.conn.recv().await? {
                 Incoming::Notification { method, params } if method == "account/login/completed" => {
                     if params["loginId"] != self.id.as_str() {
@@ -160,14 +171,12 @@ impl Login {
                         let error = redact(params["error"].as_str().unwrap_or("sem detalhes"));
                         bail!("o login no ChatGPT não foi concluído: {error}");
                     }
-                    self.completed = true;
-                    count_login(&self.home);
+                    return Ok(());
                 }
                 Incoming::Request { id, method, .. } => self.conn.refuse(id, &method)?,
                 _ => {}
             }
         }
-        signed_in(&mut self.conn).await
     }
 
     /// Gives it up, and waits for the process to be gone. It counts as a login anyway: the CLI saves

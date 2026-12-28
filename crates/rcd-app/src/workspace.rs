@@ -2,6 +2,8 @@
 //! terminal), and the remote file tree, with resizable split panes. This module owns the state
 //! and the bridge between the Tokio side (host, session, agent) and GPUI.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -77,7 +79,7 @@ fn restored_notice(saved: &Conversation, backend: Backend, host: &HostInfo) -> S
 
 const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
-/// How long a toast stays on screen.
+/// How long a toast stays on screen, if its message is short (see `toast_time`).
 const TOAST_TIME: Duration = Duration::from_millis(2100);
 /// How long quitting waits for the turn under way to stop and be saved. The Codex CLI's processes
 /// have a limit of their own after that (see `codex::quit`).
@@ -413,6 +415,8 @@ pub struct Workspace {
     pub transfer_ticking: bool,
 
     saves: Saves,
+    /// Set, the app starts again once it has quit.
+    restart: Rc<Cell<Option<rcd_core::update::Restart>>>,
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -555,14 +559,20 @@ impl Workspace {
             transfer_seq: 0,
             transfer_ticking: false,
             saves: Saves::default(),
+            restart: Rc::default(),
             _update_checks: None,
             _subscriptions: subscriptions,
         };
         // Every way out of the app passes here, some after the window and this entity are gone.
-        let saves = this.saves.clone();
+        let (saves, restart) = (this.saves.clone(), this.restart.clone());
         App::on_app_quit(cx, move |_| {
             saves.quit(SAVE_WAIT);
             rcd_core::agent::codex::quit();
+            // Last: until then this one uses what the new one needs.
+            if let Some(restart) = restart.take() {
+                // `restart_for_update` checked it. There is no one left to tell.
+                let _ = restart.start();
+            }
             async {}
         })
         .detach();
@@ -1074,12 +1084,12 @@ impl Workspace {
     }
 
     pub fn restart_for_update(&mut self, cx: &mut Context<Self>) {
-        // Before the new process starts, which reads the saved conversations.
-        self.saves.quit(SAVE_WAIT);
         match rcd_core::update::restart() {
-            Ok(()) => cx.quit(),
+            Ok(restart) => {
+                self.restart.set(Some(restart));
+                cx.quit();
+            }
             Err(e) => {
-                self.saves.stay();
                 self.update = UpdateState::Failed(format!("reinício: {e:#}"));
                 cx.notify();
             }
@@ -1202,9 +1212,10 @@ impl Workspace {
     fn time_toast(&mut self, visible: bool, cx: &mut Context<Self>) {
         if !visible {
             self.toast_timer = None;
-        } else if self.toast.is_some() && self.toast_timer.is_none() {
+        } else if let (Some((_, message, _)), None) = (&self.toast, &self.toast_timer) {
+            let time = toast_time(message);
             self.toast_timer = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                cx.background_executor().timer(TOAST_TIME).await;
+                cx.background_executor().timer(time).await;
                 let _ = this.update(cx, |this, cx| {
                     this.toast = None;
                     cx.notify();
@@ -2142,6 +2153,12 @@ fn terminal_batch(ev: SessionEvent, pending: &mut Option<SessionEvent>, mut next
     SessionEvent::PtyOutput(data)
 }
 
+/// Time to read the message too, when it is long.
+fn toast_time(message: &str) -> Duration {
+    let long = message.chars().count().saturating_sub(40).min(100);
+    TOAST_TIME + Duration::from_millis(60) * long as u32
+}
+
 /// Counts the turns until each is saved, so that quitting can stop them and wait for that.
 #[derive(Clone, Default)]
 struct Saves {
@@ -2163,15 +2180,10 @@ impl Saves {
     }
 
     /// Stops every turn, and blocks until they are saved, for `limit` at most. Whether they all were.
-    /// No other starts, until `stay`.
+    /// No other starts.
     fn quit(&self, limit: Duration) -> bool {
         self.quitting.send_replace(true);
         self.wait(limit)
-    }
-
-    /// The app goes on after all.
-    fn stay(&self) {
-        self.quitting.send_replace(false);
     }
 
     fn leaving(&self) -> bool {
@@ -2251,9 +2263,7 @@ async fn agent_loop(
                 // From here on, so that quitting waits for what the turn did to be saved.
                 let saving = saves.begin();
                 if saves.leaving() {
-                    let _ = updates.send(Update::TurnDone(conversation, Some("Interrompido.".into())));
-                    let _ = updates.send(Update::Unsent(conversation, prompt, chat.backend()));
-                    continue;
+                    break;
                 }
                 let started = match chat.prepare(*config, &text, images.len()) {
                     Ok(notice) => {
@@ -2929,8 +2939,14 @@ mod tests {
         assert!(saves.quit(Duration::from_secs(30)));
         assert!(saves.leaving());
         assert_eq!(runtime.block_on(turn).unwrap(), (Some("Interrompido.".into()), false));
-        saves.stay();
-        assert!(!saves.leaving());
+    }
+
+    #[test]
+    fn a_long_toast_stays_longer() {
+        assert_eq!(toast_time("Conversa retomada"), TOAST_TIME);
+        let two_sentences = toast_time("Conta ChatGPT conectada. A resposta em andamento termina na conta anterior.");
+        assert!(two_sentences > Duration::from_secs(4));
+        assert!(toast_time(&"a".repeat(1000)) < Duration::from_secs(9));
     }
 
     #[test]

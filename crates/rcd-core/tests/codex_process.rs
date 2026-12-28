@@ -322,6 +322,7 @@ async fn signing_in_can_fail_or_be_given_up() {
     let fake = login(LOGIN_PAGE, &[login_over("login-1", Some("access denied"))]);
     let mut denied = fake.codex.login().await.unwrap();
     assert!(message(denied.wait().await).contains("access denied"));
+    assert_eq!(fake.codex.logins(), 1, "it may have been saved before that");
 
     let fake = login(LOGIN_PAGE, &[]);
     let mut pending = fake.codex.login().await.unwrap();
