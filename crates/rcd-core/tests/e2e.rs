@@ -106,8 +106,8 @@ async fn fake_stun() -> String {
     addr
 }
 
-/// Accepts (or rejects) the next connection request, like a click in the dialog, and reports
-/// the verification code it showed.
+/// Accepts (or rejects) the next connection request and reports the verification code it showed.
+/// Unlike a click in the app, accepting leaves the screen out: the tests must not touch it.
 fn decide(
     events: mpsc::UnboundedReceiver<HostEvent>,
     accept: bool,
@@ -377,6 +377,7 @@ async fn lan_session_runs_tools_terminal_and_can_be_ended() {
     assert!(statuses.lock().unwrap().contains(&ConnectStatus::Found { lan: true }));
     assert_eq!(Some(codes.recv().await.unwrap()), shown_code(&statuses));
     assert_eq!(session.code(), shown_code(&statuses).unwrap());
+    assert_eq!(session.access(), Access::FullAccess);
     exercise_session(pair, dir.path(), session, info, session_events, events).await;
 }
 
@@ -752,9 +753,9 @@ async fn agent_calls_the_anthropic_api_directly() {
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
 }
 
-/// Screen control is the host user's decision: refused in a session accepted without it, and
-/// refused again as soon as they take it back. No screen op runs here before that, so the test
-/// never touches the real screen.
+/// The host enforces what was accepted: the screen is refused in a session without it (the app
+/// always includes it), and refused again as soon as the host's user takes it back. No screen op
+/// runs here before that, so the test never touches the real screen.
 #[tokio::test]
 async fn screen_tools_need_the_hosts_permission_and_stop_when_taken_back() {
     use rcd_core::protocol::{Op, ScreenAction};

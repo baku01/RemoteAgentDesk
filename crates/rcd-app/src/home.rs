@@ -366,7 +366,7 @@ impl Workspace {
         card()
             .child(section_title("Acessar outro computador"))
             .child(hint(
-                "Digite o ID de 9 dígitos exibido no outro computador. A pessoa de lá precisará aprovar.",
+                "Digite o ID de 9 dígitos exibido no outro computador. A pessoa de lá só precisa clicar em Aceitar.",
             ))
             .child(
                 div()
@@ -427,7 +427,7 @@ impl Workspace {
                         .rounded(px(8.))
                         .bg(color(theme::BG))
                         .border_1()
-                        .border_color(color(theme::ACCENT))
+                        .border_color(color(theme::BORDER))
                         .child(
                             div()
                                 .flex_1()
@@ -435,15 +435,14 @@ impl Workspace {
                                 .text_size(px(12.))
                                 .line_height(px(17.))
                                 .text_color(color(theme::MUTED))
-                                .child("Código de verificação — confirme que é idêntico na tela do outro computador:"),
+                                .child("Código desta conexão. Se quiser confirmar o computador, compare com o código de lá."),
                         )
                         .child(
                             div()
                                 .flex_none()
                                 .font_family(theme::code_family())
-                                .text_size(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(theme::TEXT_BRIGHT))
+                                .text_size(px(15.))
+                                .text_color(color(theme::TEXT))
                                 .child(verify),
                         ),
                 )

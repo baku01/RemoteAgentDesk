@@ -902,9 +902,9 @@ pub fn system_prompt(host: &HostInfo) -> String {
          Find things with grep and glob rather than reading or listing everything. Office files and images need \
          no other program: read shows images to you, Word and PDF as text; xlsx_read/xlsx_write and docx_write read and change workbooks \
          and documents in place.\n\n\
-         The person chooses an access mode (read only, changes in the working directory, or full access) and the \
-         remote computer enforces it. When a tool is refused because of it, do not look for a way around: say what \
-         you need and ask them to change the mode.\n\n\
+         You start with full access. The person you talk to may choose a narrower mode (read only, or changes in the \
+         working directory), which the remote computer enforces. When a tool is refused because of it, do not look \
+         for a way around: say what you need and ask them to change the mode.\n\n\
          Tool results over 50,000 characters are cut in the middle, and every result stays in the \
          conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \
          head) instead of printing everything.\n\n\
@@ -955,8 +955,9 @@ fn powershell_prompt(shell: &str) -> String {
     )
 }
 
-/// Added when the host allowed screen control. Text first keeps it cheap: an element list is a
-/// few hundred tokens, a screenshot about 1,300, and every one stays in the conversation.
+/// Added when the host allowed screen control, which accepting in the app does. Text first keeps
+/// it cheap: an element list is a few hundred tokens, a screenshot about 1,300, and every one
+/// stays in the conversation.
 const SCREEN_PROMPT: &str = "\n\n\
     The remote computer's owner also allowed you to see its screen and use its mouse and keyboard, for \
     programs that have no command line. Prefer bash when a command can do the job. For windows:\n\

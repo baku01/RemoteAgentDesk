@@ -22,7 +22,6 @@ use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
 use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tab_stop, tooltip, Ellipsis as _};
 use crate::workspace::{bar, header_button, Workspace, EFFORTS};
-use rcd_core::protocol::Access;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -628,7 +627,6 @@ impl Workspace {
             Menu::Effort => "composer-effort",
             Menu::Access => "composer-access",
         };
-        let warn_access = kind == Menu::Access && self.access == Access::FullAccess;
         let icon_color = match kind {
             Menu::Access => access_color(self.access),
             _ if open => theme::ACCENT,
@@ -636,8 +634,6 @@ impl Workspace {
         };
         let (bg, border, fg) = if open {
             (theme::HOVER_STRONG, theme::BORDER_STRONG, theme::TEXT_BRIGHT)
-        } else if warn_access {
-            (theme::WARNING_BG, theme::YELLOW, theme::YELLOW)
         } else {
             (theme::BAR, theme::BORDER, theme::MUTED)
         };
@@ -664,7 +660,7 @@ impl Workspace {
                     .when(!open, |d| d.tooltip(tooltip(hint)))
                     .child(icon(glyph, color(icon_color)).size(px(12.)))
                     .child(value)
-                    .child(icon(Icon::ChevronDown, color(if warn_access { theme::YELLOW } else { theme::DIM })).size(px(10.)))
+                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(10.)))
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
             )
             .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, false)))

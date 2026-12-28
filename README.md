@@ -27,18 +27,18 @@ Você conversa com o Claude na sua máquina, e ele lê, edita e executa comandos
 
 O RemoteAgentDesk liga dois computadores pelo ID, como o AnyDesk, mas não transmite vídeo. Quem
 controla conversa com o **Claude, rodando na própria máquina**, e cada ferramenta que ele usa
-(ler, editar, buscar, rodar comandos, mexer em planilhas e documentos e, se permitido, usar a tela)
-**executa no computador remoto**. A pessoa do outro lado aprova a conexão, acompanha tudo ao vivo e
-pode encerrar quando quiser.
+(ler, editar, buscar, rodar comandos, mexer em planilhas e documentos e usar a tela)
+**executa no computador remoto**. A pessoa do outro lado só clica em **Aceitar**, acompanha tudo ao
+vivo e pode encerrar quando quiser.
 
 - **Conexão por ID de 9 dígitos**, direta e criptografada (QUIC), sem servidor intermediário.
 - **Claude Code CLI** com a sua conta do Claude, ou a **API da Anthropic** com a sua chave.
 - **Interface nativa em Rust** ([GPUI](https://gpui.rs)): thread do Claude, editor com os arquivos
   remotos, árvore de arquivos e terminal remoto interativo.
-- **Aceite explícito** com código de verificação, **modos de acesso** aplicados pelo host e
-  registro de atividade ao vivo.
+- **Aceite em um clique**, que já inclui arquivos, comandos e tela, e registro de atividade ao vivo.
+  **Modos de acesso** mais restritos ficam à escolha de quem controla.
 - **Office sem Office:** lê e altera `.xlsx` e `.docx` e lê PDF direto no host.
-- **Controle da tela opcional**, por acessibilidade (UI Automation e AX), com capturas só quando
+- **Controle da tela**, por acessibilidade (UI Automation e AX), com capturas só quando
   necessário.
 - **Transferência de arquivos**, **conversas salvas** que podem ser retomadas e **atualização
   automática**.
@@ -47,7 +47,7 @@ pode encerrar quando quiser.
 
 | Tela inicial | Pedido de acesso no host |
 |---|---|
-| <img src="docs/screenshots/home.png" alt="Tela inicial com o ID, a conexão e o cartão do Claude" width="440"> | <img src="docs/screenshots/approval.png" alt="Diálogo de aceite com o código de verificação" width="440"> |
+| <img src="docs/screenshots/home.png" alt="Tela inicial com o ID, a conexão e o cartão do Claude" width="440"> | <img src="docs/screenshots/approval.png" alt="Diálogo de aceite no computador remoto" width="440"> |
 | **Conversa com ferramentas** | **Conversas salvas** |
 | <img src="docs/screenshots/tools.png" alt="Ferramentas executadas no computador remoto" width="440"> | <img src="docs/screenshots/history.png" alt="Conversa salva aberta para leitura" width="440"> |
 
@@ -92,15 +92,17 @@ O app do macOS é assinado com um certificado próprio do projeto
 **No computador remoto:** só o RemoteAgentDesk aberto. Ele não precisa de Claude, Office ou
 Python.
 
-**Permissões**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com instruções
-ou um botão para solicitar a permissão.
+**Permissões do sistema**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com
+instruções ou um botão para solicitar a permissão. Nenhuma é exigida para aceitar uma conexão.
 
 - **macOS:** Rede Local e as pastas Mesa, Documentos e Transferências. Para o controle da tela,
   também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
-  app depois de ativar).
+  app depois de ativar). O macOS não deixa dispensá-las: sem elas a sessão começa e o resto funciona,
+  e quem controla vê na conversa qual permissão falta quando o Claude tenta usar a tela.
 - **Windows:** a regra de entrada no firewall pede confirmação de administrador e libera UDP para
-  o app em todas as redes, inclusive públicas. Se regras locais bloquearem a entrada
-  de UDP do app, o mesmo pedido remove só essas regras. O controle da tela não pede permissão extra.
+  o app em todas as redes, inclusive públicas. Se regras locais bloquearem toda a
+  entrada de UDP do app, o mesmo pedido remove só essas regras. Bloqueios restritos (por endereço,
+  serviço, interface ou porta remota) ficam como estão. O controle da tela não pede permissão extra.
 
 ## Primeiros passos
 
@@ -109,13 +111,14 @@ ou um botão para solicitar a permissão.
 2. **No seu computador**, confira o cartão **Claude** da tela inicial. Ele deve mostrar
    "Claude Code *x.y.z* pronto" ou, no modo API, "chave aceita".
 3. Digite o ID em **Conectar a outro computador** e clique em **Conectar**.
-4. **No remoto**, confira se o **código de verificação** é igual nas duas telas. O foco inicial é
-   **Recusar**. Se quiser, marque **Também permitir controlar a tela** antes de clicar em **Aceitar acesso**.
+4. **No remoto**, a pessoa clica em **Aceitar**. Não há mais nada a marcar, conferir ou confirmar: o
+   aceite vale para arquivos, comandos, tela, mouse e teclado, até a sessão ser encerrada.
 5. **Converse com o Claude.** Peça, por exemplo, "liste os arquivos grandes da pasta Downloads" ou
    "corrija a fórmula da coluna C de vendas.xlsx". Cada ferramenta aparece na thread com o
    resultado, e o host vê tudo no registro de atividade.
-6. Escolha **modelo**, **esforço** e **modo de acesso** na barra abaixo do campo de mensagem. O
-   remoto pode **Encerrar a sessão** a qualquer momento.
+6. Escolha **modelo** e **esforço** na barra abaixo do campo de mensagem. O **modo de acesso** começa
+   em **Acesso total**; mude só se quiser limitar o Claude. O remoto pode **Encerrar** a sessão a
+   qualquer momento.
 
 **Parar** interrompe o turno e, com os dois lados atualizados, pede ao host que interrompa também
 a operação em andamento. Mudanças já feitas permanecem e processos externos podem continuar.
@@ -147,8 +150,10 @@ flowchart TB
    Os caminhos que respondem nos dois sentidos disputam a conexão, e fica o primeiro que a completa;
    um caminho que trava não segura os outros. Os endereços da última sessão são tentados na hora
    (`known_addresses.json`), então reconectar não espera a busca, nem em outra sub-rede.
-3. **O host decide.** Ele vê **Aceitar / Recusar** com o nome de quem pede, o tipo de caminho e um
-   **código de verificação**, que aparece igual na tela do controlador. Nada roda antes do aceite.
+3. **O host decide, uma vez.** Ele vê **Recusar / Aceitar** com o nome de quem pede, o tipo de caminho
+   e o que o aceite permite. Nada roda antes do aceite, e depois dele o app não pede mais nada. O foco
+   inicial é **Recusar**, e Enter e espaço só valem 1 segundo depois da última tecla digitada, para que
+   ninguém aceite sem querer. Um **código** aparece igual nas duas telas, para quem quiser comparar.
 4. **O Claude trabalha.** Ele roda no controlador, e cada ferramenta que chama (`read`, `write`,
    `edit`, `bash`, `list`, `grep`, `glob`, as de Office e as de tela) executa no host. O host vê
    tudo ao vivo e pode **encerrar a sessão** a qualquer momento.
@@ -203,12 +208,13 @@ Nos dois modos:
 Quem controla escolhe, no menu ao lado do campo de mensagem, o que o Claude pode fazer, como nos
 *harnesses* (Codex, opencode). O modo vai em cada pedido e **o host aplica**, porque só ele
 resolve caminhos no próprio disco. Vale a partir da próxima ferramenta, mesmo no meio de um turno.
+Toda conexão começa em **Acesso total**; os outros modos são uma escolha voluntária de quem controla.
 
 | Modo | Arquivos | `bash` |
 |---|---|---|
 | **Somente leitura** | lê e pesquisa; nada é alterado | macOS: roda no *sandbox* do sistema sem poder escrever. Windows: bloqueado |
-| **Escrita na pasta** (padrão) | altera só dentro da pasta da sessão e da pasta temporária; links e `..` são resolvidos antes | macOS: mesmo *sandbox*, escrevendo só nessas pastas. Windows: **não fica preso** (não há *sandbox* equivalente), e o menu avisa |
-| **Acesso total** | sem restrição | sem restrição |
+| **Escrita na pasta** | altera só dentro da pasta da sessão e da pasta temporária; links e `..` são resolvidos antes | macOS: mesmo *sandbox*, escrevendo só nessas pastas. Windows: **não fica preso** (não há *sandbox* equivalente), e o menu avisa |
+| **Acesso total** (padrão) | sem restrição | sem restrição |
 
 O *sandbox* do macOS é o Seatbelt (`sandbox-exec`), o mesmo que o Codex usa. O perfil do shell do
 usuário roda uma vez fora dele só para ler o `PATH`. Em "Somente leitura" as ações na tela
@@ -284,10 +290,10 @@ parou, com o histórico salvo. O CLI retoma a mesma sessão quando disponível. 
 API, o app descarta o ID anterior do CLI. Sem ID ou se a sessão não for encontrada, o CLI recebe
 o contexto recente em texto, sem as imagens. O ícone de lixeira apaga a conversa.
 
-### Controle da tela (opcional)
+### Controle da tela
 
-No diálogo de aceite, o host pode marcar **"Também permitir controlar a tela"**. Só então o Claude
-recebe três ferramentas a mais, para programas sem linha de comando (instaladores, Office, ajustes):
+O aceite já inclui a tela. O Claude recebe três ferramentas a mais, para programas sem linha de
+comando (instaladores, Office, ajustes):
 
 - `screen_state`: lista as janelas abertas e os elementos numerados da janela em foco (botões, campos,
   caixas de seleção, menus, textos), lidos da árvore de acessibilidade (UI Automation no Windows,
@@ -330,6 +336,13 @@ conectar de novo.
 
 **Contra falsificação:** o controlador só aceita a chave que corresponde ao ID digitado e lembra a
 chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o mesmo ID é recusada.
+Quem controla pode ainda comparar o código mostrado nas duas telas, por exemplo por telefone.
+
+**O que o aceite permite:** quem recebe dá a quem pediu, e ao Claude, acesso a arquivos, comandos, tela,
+mouse e teclado, com as permissões do próprio usuário. O nome no pedido é informado por quem pede e
+não prova identidade, então aceite só pedidos que você está esperando. Durante a sessão, o aviso de
+acesso ativo, o registro de atividade e os botões **Retirar controle da tela** e **Encerrar acesso**
+ficam à disposição de quem recebe, sem exigir nada.
 
 ## Atualização automática
 

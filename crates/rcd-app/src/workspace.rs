@@ -65,6 +65,9 @@ const SAVE_WAIT: Duration = Duration::from_secs(3);
 /// Enter and Space decide nothing this soon after a request shows up or a key is typed: they were
 /// probably meant for the field the person was typing in.
 const APPROVAL_GUARD: Duration = Duration::from_secs(1);
+/// What accepting allows. The click is the only thing asked of the person, so it says everything.
+const APPROVAL_TERMS: &str = "Se você aceitar, essa pessoa e o Claude poderão ver e alterar arquivos, executar comandos, ver a tela \
+                              e usar o mouse e o teclado, até a sessão ser encerrada. Você pode encerrar quando quiser.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeTarget {
@@ -82,8 +85,6 @@ struct ResizeDrag {
 enum Approval {
     #[default]
     Reject,
-    Screen,
-    Grant,
     Accept,
 }
 
@@ -114,13 +115,11 @@ impl Approval {
         }
     }
 
-    fn step(self, back: bool, grant: bool) -> Self {
-        match (self, back) {
-            (Self::Reject, false) | (Self::Grant, true) => Self::Screen,
-            (Self::Screen, false) | (Self::Accept, true) if grant => Self::Grant,
-            (Self::Screen, false) | (Self::Grant, false) | (Self::Reject, true) => Self::Accept,
-            (Self::Accept, true) => Self::Screen,
-            (Self::Screen, true) | (Self::Accept, false) => Self::Reject,
+    /// The other button: with two, Tab and Shift+Tab lead to the same one.
+    fn other(self) -> Self {
+        match self {
+            Self::Reject => Self::Accept,
+            Self::Accept => Self::Reject,
         }
     }
 }
@@ -219,14 +218,11 @@ pub struct Workspace {
     pub permission_issues: Vec<rcd_core::permissions::Issue>,
     host: Option<HostHandle>,
     pub incoming: Option<ConnectionRequest>,
-    /// The approval dialog's "let Claude see and use the screen" box; off for every request.
-    pub approve_screen: bool,
     approval: Approval,
     approval_request: Generation,
     /// Where `APPROVAL_GUARD` counts from (see `Approval::press`).
     approval_since: Instant,
     modal_focus: FocusHandle,
-    approval_scroll: gpui::ScrollHandle,
     previous_focus: Option<FocusHandle>,
     /// What had the focus when Enter or Space went down.
     pressed: Option<FocusHandle>,
@@ -271,7 +267,7 @@ pub struct Workspace {
     pub model: String,
     /// The chosen effort; `effort` is the one in use.
     pub effort_ix: usize,
-    /// What Claude may do on the host (the access menu); kept across sessions.
+    /// What Claude may do on the host (the access menu); full access again in each connection.
     pub access: Access,
     pub id_copied: bool,
     pub _id_copied_reset: Option<Task<()>>,
@@ -393,12 +389,10 @@ impl Workspace {
             permission_issues: Vec::new(),
             host: None,
             incoming: None,
-            approve_screen: false,
             approval: Approval::default(),
             approval_request: Generation::default(),
             approval_since: Instant::now(),
             modal_focus: cx.focus_handle(),
-            approval_scroll: gpui::ScrollHandle::new(),
             previous_focus: None,
             pressed: None,
             hosting: None,
@@ -831,8 +825,6 @@ impl Workspace {
                 self.approval_request.advance();
                 self.approval_since = Instant::now();
                 self.approval = Approval::default();
-                self.approval_scroll = gpui::ScrollHandle::new();
-                self.approve_screen = false;
                 self.focus_modal(window, cx);
                 window.activate_window();
             }
@@ -959,22 +951,10 @@ impl Workspace {
             }
             return;
         }
-        let grant = self.approve_screen && !rcd_core::permissions::accessibility_allowed();
         if key.key == "tab" {
-            self.approval = self.approval.step(key.modifiers.shift, grant);
-            if matches!(self.approval, Approval::Screen | Approval::Grant) {
-                self.approval_scroll.scroll_to_bottom();
-            } else {
-                self.approval_scroll.scroll_to_item(0);
-            }
+            self.approval = self.approval.other();
         } else if let Some(target) = decided {
-            match target {
-                Approval::Reject => self.decide_incoming(false, window, cx),
-                Approval::Accept => self.decide_incoming(true, window, cx),
-                Approval::Screen => self.approve_screen = !self.approve_screen,
-                Approval::Grant if grant => self.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx),
-                Approval::Grant => self.approval = Approval::Screen,
-            }
+            self.decide_incoming(target == Approval::Accept, window, cx);
         }
         cx.notify();
     }
@@ -1019,7 +999,8 @@ impl Workspace {
         if let Some(req) = self.incoming.take() {
             self.restore_focus(window);
             if accept {
-                req.accept(self.approve_screen)
+                // The screen too. What Claude may do is chosen by whoever controls it.
+                req.accept(true)
             } else {
                 self.log_host(format!("pedido de {} recusado", req.client_name));
                 req.reject()
@@ -1230,6 +1211,8 @@ impl Workspace {
                 }
             }
         });
+        // A narrower mode chosen in an earlier session does not carry over.
+        self.access = Access::default();
         session.set_access(self.access);
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
         let mut config = self.claude_config();
@@ -1570,8 +1553,12 @@ impl Workspace {
                 // Decoded once here, not on every frame.
                 let picture = image.as_ref().and_then(crate::sessions::preview);
                 let found = remote.thread.rposition(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id));
+                let mut missing = None;
                 if let Some(ix) = found {
                     if let Some(ThreadItem::Tool { name, input, .. }) = remote.thread.item(ix) {
+                        if remote.info.os == "macOS" && name.starts_with("screen") {
+                            missing = missing_mac_permission(&output);
+                        }
                         if ok && name == "read" {
                             if let Some(path) = input["path"].as_str() {
                                 let path = remote.tree.absolute(path);
@@ -1604,6 +1591,18 @@ impl Workspace {
                             }
                         }
                     });
+                }
+                if let Some(permission) = missing {
+                    let text = format!(
+                        "Falta a permissão de {permission} no Mac remoto. O macOS a exige para ver e controlar a tela; arquivos e \
+                         comandos funcionam sem ela. Para liberar, alguém nesse Mac precisa clicar em Permitir na tela inicial \
+                         do RemoteAgentDesk, ativar o app nos Ajustes e, se o macOS pedir, reabrir o app."
+                    );
+                    // Once is enough: Claude may try again several times.
+                    let shown = |item: &ThreadItem| matches!(item, ThreadItem::Notice { text: t, .. } if *t == text);
+                    if remote.thread.rposition(shown).is_none() {
+                        remote.thread.push(ThreadItem::Notice { text, error: true });
+                    }
                 }
             }
         }
@@ -1716,6 +1715,19 @@ fn pane_widths(viewport: f32, tree: f32, editor: bool, files: bool) -> (f32, f32
     let max_tree = (usable - min_main).max(0.);
     let tree = if files { tree.min(max_tree) } else { 0. };
     (tree, (usable - tree).max(min_main))
+}
+
+/// The macOS permission that `output`, from a screen tool, says the host lacks. It is recognized by
+/// the words hosts use (`screen::macos`, `screen::input`, `screen::capture`), older ones included,
+/// so showing it needs nothing new in the protocol.
+fn missing_mac_permission(output: &str) -> Option<&'static str> {
+    if output.contains("Accessibility permission (System Settings") {
+        Some("Acessibilidade")
+    } else if output.contains("Screen Recording permission (System Settings") {
+        Some("Gravação de Tela")
+    } else {
+        None
+    }
 }
 
 fn directories_home() -> std::path::PathBuf {
@@ -1989,9 +2001,6 @@ pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, pr
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let modal = self.modal();
-        if self.incoming.is_some() && self.approval == Approval::Grant && rcd_core::permissions::accessibility_allowed() {
-            self.approval = Approval::Screen;
-        }
         if modal {
             self.focus_modal(window, cx);
         }
@@ -2236,123 +2245,18 @@ impl Workspace {
             ))
     }
 
-    /// The approval dialog's opt-in for screen control, with what it allows.
-    fn render_screen_option(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.approve_screen;
-        let missing_permission = on && !rcd_core::permissions::accessibility_allowed();
-        div()
-            .id("approve-screen")
-            .flex()
-            .items_start()
-            .gap(px(10.))
-            .px(px(12.))
-            .py(px(11.))
-            .rounded(px(8.))
-            .bg(color(if on { theme::WARNING_BG } else { theme::BG }))
-            .border_1()
-            .border_color(color(if on { theme::YELLOW } else { theme::BORDER }))
-            .cursor_pointer()
-            .hover(|s| {
-                s.border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
-                    .bg(color(if on { theme::WARNING_BG } else { theme::HOVER }))
-            })
-            .active(|s| s.opacity(0.92))
-            .when(self.approval == Approval::Screen, |d| {
-                d.border_2().border_color(color(theme::TEXT_BRIGHT))
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.approval = Approval::Screen;
-                this.approve_screen = !this.approve_screen;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(2.))
-                    .size(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
-                    .when(on, |d| {
-                        d.bg(color(theme::YELLOW)).child(icon(Icon::Check, color(0x1b1d22)).size(px(11.)))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon(Icon::Monitor, color(if on { theme::YELLOW } else { theme::MUTED })).size(px(13.)))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(theme::TEXT_BRIGHT))
-                                    .child("Também permitir controlar a tela"),
-                            ),
-                    )
-                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(color(theme::MUTED)).child(
-                        "O Claude poderá ler as janelas, tirar capturas de tela e usar o mouse e o teclado. \
-                         Você pode retirar isso a qualquer momento sem encerrar a sessão.",
-                    ))
-                    .when(missing_permission, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .mt(px(4.))
-                                .px(px(10.))
-                                .py(px(7.))
-                                .rounded(px(6.))
-                                .bg(color(theme::BG))
-                                .border_1()
-                                .border_color(color(theme::YELLOW))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.5))
-                                        .line_height(px(16.))
-                                        .text_color(color(theme::YELLOW))
-                                        .child("Permissão de Acessibilidade ainda não concedida neste computador."),
-                                )
-                                .child(
-                                    action_button("approval-grant-screen", None, "Permitir agora", ButtonVariant::Warning)
-                                        .h(px(24.))
-                                        .px(px(8.))
-                                        .text_size(px(11.5))
-                                        .when(self.approval == Approval::Grant, |d| {
-                                            d.border_2().border_color(color(theme::TEXT_BRIGHT))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx);
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-    }
-
     fn render_approval(&self, req: &ConnectionRequest, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = directories_home().display().to_string();
+        let who = format!(
+            "{} ({}, {}) quer acessar este computador com o Claude.",
+            req.client_name,
+            req.client_os,
+            req.path.label()
+        );
         // The body scrolls when the window is short; the decision buttons stay in a fixed
         // footer so they are always in view. A fixed width (not `w_full`) keeps every text
         // measured at its real width, so the card is as tall as its wrapped text.
         let body = div()
             .id("approval-body")
-            .track_scroll(&self.approval_scroll)
             .flex()
             .flex_col()
             .gap(px(14.))
@@ -2376,51 +2280,39 @@ impl Workspace {
                             .child("Pedido de acesso remoto"),
                     ),
             )
-            .child(div().flex_none().text_size(px(14.)).line_height(px(21.)).text_color(color(theme::TEXT)).child(format!(
-                "{} ({}, {}) quer acessar este computador.",
-                req.client_name,
-                req.client_os,
-                req.path.label()
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .text_color(color(theme::TEXT_BRIGHT))
+                    .child(who),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .text_color(color(theme::TEXT))
+                    .child(APPROVAL_TERMS),
+            )
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(px(8.))
-                    .bg(color(theme::BG))
-                    .border_1()
-                    .border_color(color(theme::ACCENT))
+                    .gap(px(6.))
+                    .text_size(theme::UI_SMALL)
+                    .text_color(color(theme::MUTED))
+                    .child("Código desta conexão:")
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(color(theme::MUTED))
-                            .child("Código de verificação. Só aceite se for o mesmo exibido na tela da outra pessoa."),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
                             .whitespace_nowrap()
                             .font_family(theme::code_family())
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(theme::TEXT_BRIGHT))
+                            .text_color(color(theme::TEXT))
                             .child(req.code.clone()),
                     ),
-            )
-            .child(div().flex_none().text_size(px(13.)).line_height(px(19.)).text_color(color(theme::MUTED)).child(format!(
-                "Se aceitar, o Claude, rodando na máquina de {}, poderá ler e editar arquivos e executar comandos como seu usuário, a partir de {root}. \
-                 Tudo aparece no registro de atividade, e você pode encerrar a sessão a qualquer momento.",
-                req.client_name
-            )))
-            .child(div().flex_none().child(self.render_screen_option(cx)));
+            );
         let request = self.approval_request;
         let footer = div()
             .flex()
@@ -2443,7 +2335,7 @@ impl Workspace {
                     })),
             )
             .child(
-                button("accept", "Aceitar acesso", true)
+                button("accept", "Aceitar", true)
                     .when(self.approval == Approval::Accept, |d| {
                         d.border_2().border_color(color(theme::TEXT_BRIGHT))
                     })
@@ -2515,7 +2407,7 @@ mod tests {
             is_held,
         };
         let early = APPROVAL_GUARD - Duration::from_millis(1);
-        for target in [Reject, Screen, Grant, Accept] {
+        for target in [Reject, Accept] {
             for key in ["enter", "space"] {
                 for shown in [Duration::ZERO, early] {
                     assert_eq!(target.activation(&press(key, false), shown), None);
@@ -2549,27 +2441,32 @@ mod tests {
             assert_eq!(press(key, false, 7299), None);
         }
         assert_eq!(press("space", false, 7300), Some(Approval::Accept));
-        // Neither does a decision, such as the screen box, restart it.
+        // Neither does a decision restart it.
         assert_eq!(press("enter", false, 7301), Some(Approval::Accept));
         assert_eq!(press("a", false, 7302), None);
         assert_eq!(press("escape", false, 7303), Some(Approval::Reject));
     }
 
     #[test]
-    fn approval_starts_on_reject_and_tabs_wrap_in_both_directions() {
+    fn approval_starts_on_reject_and_tab_switches_between_the_two_buttons() {
         use Approval::*;
         assert_eq!(Approval::default(), Reject);
-        for grant in [false, true] {
-            let mut target = Reject;
-            for next in [Screen, Grant, Accept, Reject] {
-                if next == Grant && !grant {
-                    continue;
-                }
-                assert_eq!(target.step(false, grant), next);
-                assert_eq!(next.step(true, grant), target);
-                target = next;
-            }
-        }
+        assert_eq!(Reject.other(), Accept);
+        assert_eq!(Accept.other(), Reject);
+    }
+
+    #[test]
+    fn a_permission_missing_on_the_remote_mac_is_recognized_in_what_hosts_say() {
+        let read = "Could not read the elements of Notas: this Mac has not given RemoteAgentDesk the Accessibility permission \
+                    (System Settings → Privacy & Security → Accessibility); without it windows cannot be read or controlled";
+        let act = "cannot control the mouse and keyboard (x). On macOS the app needs Accessibility permission \
+                   (System Settings → Privacy & Security).";
+        let shot = "could not capture the screen (x). On macOS the app needs Screen Recording permission \
+                    (System Settings → Privacy & Security), and the remote user must restart it after granting it.";
+        assert_eq!(missing_mac_permission(read), Some("Acessibilidade"));
+        assert_eq!(missing_mac_permission(act), Some("Acessibilidade"));
+        assert_eq!(missing_mac_permission(shot), Some("Gravação de Tela"));
+        assert_eq!(missing_mac_permission("[3] botão \"Accessibility\""), None);
     }
 
     #[test]
