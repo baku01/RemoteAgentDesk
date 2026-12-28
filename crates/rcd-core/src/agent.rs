@@ -1395,11 +1395,14 @@ mod tests {
         }
         let snapshot = agent.shared_messages();
         assert_eq!(snapshot.as_ptr(), agent.messages().as_ptr());
-        let data = snapshot[11]["content"][1]["source"]["data"].as_str().unwrap().as_ptr();
+        // The image of round 5, inside its tool result: the oldest one that pruning keeps.
+        let result = &snapshot[11]["content"][0]["content"];
+        let data = result[1]["source"]["data"].as_str().unwrap().as_ptr();
         drop(snapshot);
         agent.prune_old_screenshots();
         assert_eq!(images(&agent), ["img5", "img6", "img7"]);
-        let retained = agent.messages()[11]["content"][1]["source"]["data"].as_str().unwrap();
+        let result = &agent.messages()[11]["content"][0]["content"];
+        let retained = result[1]["source"]["data"].as_str().unwrap();
         assert_eq!(retained.as_ptr(), data);
     }
 
